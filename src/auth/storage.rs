@@ -450,6 +450,20 @@ impl PasskeyStorage {
             .collect())
     }
 
+    /// The ids of the approved administrators, the operators a system alert is meant for.
+    pub async fn approved_administrator_ids(&self) -> Result<Vec<String>> {
+        Ok(self
+            .storage
+            .list_all()
+            .await?
+            .into_iter()
+            .filter(|user| {
+                user.role == UserRole::Administrator && user.status == UserStatus::Approved && user.deleted_at.is_none()
+            })
+            .map(|user| user.user_id)
+            .collect())
+    }
+
     /// Number of stored users that count toward the appliance user limit: every user except the
     /// kept record of a deleted user.
     pub async fn count_toward_user_limit(&self) -> Result<usize> {

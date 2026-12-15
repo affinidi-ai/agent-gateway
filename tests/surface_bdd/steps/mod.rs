@@ -6,6 +6,7 @@ pub mod browser_origins_save;
 pub mod caller_key_save;
 pub mod caller_presentation;
 pub mod connection_point_did_method;
+pub mod connection_point_key_agreement;
 pub mod consent_confirmation;
 pub mod credential_references;
 pub mod credential_save;

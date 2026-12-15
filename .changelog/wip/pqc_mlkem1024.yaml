@@ -1,0 +1,51 @@
+branch: pqc/mlkem1024
+changes:
+  added:
+    - timestamp: '2026-12-12T20:00:00Z'
+      title: ⭐ Publish ML-KEM-1024 key agreement keys on new DIDComm identities
+      description: >-
+        With did.key_agreement_algorithm = "mlkem1024", a new connection point or trust registry
+        identity on did:web or did:webvh also publishes an ML-KEM-1024 and an ML-KEM-768 key
+        under keyAgreement, and its DIDComm service accepts the pq-hybrid profile first. The
+        keys are stored like the identity's other keys (encrypted when encryption at rest is on) and
+        redacted from exports.
+        The default stays X25519; existing identities and did:peer are unchanged.
+    - timestamp: '2026-12-12T21:00:00Z'
+      title: ⭐ Detect DIDComm downgrades from post-quantum peers
+      description: >-
+        For each connection point or trust registry identity that publishes ML-KEM keys, the
+        gateway records whether each known peer (the peer of a paired connection point, or the
+        trust registry) last sent it a post-quantum or classical DIDComm envelope, and shows it
+        on the gateway API as peer_envelope. A peer that sent a post-quantum envelope to that
+        identity and then sends a classical one, in a request or in a reply to the gateway,
+        raises a warning and a notification to every approved administrator, at most once an
+        hour per pair and again if did.refuse_didcomm_downgrade changes meanwhile; with
+        did.refuse_didcomm_downgrade = true (read at startup) the message is also dropped, even
+        when its record cannot be saved. Connection points that admit any sender are not
+        checked, classical messages to classical identities are never recorded, and at most
+        10,000 peer and identity pairs are kept. A store that fails to open stops startup
+        when the setting is true and turns detection off with a warning when it is false.
+    - timestamp: '2026-12-14T12:00:00Z'
+      title: Re-resolve a peer's DID document when it starts sending post-quantum messages
+      description: >-
+        A post-quantum message from a peer whose cached DID document has no ML-KEM keys means
+        the peer has added them. The gateway now re-resolves that document at once, in its DID
+        cache on disk and in memory and in every client resolver, instead of encrypting
+        classically to the peer until the cache expires a day later. At most once a minute
+        per peer.
+  changed:
+    - timestamp: '2026-12-14T09:00:00Z'
+      title: Move to the tdk-rs 0.10 release line
+      description: >-
+        Upgrades the DIDComm messaging SDK to 0.55, the TDK common crate to 0.10, the DID
+        resolver cache to 0.11, the data-integrity crate to 0.11 and the did:webvh library to
+        0.10, with the trust-task proof crate that matches them.
+  fixed:
+    - timestamp: '2026-12-13T12:00:00Z'
+      title: Show new gateway connection requests to administrators
+      description: >-
+        The notification for a gateway connection request awaiting approval was addressed to
+        no real user, so no administrator saw it. It now goes to every approved administrator.
+  removed: []
+  security: []
+  breaking: []

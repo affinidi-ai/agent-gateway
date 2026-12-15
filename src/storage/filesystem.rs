@@ -2004,6 +2004,15 @@ impl<T: StorableEntity> CachedFilesystemStorage<T> {
             .and_then(|entry| entry.entity.clone())
     }
 
+    /// The entity `id` as the cache holds it. A miss reads no disk: records another node
+    /// wrote arrive with the periodic refresh.
+    pub fn get_cached(
+        &self,
+        id: &str,
+    ) -> Option<T> {
+        self.cached_entity(id)
+    }
+
     /// Get an entity by ID
     pub async fn get(
         &self,
@@ -3249,6 +3258,15 @@ pub async fn cached_storage<T: StorableEntity>(
 ) -> Result<Box<dyn StorageBackend<T>>> {
     let config = get_global_storage_config();
     Ok(Box::new(CachedFilesystemStorage::new_with_config(storage_dir, entity_name, config).await?))
+}
+
+/// Create cached storage with the global configuration, as [`cached_storage`], keeping the
+/// concrete type for its cache-only reads.
+pub async fn cached_filesystem_storage<T: StorableEntity>(
+    storage_dir: PathBuf,
+    entity_name: &'static str,
+) -> Result<CachedFilesystemStorage<T>> {
+    CachedFilesystemStorage::new_with_config(storage_dir, entity_name, get_global_storage_config()).await
 }
 
 /// Create cached storage that rejects any unreadable entity candidate.

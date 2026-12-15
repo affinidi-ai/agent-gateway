@@ -252,6 +252,38 @@ pub struct GatewayListItem {
     /// gateway. Not persisted: `None` until it has since this process started.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peer_last_seen_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// The DIDComm envelope the peer gateway last used, and any downgrade from post-quantum.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer_envelope: Option<crate::gateways::peer_envelope::PeerEnvelope>,
+}
+
+/// The envelope record of a remote gateway's peer: the most recently updated one of the peer
+/// DIDs recorded on its connection points and on the gateway, toward each connection point's DID.
+async fn peer_envelope_of(
+    gateway: &Gateway,
+    connection_points: &[crate::gateways::connection_points::types::GatewayConnectionPoint],
+) -> Option<crate::gateways::peer_envelope::PeerEnvelope> {
+    if gateway.gateway_type == GatewayType::SelfGateway {
+        return None;
+    }
+    let store = crate::gateways::peer_envelope::global()?;
+    let gateway_did = Some(gateway.did.as_str()).filter(|did| !did.is_empty());
+    let mut latest: Option<crate::gateways::peer_envelope::PeerEnvelope> = None;
+    for connection_point in connection_points {
+        let peer_dids = crate::gateways::connection_points::ws_listener::recorded_peer_did(connection_point)
+            .into_iter()
+            .chain(gateway_did);
+        for did in peer_dids {
+            if let Some(record) = store.get(did, &connection_point.connection_point_did)
+                && latest
+                    .as_ref()
+                    .is_none_or(|seen| record.updated_at > seen.updated_at)
+            {
+                latest = Some(record);
+            }
+        }
+    }
+    latest
 }
 
 /// List all gateways
@@ -304,7 +336,7 @@ pub async fn list_gateways<S: GatewayStore>(
         None => std::collections::HashMap::new(),
     };
 
-    let items = gateways
+    let mut items: Vec<GatewayListItem> = gateways
         .into_iter()
         .map(|mut gateway| {
             if gateway.gateway_type == GatewayType::SelfGateway {
@@ -312,6 +344,7 @@ pub async fn list_gateways<S: GatewayStore>(
                     gateway,
                     runtime_status: None,
                     peer_last_seen_at: None,
+                    peer_envelope: None,
                 };
             }
 
@@ -332,9 +365,17 @@ pub async fn list_gateways<S: GatewayStore>(
                 gateway,
                 runtime_status,
                 peer_last_seen_at: latest_peer_seen(cps, &peer_last_seen),
+                peer_envelope: None,
             }
         })
         .collect();
+    for item in &mut items {
+        let cps = cps_by_gateway
+            .get(&item.gateway.id)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+        item.peer_envelope = peer_envelope_of(&item.gateway, cps).await;
+    }
 
     Ok(Json(items))
 }
@@ -362,6 +403,7 @@ pub async fn get_gateway<S: GatewayStore>(
     // Derive runtime health from the gateway's connection points (including the
     // hidden OOB/system ones), mirroring the list endpoint.
     let mut runtime_status = None;
+    let mut peer_envelope = None;
     if gateway.gateway_type != GatewayType::SelfGateway {
         let cps = match cp_store.as_ref() {
             Some(store) => store
@@ -379,12 +421,14 @@ pub async fn get_gateway<S: GatewayStore>(
                 .any(|listener| listener.gateway_id == gateway.id);
             gateway.status = effective_remote_gateway_status(gateway.status.clone(), has_listener, &cps);
         }
+        peer_envelope = peer_envelope_of(&gateway, &cps).await;
     }
 
     Ok(Json(GatewayListItem {
         gateway,
         runtime_status,
         peer_last_seen_at: None,
+        peer_envelope,
     }))
 }
 
@@ -4457,6 +4501,9 @@ async fn recover_ping_after_timeout(
             true, // auto_delete
         )
         .await;
+    let retry_response = gateway_listener
+        .screen_reply(&gateway.did, retry_response)
+        .await;
 
     let retry_elapsed = retry_start.elapsed();
     match retry_response {
@@ -4624,6 +4671,9 @@ pub async fn ping_gateway<S: GatewayStore>(
             Some(PING_RESPONSE_TIMEOUT),
             true, // auto_delete
         )
+        .await;
+    let response = gateway_listener
+        .screen_reply(&gateway.did, response)
         .await;
 
     let elapsed = start.elapsed();
@@ -4906,7 +4956,7 @@ async fn query_gateway(
             DiscoveryFailure::hard(StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to send {}", message_type))
         })?;
 
-    gateway_listener
+    let reply = gateway_listener
         .client
         .atm()
         .message_pickup()
@@ -4919,6 +4969,9 @@ async fn query_gateway(
             (!wait.is_zero()).then_some(wait),
             true, // auto_delete
         )
+        .await;
+    gateway_listener
+        .screen_reply(&gateway.did, reply)
         .await
         .map(|response| response.map(|(message, _metadata)| message))
         .map_err(|e| DiscoveryFailure::soft(StatusCode::BAD_GATEWAY, format!("Request failed: {e:?}")))

@@ -1198,6 +1198,34 @@ pub async fn run_axum_proxy(
     // Initialize VC issuer early (needed for identity_selector and identity API)
     // Always created now that identity API features are always enabled
     info!("Initializing VC issuer for agent identity management");
+    crate::identity::key_agreement::init(
+        network_config
+            .did
+            .key_agreement_algorithm,
+    );
+    match crate::gateways::peer_envelope::PeerEnvelopeStore::new(
+        std::path::Path::new(
+            &bootstrap_config
+                .storage_paths
+                .gateways,
+        )
+        .join("peer_envelopes"),
+        network_config
+            .did
+            .refuse_didcomm_downgrade,
+    )
+    .await
+    {
+        Ok(store) => crate::gateways::peer_envelope::init(Arc::new(store)),
+        Err(e)
+            if network_config
+                .did
+                .refuse_didcomm_downgrade =>
+        {
+            return Err(e.context("did.refuse_didcomm_downgrade needs the peer envelope store"));
+        }
+        Err(e) => warn!("DIDComm downgrade detection is off: the peer envelope store did not open: {e:#}"),
+    }
     let identity_store: Arc<dyn crate::identity::IdentityStore> = Arc::new(
         crate::identity::FilesystemIdentityStore::new_with_ws(
             &bootstrap_config
@@ -2828,7 +2856,7 @@ pub async fn run_axum_proxy(
         let notification_store: Option<Arc<crate::integrations::FileSystemNotificationStore>> = {
             let auth_storage_ref = auth_state
                 .as_ref()
-                .map(|state| state.storage.as_ref());
+                .map(|state| state.storage.clone());
             match crate::integrations::FileSystemNotificationStore::new(
                 PathBuf::from(
                     &bootstrap_config
