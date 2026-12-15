@@ -708,6 +708,66 @@ async fn ensure_proof_purpose(
     Ok(())
 }
 
+/// The most bytes a presentation may take written as JSON. The gateway's own take 1 to 13 KB.
+const MAX_PRESENTATION_BYTES: usize = 256 * 1024;
+
+/// Refuses a presentation larger than [`MAX_PRESENTATION_BYTES`] written as JSON, before any of its
+/// work: expanding and canonicalising a document takes time and memory in proportion to its size.
+fn check_presentation_size(presentation: &Value) -> Result<()> {
+    struct Counter(usize);
+    impl std::io::Write for Counter {
+        fn write(
+            &mut self,
+            bytes: &[u8],
+        ) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            if self.0 > MAX_PRESENTATION_BYTES {
+                return Err(std::io::Error::other("presentation too large"));
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    anyhow::ensure!(
+        serde_json::to_writer(Counter(0), presentation).is_ok(),
+        "VP is larger than the {} KiB the gateway verifies",
+        MAX_PRESENTATION_BYTES / 1024
+    );
+    Ok(())
+}
+
+/// The most credentials a presentation may carry.
+const MAX_PRESENTATION_CREDENTIALS: usize = 16;
+/// The most proofs a credential may carry, as many as a presentation may.
+const MAX_CREDENTIAL_PROOFS: usize = super::vp_replay::MAX_PRESENTATION_PROOFS;
+/// The most `credentialStatus` entries a credential may carry.
+const MAX_CREDENTIAL_STATUS_ENTRIES: usize = 8;
+
+/// Refuses a presentation whose credentials, or any credential's proofs or status entries, are
+/// more than the gateway verifies, before any of them is resolved or verified.
+fn check_document_limits(credentials: &[&Value]) -> Result<()> {
+    let count = |value: Option<&Value>| match value {
+        None => 0,
+        Some(Value::Array(items)) => items.len(),
+        Some(_) => 1,
+    };
+    if credentials.len() > MAX_PRESENTATION_CREDENTIALS {
+        anyhow::bail!("VP carries more than {MAX_PRESENTATION_CREDENTIALS} credentials");
+    }
+    for (i, credential) in credentials.iter().enumerate() {
+        if count(credential.get("proof")) > MAX_CREDENTIAL_PROOFS {
+            anyhow::bail!("VC[{i}] carries more than {MAX_CREDENTIAL_PROOFS} proofs");
+        }
+        if count(credential.get("credentialStatus")) > MAX_CREDENTIAL_STATUS_ENTRIES {
+            anyhow::bail!("VC[{i}] carries more than {MAX_CREDENTIAL_STATUS_ENTRIES} status entries");
+        }
+    }
+    Ok(())
+}
+
 /// The steps canonicalising one presentation may take, across every graph of the presentation and
 /// its credentials (see [`super::canonicalisation_budget`]). A presentation the gateway signs takes
 /// none, and one with 16 delegation credentials for different providers about 700; a document whose
@@ -953,6 +1013,7 @@ impl LocalVerifier {
         presentation: &Value,
         refreshed: &HashSet<String>,
     ) -> Result<VpVerificationResult> {
+        check_presentation_size(presentation)?;
         let holder_did = presentation
             .get("holder")
             .and_then(|h| h.as_str())
@@ -973,6 +1034,7 @@ impl LocalVerifier {
         } else {
             anyhow::bail!("VP verifiableCredential must be an object or array");
         };
+        check_document_limits(&vcs)?;
 
         // Reject a stale or far-future presentation before doing any signature
         // work: the proof's own `expires`, falling back to its signed `created`
@@ -2313,6 +2375,97 @@ mod tests {
 
         assert!(refusal.contains("VC[0]"), "{refusal}");
         assert!(refusal.contains("more work to canonicalise than the gateway allows"), "{refusal}");
+    }
+
+    async fn refusal_of(vp: &Value) -> String {
+        let error = local_verifier()
+            .await
+            .verify_vp(vp)
+            .await
+            .err()
+            .expect("refused");
+        format!("{error:#}")
+    }
+
+    #[tokio::test]
+    async fn verify_vp_refuses_a_presentation_with_more_credentials_than_the_limit() {
+        let (mut vp, _) = mint_vp().await;
+        let credential = first_vc_mut(&mut vp).clone();
+        vp["verifiableCredential"] = json!(vec![credential; MAX_PRESENTATION_CREDENTIALS + 1]);
+
+        let refusal = refusal_of(&vp).await;
+
+        assert!(refusal.contains("carries more than 16 credentials"), "{refusal}");
+    }
+
+    #[tokio::test]
+    async fn verify_vp_refuses_a_credential_with_more_proofs_than_the_limit() {
+        let (mut vp, _) = mint_vp().await;
+        let credential = first_vc_mut(&mut vp);
+        let proof = credential["proof"].clone();
+        credential["proof"] = json!(vec![proof; MAX_CREDENTIAL_PROOFS + 1]);
+
+        let refusal = refusal_of(&vp).await;
+
+        assert!(refusal.contains("VC[0] carries more than 4 proofs"), "{refusal}");
+    }
+
+    #[tokio::test]
+    async fn verify_vp_refuses_a_credential_with_more_status_entries_than_the_limit() {
+        let (mut vp, _) = mint_vp().await;
+        let entry = json!({ "type": "BitstringStatusListEntry", "statusPurpose": "revocation" });
+        first_vc_mut(&mut vp)["credentialStatus"] = json!(vec![entry; MAX_CREDENTIAL_STATUS_ENTRIES + 1]);
+
+        let refusal = refusal_of(&vp).await;
+
+        assert!(refusal.contains("VC[0] carries more than 8 status entries"), "{refusal}");
+    }
+
+    #[test]
+    fn presentation_size_accepts_the_limit_and_refuses_a_byte_more() {
+        let padding = MAX_PRESENTATION_BYTES - r#"{"p":""}"#.len();
+        let at_limit = json!({ "p": "x".repeat(padding) });
+        let over_limit = json!({ "p": "x".repeat(padding + 1) });
+
+        check_presentation_size(&at_limit).expect("at the limit");
+        let refusal = check_presentation_size(&over_limit).expect_err("over the limit");
+
+        assert!(format!("{refusal:#}").contains("larger than the 256 KiB the gateway verifies"), "{refusal:#}");
+    }
+
+    #[tokio::test]
+    async fn verify_vp_refuses_a_presentation_over_the_size_limit_before_reading_it() {
+        let (mut vp, _) = mint_vp().await;
+        vp["https://vocab.example/padding"] = json!("x".repeat(MAX_PRESENTATION_BYTES));
+
+        let refusal = local_verifier()
+            .await
+            .verify_vp(&vp)
+            .await
+            .err()
+            .map(|error| format!("{error:#}"))
+            .expect("refused");
+
+        assert!(refusal.contains("larger than the 256 KiB the gateway verifies"), "{refusal}");
+    }
+
+    #[test]
+    fn document_limits_accept_a_presentation_at_every_limit() {
+        let proof = json!({ "type": "DataIntegrityProof" });
+        let credential = json!({
+            "proof": vec![proof; MAX_CREDENTIAL_PROOFS],
+            "credentialStatus": vec![json!({}); MAX_CREDENTIAL_STATUS_ENTRIES],
+        });
+        let credentials = vec![&credential; MAX_PRESENTATION_CREDENTIALS];
+
+        check_document_limits(&credentials).expect("at every limit");
+    }
+
+    #[test]
+    fn document_limits_count_a_single_status_entry_as_one() {
+        let credential = json!({ "credentialStatus": { "type": "BitstringStatusListEntry" } });
+
+        check_document_limits(&[&credential]).expect("one status entry");
     }
 
     /// `quads` with each blank node replaced by its label in `labels`, sorted: the canonical form,

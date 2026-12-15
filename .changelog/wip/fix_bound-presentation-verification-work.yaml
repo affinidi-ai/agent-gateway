@@ -18,4 +18,15 @@ changes:
         presentation that would take more than 10,000 steps, like a bad
         signature. It also refuses a document that names a blank node like a
         canonical label. Presentations the gateway signs take no steps.
+    - timestamp: '2026-12-15T17:00:00Z'
+      title: Limit a presentation's size, credentials, proofs and status entries
+      description: >-
+        A caller's presentation may now take at most 256 KiB written as
+        JSON and carry at most 16 credentials, each with at most 4 proofs
+        and 8 credentialStatus entries, as a presentation already may carry
+        at most 4 proofs. One that is larger or carries more is refused
+        before any credential in it is resolved or verified, so a single
+        request can no longer make the gateway expand and canonicalise a
+        document of any size, or resolve DIDs and check signatures for an
+        unbounded number of credentials.
   breaking: []

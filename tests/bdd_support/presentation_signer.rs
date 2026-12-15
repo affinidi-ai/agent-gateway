@@ -406,6 +406,26 @@ impl PresentationSigner {
             .await
     }
 
+    /// A [`Self::present_own_credential_addressed_to`] carrying `count` credentials the caller
+    /// issued itself.
+    pub async fn present_own_credentials_addressed_to(
+        &self,
+        count: usize,
+        domain: &str,
+    ) -> Value {
+        let mut credentials = Vec::with_capacity(count);
+        for _ in 0..count {
+            credentials.push(
+                self.signer
+                    .sign_credential(&self.signer.did)
+                    .await,
+            );
+        }
+        self.signer
+            .sign_presentation_for(credentials, ProofTimes::ExpiresIn(Duration::minutes(5)), Some(domain))
+            .await
+    }
+
     /// A [`Self::present_own_credential_addressed_to`] that also carries `property`, a name and its
     /// value, under the presentation's signature.
     pub async fn present_own_credential_with_property_addressed_to(

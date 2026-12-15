@@ -1803,6 +1803,11 @@ clock. A proof with `expires` but no `created` is bounded only by its `expires`,
 in the last 7 minutes before it expires. The gateway mints its own presentations with `created`
 and a 5 minute lifetime.
 
+A presentation may take at most 256 KiB written as JSON, and carry at most 16 credentials, each
+with at most 4 proofs and 8 `credentialStatus` entries. One that is larger or carries more is
+refused before any of its credentials is resolved or verified, like a bad signature. The gateway's
+own presentations take 1 to 13 KB.
+
 Before it canonicalises a presentation or credential signed in an RDF-canonicalised format
 (`eddsa-rdfc-2022` and the other `ssi` formats; not the JCS ones), the gateway runs the same
 canonicalisation on each graph `ssi` builds for it, counting its steps: the document without its

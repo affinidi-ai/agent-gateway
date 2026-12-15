@@ -1,0 +1,27 @@
+Feature: Caller presentation size and credential count
+  A caller's presentation may take at most 256 KiB written as JSON and carry at most 16
+  credentials, each with at most 4 proofs and 8 status entries. A presentation that is larger or
+  carries more is refused before any credential in it is verified, like a bad signature, so the
+  request carries no caller identity.
+
+  Background:
+    Given an A2A surface targeting managed agent "bravo"
+    And the surface has managed identity enabled
+    And managed agent "bravo" response contains the agent-identity extension
+    And the surface has a request policy that requires a verified caller identity
+    And the caller's DID document lists its key for assertions and authentication
+
+  Scenario: A presentation of 16 credentials gives a verified caller identity
+    When the caller sends a request with a presentation of 16 credentials it issued itself
+    Then the response status is 200
+    And managed agent "bravo" received the forwarded request
+
+  Scenario: A presentation of 17 credentials gives no caller identity
+    When the caller sends a request with a presentation of 17 credentials it issued itself
+    Then the response status is 403
+    And managed agent "bravo" was not called
+
+  Scenario: A presentation larger than 256 KiB gives no caller identity
+    When the caller sends a request with a presentation larger than 256 KiB, of a credential it issued itself
+    Then the response status is 403
+    And managed agent "bravo" was not called

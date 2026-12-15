@@ -616,6 +616,33 @@ async fn send_timed_presentation(
     world.presentation_answer_time = Some(sent.elapsed());
 }
 
+#[when(expr = "the caller sends a request with a presentation larger than {int} KiB, of a credential it issued itself")]
+async fn caller_sends_presentation_larger_than(
+    world: &mut SurfaceWorld,
+    kibibytes: usize,
+) {
+    let receiver = access_point_origin(world).await;
+    let presentation = presentation_signer(world)
+        .present_own_credential_with_property_addressed_to(
+            &receiver,
+            ("https://vocab.example/padding", json!("x".repeat(kibibytes * 1024))),
+        )
+        .await;
+    send_presentation(world, presentation, vec![]).await;
+}
+
+#[when(expr = "the caller sends a request with a presentation of {int} credentials it issued itself")]
+async fn caller_sends_presentation_of_own_credentials(
+    world: &mut SurfaceWorld,
+    count: usize,
+) {
+    let receiver = access_point_origin(world).await;
+    let presentation = presentation_signer(world)
+        .present_own_credentials_addressed_to(count, &receiver)
+        .await;
+    send_presentation(world, presentation, vec![]).await;
+}
+
 #[then(expr = "the gateway answered the presentation within {int} second(s)")]
 fn gateway_answered_presentation_within(
     world: &mut SurfaceWorld,
