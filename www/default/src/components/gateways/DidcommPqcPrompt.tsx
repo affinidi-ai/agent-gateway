@@ -62,7 +62,7 @@ export const DidcommPqcPrompt: React.FC<DidcommPqcPromptProps> = ({
             ),
             ...notRestarted.map(
               cp =>
-                `${cp.connection_point_id}: the ML-KEM keys are published, but its listener did not restart (${cp.restart_error}). Restart the gateway so it can open messages sent to the new keys.`
+                `${cp.connection_point_id}: the ML-KEM keys are published, but its listener did not restart. Restart the gateway so it can open messages sent to the new keys.`
             ),
           ].join('; ')
         );
@@ -82,6 +82,7 @@ export const DidcommPqcPrompt: React.FC<DidcommPqcPromptProps> = ({
     return (
       <div
         className="small text-warning mt-1"
+        onClick={e => e.stopPropagation()}
         data-testid={`gateway-didcomm-needs-webvh-${gateway.id}`}
       >
         <i className="fas fa-triangle-exclamation me-1" aria-hidden="true" />
@@ -105,8 +106,8 @@ export const DidcommPqcPrompt: React.FC<DidcommPqcPromptProps> = ({
           <p className="mb-2" data-testid={`gateway-didcomm-pqc-confirm-text-${gateway.id}`}>
             This gateway's DID documents for this connection gain ML-KEM-1024 and ML-KEM-768 keys,
             which are post-quantum safe. Existing keys stay, so messages keep flowing. Peers cache
-            DID documents: another gateway sees the new keys within a day, a mediator within 5
-            minutes.
+            DID documents: another gateway sees the new keys within a day, or longer if it caches
+            DID documents longer, a mediator within 5 minutes.
           </p>
           <AppButton
             variant="primary"

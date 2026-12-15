@@ -3906,9 +3906,9 @@ The **Remote** tab of a remote gateway starts with the **Issuer DIDs** card
 - Under the status of a remote row, `DidcommPqcPrompt` (`components/gateways/`) reads the list's
   `didcomm_key_agreement`. `classical` shows a `gateways.edit` user **Make DIDComm PQC safe**
   (the shared `PqcRotatePrompt`, `gateway-didcomm-pqc-<id>`), which opens an inline confirmation
-  naming the peer cache delays (`-confirm-text-`, `-confirm-`, `-cancel-<id>`) and posts to
+  naming the peer cache delays, a day or longer for a gateway that caches DID documents longer (`-confirm-text-`, `-confirm-`, `-cancel-<id>`) and posts to
   `POST /v1/gateways/{id}/didcomm/ml-kem`; per-connection-point `error`s, `restart_error`s and `publish_error`s (a did:webvh log updated but its
-  did:web form or log storage not) are toasted, then the
+  did:web form or log storage not), each a short fixed message, are toasted, then the
   list reloads. `needs_webvh_domain` shows a warning line instead
   (`gateway-didcomm-needs-webvh-<id>`). Clicks inside it do not open the row.
 

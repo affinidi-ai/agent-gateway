@@ -61,6 +61,23 @@ describe('DidcommPqcPrompt', () => {
     expect(screen.queryByTestId('gateway-didcomm-pqc-gw-1')).not.toBeInTheDocument();
   });
 
+  it('does not open the row when its warning is clicked', async () => {
+    const onRowClick = jest.fn();
+    render(
+      <div onClick={onRowClick}>
+        <DidcommPqcPrompt
+          gateway={{ id: 'gw-1', didcomm_key_agreement: 'needs_webvh_domain' }}
+          canEdit
+          onUpgraded={jest.fn()}
+        />
+      </div>
+    );
+
+    await userEvent.click(screen.getByTestId('gateway-didcomm-needs-webvh-gw-1'));
+
+    expect(onRowClick).not.toHaveBeenCalled();
+  });
+
   it('confirms with the cache delays, then adds the keys and reloads', async () => {
     const onUpgraded = jest.fn();
     mockFetch.mockReturnValue(
@@ -79,7 +96,7 @@ describe('DidcommPqcPrompt', () => {
 
     await userEvent.click(screen.getByTestId('gateway-didcomm-pqc-gw-1'));
     expect(screen.getByTestId('gateway-didcomm-pqc-confirm-text-gw-1')).toHaveTextContent(
-      /within a day.*within 5 minutes/
+      /within a day, or longer if it caches DID documents longer, a mediator within 5 minutes/
     );
     expect(mockFetch).not.toHaveBeenCalled();
 
@@ -97,7 +114,7 @@ describe('DidcommPqcPrompt', () => {
       answer(200, {
         connection_points: [
           { connection_point_id: 'cp-1', outcome: 'upgraded' },
-          { connection_point_id: 'cp-2', error: 'did.json is invalid' },
+          { connection_point_id: 'cp-2', error: 'the ML-KEM keys could not be added' },
         ],
       })
     );
@@ -112,14 +129,20 @@ describe('DidcommPqcPrompt', () => {
     await userEvent.click(screen.getByTestId('gateway-didcomm-pqc-gw-1'));
     await userEvent.click(screen.getByTestId('gateway-didcomm-pqc-confirm-gw-1'));
 
-    await waitFor(() => expect(toast).toHaveBeenCalledWith('error', 'cp-2: did.json is invalid'));
+    await waitFor(() =>
+      expect(toast).toHaveBeenCalledWith('error', 'cp-2: the ML-KEM keys could not be added')
+    );
   });
 
   it('says when a connection point was updated but its listener did not restart', async () => {
     mockFetch.mockReturnValue(
       answer(200, {
         connection_points: [
-          { connection_point_id: 'cp-1', outcome: 'upgraded', restart_error: 'restart timed out' },
+          {
+            connection_point_id: 'cp-1',
+            outcome: 'upgraded',
+            restart_error: 'the listener did not restart',
+          },
         ],
       })
     );
@@ -137,7 +160,7 @@ describe('DidcommPqcPrompt', () => {
     await waitFor(() =>
       expect(toast).toHaveBeenCalledWith(
         'error',
-        expect.stringMatching(/cp-1: .*did not restart \(restart timed out\).*Restart the gateway/)
+        expect.stringMatching(/cp-1: .*did not restart\. Restart the gateway/)
       )
     );
     expect(toast).not.toHaveBeenCalledWith('success', expect.anything());
@@ -150,7 +173,7 @@ describe('DidcommPqcPrompt', () => {
           {
             connection_point_id: 'cp-1',
             outcome: 'upgraded',
-            publish_error: 'the did:web form was not refreshed: disk full',
+            publish_error: 'the did:web form was not refreshed',
           },
         ],
       })
@@ -170,7 +193,7 @@ describe('DidcommPqcPrompt', () => {
       expect(toast).toHaveBeenCalledWith(
         'error',
         expect.stringMatching(
-          /cp-1: .*not every copy.*\(the did:web form was not refreshed: disk full\)\. Publish the new DID version by hand/
+          /cp-1: .*not every copy.*\(the did:web form was not refreshed\)\. Publish the new DID version by hand/
         )
       )
     );
