@@ -1266,6 +1266,21 @@ fn identity_api_prefixes(network_config: &crate::config::NetworkConfig) -> Vec<S
         .collect()
 }
 
+/// A `static` route's files under the dashboard's static-site headers. The route at the path the
+/// dashboard loads avatar files from also gets the avatar files' headers, as the identity API's copy
+/// of those files does, since files stored before uploads were checked by content may not be images.
+fn static_route(
+    prefix: &str,
+    static_path: &str,
+) -> Router {
+    let files = with_static_site_headers(static_files(static_path));
+    if crate::config::route_claims::normalize_route(prefix) == crate::identity::router::AVATAR_URL_PREFIX {
+        crate::identity::router::with_avatar_file_headers(files)
+    } else {
+        files
+    }
+}
+
 fn log_static_route(
     port: u16,
     route_name: &str,
@@ -1881,7 +1896,7 @@ pub async fn build_port_router(
             crate::config::RouteType::Static => {
                 if let Some(ref static_path) = route_config.path {
                     log_static_route(port, route_name, &route_config.prefix, static_path);
-                    let serve_dir = with_static_site_headers(static_files(static_path));
+                    let serve_dir = static_route(&route_config.prefix, static_path);
 
                     if route_config.prefix == "/" {
                         app = app.nest_service("/", serve_dir);
@@ -5174,5 +5189,62 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(&first[..], b"data: first\n\n");
+    }
+}
+
+#[cfg(test)]
+mod static_route_tests {
+    use super::static_route;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    async fn served_headers(
+        prefix: &str,
+        file: &str,
+    ) -> axum::http::HeaderMap {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join(file), b"<html><script>alert(1)</script></html>").expect("write file");
+        let response = static_route(
+            prefix,
+            dir.path()
+                .to_str()
+                .expect("utf-8 path"),
+        )
+        .oneshot(
+            Request::get(format!("/{file}"))
+                .body(axum::body::Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("the static route answers");
+        assert_eq!(response.status(), StatusCode::OK, "{prefix}/{file}");
+        response.headers().clone()
+    }
+
+    /// The dashboard loads an avatar from `/avatars/<file>` at the gateway's root, which the
+    /// example configuration serves through a `static` route. That route gets the avatar files'
+    /// headers, as the identity API's copy does: nothing in a file is sniffed, run or framed.
+    #[tokio::test]
+    async fn the_static_route_the_dashboard_loads_avatars_from_serves_them_as_avatar_files() {
+        for prefix in ["/avatars", "/avatars/", "avatars"] {
+            let headers = served_headers(prefix, "user-1.png").await;
+            assert_eq!(headers["content-type"], "image/png", "{prefix}");
+            assert_eq!(headers["x-content-type-options"], "nosniff", "{prefix}");
+            assert_eq!(
+                headers["content-security-policy"], "default-src 'none'; frame-ancestors 'none'; sandbox",
+                "{prefix}"
+            );
+            assert_eq!(headers["x-frame-options"], "DENY", "{prefix}");
+        }
+    }
+
+    /// Any other `static` route keeps the dashboard's static-site headers.
+    #[tokio::test]
+    async fn another_static_route_keeps_the_static_site_headers() {
+        for prefix in ["/", "/docs", "/avatars-old", "/media/avatars"] {
+            let headers = served_headers(prefix, "page.html").await;
+            assert_eq!(headers["content-security-policy"], "frame-ancestors 'none'", "{prefix}");
+            assert_eq!(headers["x-content-type-options"], "nosniff", "{prefix}");
+        }
     }
 }

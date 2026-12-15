@@ -4,7 +4,8 @@ Feature: An avatar is stored only as the image its bytes are
   else, SVG documents included, is refused and not stored.
 
   Background:
-    Given operator "pete" has the "poweruser" role
+    Given the gateway serves its dashboard
+    And operator "pete" has the "poweruser" role
 
   Scenario: An image sent under another type is stored and served as the image it is
     When operator "pete" uploads a PNG image as their avatar, sent as "image/gif"

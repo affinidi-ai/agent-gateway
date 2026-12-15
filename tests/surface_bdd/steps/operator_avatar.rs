@@ -81,7 +81,8 @@ async fn operator_uploads_svg_avatar(
     upload_avatar(world, &operator, SVG_DOCUMENT, &sent_as).await;
 }
 
-/// The headers the avatar of `operator` is served with, after a `200`.
+/// The headers the avatar of `operator` is served with, after a `200`, at the URL the dashboard
+/// loads it from: `/<avatar_path>` at the gateway's root, not below the Admin API.
 async fn served_avatar_headers(
     world: &mut SurfaceWorld,
     operator: &str,
@@ -90,11 +91,20 @@ async fn served_avatar_headers(
     let path = profile["avatar_path"]
         .as_str()
         .unwrap_or_else(|| panic!("operator '{operator}' must have an avatar: {profile}"));
-    let served = operator_client(world, operator)
-        .send_recorded_json(Method::GET, &format!("/{path}"), None::<&Value>)
+    let port = world
+        .infra
+        .as_ref()
+        .expect("the gateway must be running")
+        .gateway_port;
+    let response = reqwest::Client::new()
+        .get(format!("http://127.0.0.1:{port}/{path}"))
+        .send()
         .await
         .unwrap_or_else(|error| panic!("reading the avatar of operator '{operator}': {error}"));
-    assert_eq!(served.status, 200, "the avatar at {path}");
+    let served = recorded_response(response)
+        .await
+        .expect("reading the avatar");
+    assert_eq!(served.status, 200, "the avatar at /{path}");
     served.headers
 }
 

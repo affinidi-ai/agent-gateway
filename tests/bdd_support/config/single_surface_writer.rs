@@ -934,16 +934,21 @@ fn write_single_surface_config_inner(
 /// The text of the dashboard build's `index.html`, which every dashboard page serves.
 pub const DASHBOARD_PAGE_MARKER: &str = "<title>BDD dashboard</title>";
 
-/// Writes a dashboard build to `www/` and serves it at `/` as the fallback route,
-/// as a deployed gateway does.
+/// Writes a dashboard build to `www/` and serves it at `/` as the fallback route, and the stored
+/// avatar files at `/avatars`, where the dashboard loads them, as a deployed gateway does
+/// (`config/examples/gateway.example.json`).
 fn serve_dashboard(base_dir: &Path) {
     let www = base_dir.join("www");
     std::fs::create_dir_all(&www).unwrap();
     std::fs::write(www.join("index.html"), format!("<!doctype html><html><head>{DASHBOARD_PAGE_MARKER}</head></html>"))
         .unwrap();
+    let avatars = base_dir.join("_storage/avatars");
     edit_gateway_json(base_dir, |gateway| {
         gateway["routes"]["dashboard"] = serde_json::json!({
             "type": "static", "prefix": "/", "path": www.display().to_string(), "fallback": true
+        });
+        gateway["routes"]["avatars"] = serde_json::json!({
+            "type": "static", "prefix": "/avatars", "path": avatars.display().to_string(), "fallback": false
         });
     });
 }

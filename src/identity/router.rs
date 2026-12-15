@@ -3281,23 +3281,18 @@ pub async fn create_identity_api_router(
             ))
             .allow_headers([AUTHORIZATION, CONTENT_TYPE]),
     )
-    .nest_service("/avatars", avatar_files(avatars_path))
+    .nest_service(AVATAR_URL_PREFIX, avatar_files(avatars_path))
 }
 
-/// Serves the avatar files under `avatars_path`, typed by their extension. A browser never sniffs
-/// another type, runs nothing in them and shows them in no frame, whatever their bytes, since files
-/// stored before uploads were checked by content may not be images.
-fn avatar_files(avatars_path: impl AsRef<std::path::Path>) -> Router {
-    Router::new()
-        .fallback_service(
-            ServeDir::new(avatars_path)
-                .precompressed_gzip()
-                .precompressed_br(),
-        )
-        .layer(SetResponseHeaderLayer::if_not_present(
-            CACHE_CONTROL,
-            HeaderValue::from_static("public, max-age=31536000, immutable"),
-        ))
+/// The path the dashboard loads avatar files from, at the gateway's root: a profile's
+/// `avatar_path` is `avatars/<file>`. The identity API serves the same files below its own prefix.
+pub const AVATAR_URL_PREFIX: &str = "/avatars";
+
+/// `router` under the headers of avatar files: a browser never sniffs another type, runs nothing
+/// in them and shows them in no frame, whatever their bytes, since files stored before uploads were
+/// checked by content may not be images. The headers replace any the files had.
+pub fn with_avatar_file_headers(router: Router) -> Router {
+    router
         .layer(SetResponseHeaderLayer::overriding(
             axum::http::header::X_CONTENT_TYPE_OPTIONS,
             HeaderValue::from_static("nosniff"),
@@ -3306,6 +3301,23 @@ fn avatar_files(avatars_path: impl AsRef<std::path::Path>) -> Router {
             axum::http::header::CONTENT_SECURITY_POLICY,
             HeaderValue::from_static("default-src 'none'; frame-ancestors 'none'; sandbox"),
         ))
+}
+
+/// Serves the avatar files under `avatars_path`, typed by their extension, under the headers of
+/// avatar files.
+fn avatar_files(avatars_path: impl AsRef<std::path::Path>) -> Router {
+    with_avatar_file_headers(
+        Router::new()
+            .fallback_service(
+                ServeDir::new(avatars_path)
+                    .precompressed_gzip()
+                    .precompressed_br(),
+            )
+            .layer(SetResponseHeaderLayer::if_not_present(
+                CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=31536000, immutable"),
+            )),
+    )
 }
 
 /// Create a separate router for DID resolution routes at root level

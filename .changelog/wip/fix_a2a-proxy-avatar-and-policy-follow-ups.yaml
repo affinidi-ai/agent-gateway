@@ -43,7 +43,9 @@ changes:
         Avatar files are now served with X-Content-Type-Options nosniff and a
         Content-Security-Policy of default-src 'none', frame-ancestors 'none' and sandbox.
         Files stored before uploads were checked by content may not be images; a browser now
-        takes them for nothing but their extension's type and runs nothing in them.
+        takes them for nothing but their extension's type and runs nothing in them. This holds
+        at /avatars, where the dashboard loads them through a static route as in the example
+        gateway.json, and below the identity API.
     - timestamp: '2026-12-14T20:13:00Z'
       title: Hold a Microsoft Graph profile photo to the avatar size limit
       description: >-

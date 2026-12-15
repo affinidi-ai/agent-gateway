@@ -650,7 +650,8 @@ HTML included, is refused with `400`, and a larger file with `413`. The image is
 content type. Avatar files are served with `X-Content-Type-Options: nosniff` and a
 `Content-Security-Policy` of `default-src 'none'; frame-ancestors 'none'; sandbox`, so a browser
 takes them for nothing else and runs nothing in them, also a file stored before uploads were
-checked. A profile photo fetched from Microsoft Graph at a SAML sign-in is held to the same four
+checked. That holds at `/avatars`, where the dashboard loads them through a `static` route as in
+the example `gateway.json`, and below the identity API. A profile photo fetched from Microsoft Graph at a SAML sign-in is held to the same four
 image types and to 2 MiB: one in another format, or larger, is skipped, and an avatar already
 stored from an earlier sign-in is kept. An upload whose body cannot be read, such as one its
 client cut off, is answered `400`.
