@@ -3281,11 +3281,12 @@ pub async fn create_identity_api_router(
             ))
             .allow_headers([AUTHORIZATION, CONTENT_TYPE]),
     )
-    .nest_service(AVATAR_URL_PREFIX, avatar_files(avatars_path))
+    .nest_service("/avatars", avatar_files(avatars_path))
 }
 
 /// The path the dashboard loads avatar files from, at the gateway's root: a profile's
-/// `avatar_path` is `avatars/<file>`. The identity API serves the same files below its own prefix.
+/// `avatar_path` is `avatars/<file>`. The identity API serves the same files below its own prefix,
+/// at the same path written out, so the route walk in `auth_manager::middleware` can read it.
 pub const AVATAR_URL_PREFIX: &str = "/avatars";
 
 /// `router` under the headers of avatar files: a browser never sniffs another type, runs nothing
