@@ -547,6 +547,13 @@ fn reject_multiple_assertions(xml: &str) -> Result<()> {
 
 const DSIG_NAMESPACE: &[u8] = b"http://www.w3.org/2000/09/xmldsig#";
 
+/// Most elements a response may hold. Real responses hold a few hundred at most.
+const MAX_RESPONSE_ELEMENTS: usize = 10_000;
+/// Most attributes, namespace declarations included, on one element of a response.
+const MAX_ATTRIBUTES_PER_ELEMENT: usize = 32;
+/// Most namespace declarations in scope at any element of a response.
+const MAX_NAMESPACES_IN_SCOPE: usize = 32;
+
 /// The transforms a signature may use: enveloped-signature and canonicalization, none of which
 /// can leave part of the signed element out.
 const ALLOWED_TRANSFORMS: [&str; 7] = [
@@ -593,7 +600,10 @@ fn response_in_response_to(xml: &str) -> Result<Option<String>> {
 /// its one `Reference` must name that element's `ID`, through enveloped-signature and
 /// canonicalization transforms only. A `Response` inside the root, an `Assertion` that is not a
 /// child of the root, or an `ID` given twice is refused too, so that an element the identity
-/// provider signed for another purpose can't be carried in to satisfy xmlsec1.
+/// provider signed for another purpose can't be carried in to satisfy xmlsec1. A response with
+/// more elements, more attributes on one element, or more namespace declarations in scope than
+/// [`MAX_RESPONSE_ELEMENTS`], [`MAX_ATTRIBUTES_PER_ELEMENT`] and [`MAX_NAMESPACES_IN_SCOPE`] is
+/// refused as well, before it takes a verification slot.
 fn check_signature_covers_the_response(xml: &str) -> Result<SignedElement> {
     use quick_xml::NsReader;
     use quick_xml::events::Event;
@@ -602,10 +612,13 @@ fn check_signature_covers_the_response(xml: &str) -> Result<SignedElement> {
     struct Element {
         local_name: Vec<u8>,
         id: Option<String>,
+        namespaces: usize,
     }
 
     let mut reader = NsReader::from_str(xml);
     let mut open: Vec<Element> = Vec::new();
+    let mut elements = 0usize;
+    let mut namespaces_in_scope = 0usize;
     let mut ids = std::collections::HashSet::new();
     let mut signature: Option<(usize, String)> = None;
     let mut signature_read = false;
@@ -619,7 +632,9 @@ fn check_signature_covers_the_response(xml: &str) -> Result<SignedElement> {
             Event::Start(element) => (element, false),
             Event::Empty(element) => (element, true),
             Event::End(_) => {
-                open.pop();
+                if let Some(closed) = open.pop() {
+                    namespaces_in_scope = namespaces_in_scope.saturating_sub(closed.namespaces);
+                }
                 if matches!(signature, Some((depth, _)) if depth == open.len()) {
                     signature_read = true;
                 }
@@ -629,13 +644,31 @@ fn check_signature_covers_the_response(xml: &str) -> Result<SignedElement> {
             _ => continue,
         };
 
+        // xmlsec1's work grows with these counts, faster than with the document's size, and it
+        // runs before the signature is known to be good: a response outside them is refused here.
+        elements += 1;
+        if elements > MAX_RESPONSE_ELEMENTS {
+            anyhow::bail!("SAML response has more than {MAX_RESPONSE_ELEMENTS} elements");
+        }
         let local_name = element
             .local_name()
             .as_ref()
             .to_vec();
         let (mut id, mut uri, mut algorithm) = (None, None, None);
+        let (mut attributes, mut namespaces) = (0usize, 0usize);
         for attribute in element.attributes() {
+            attributes += 1;
+            if attributes > MAX_ATTRIBUTES_PER_ELEMENT {
+                anyhow::bail!("SAML response has an element with more than {MAX_ATTRIBUTES_PER_ELEMENT} attributes");
+            }
             let attribute = attribute.context("Failed to read a SAML response attribute")?;
+            if attribute
+                .key
+                .as_namespace_binding()
+                .is_some()
+            {
+                namespaces += 1;
+            }
             let key = attribute.key.local_name();
             let value = attribute
                 .decoded_and_normalized_value(quick_xml::XmlVersion::Implicit1_0, reader.decoder())
@@ -654,6 +687,11 @@ fn check_signature_covers_the_response(xml: &str) -> Result<SignedElement> {
                 b"Algorithm" => algorithm = Some(value),
                 _ => {}
             }
+        }
+
+        namespaces_in_scope += namespaces;
+        if namespaces_in_scope > MAX_NAMESPACES_IN_SCOPE {
+            anyhow::bail!("SAML response has more than {MAX_NAMESPACES_IN_SCOPE} namespace declarations in scope");
         }
 
         let depth = open.len();
@@ -702,9 +740,10 @@ fn check_signature_covers_the_response(xml: &str) -> Result<SignedElement> {
             }
         }
 
-        open.push(Element { local_name, id });
+        open.push(Element { local_name, id, namespaces });
         if empty {
             open.pop();
+            namespaces_in_scope -= namespaces;
             if matches!(signature, Some((depth, _)) if depth == open.len()) {
                 signature_read = true;
             }
@@ -1641,6 +1680,88 @@ mod tests {
     fn a_signature_on_the_response_naming_it_covers_the_response() {
         let xml = response(&format!("{}{}", enveloped("#_response"), assertion(&enveloped("#_assertion"))));
         assert_eq!(check_signature_covers_the_response(&xml).unwrap(), SignedElement::Response);
+    }
+
+    /// A signed assertion carrying `values` attribute values, each declaring its own namespaces
+    /// as some identity providers do.
+    fn assertion_with_values(values: usize) -> String {
+        let value = r#"<saml:AttributeValue xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:type="xs:string">group</saml:AttributeValue>"#;
+        format!(
+            r#"<saml:Assertion ID="_assertion"><saml:Issuer>idp</saml:Issuer>{}<saml:Subject/><saml:AttributeStatement><saml:Attribute Name="groups">{}</saml:Attribute></saml:AttributeStatement></saml:Assertion>"#,
+            enveloped("#_assertion"),
+            value.repeat(values)
+        )
+    }
+
+    #[test]
+    fn a_response_with_many_attribute_values_is_within_the_limits() {
+        // Namespaces declared on each value are in scope there only, so they do not add up.
+        let xml = response(&assertion_with_values(2_000));
+        assert_eq!(check_signature_covers_the_response(&xml).unwrap(), SignedElement::Assertion);
+    }
+
+    #[test]
+    fn a_response_with_too_many_elements_is_refused() {
+        let xml = response(&assertion_with_values(MAX_RESPONSE_ELEMENTS));
+        let error = check_signature_covers_the_response(&xml).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("more than 10000 elements"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn an_element_with_too_many_attributes_is_refused() {
+        let attributes: String = (0..=MAX_ATTRIBUTES_PER_ELEMENT)
+            .map(|i| format!(r#" a{i}="v""#))
+            .collect();
+        let xml =
+            response(&format!("<x:Pad xmlns:x=\"urn:pad\"{attributes}/>{}", assertion(&enveloped("#_assertion"))));
+        let error = check_signature_covers_the_response(&xml).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("more than 32 attributes"),
+            "{error}"
+        );
+
+        let within: String = (1..MAX_ATTRIBUTES_PER_ELEMENT)
+            .map(|i| format!(r#" a{i}="v""#))
+            .collect();
+        let xml = response(&format!("<x:Pad xmlns:x=\"urn:pad\"{within}/>{}", assertion(&enveloped("#_assertion"))));
+        assert_eq!(check_signature_covers_the_response(&xml).unwrap(), SignedElement::Assertion);
+    }
+
+    #[test]
+    fn too_many_namespace_declarations_in_scope_are_refused() {
+        // Declared on nested elements, so all of them are in scope at the innermost one.
+        let open: String = (0..MAX_NAMESPACES_IN_SCOPE)
+            .map(|i| format!(r#"<x:Pad xmlns:p{i}="urn:p:{i}">"#))
+            .collect();
+        let close = "</x:Pad>".repeat(MAX_NAMESPACES_IN_SCOPE);
+        let xml = response(&format!(
+            "<samlp:Extensions xmlns:x=\"urn:pad\">{open}{close}</samlp:Extensions>{}",
+            assertion(&enveloped("#_assertion"))
+        ));
+        let error = check_signature_covers_the_response(&xml).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("more than 32 namespace declarations in scope"),
+            "{error}"
+        );
+
+        // The same declarations on sibling elements are each in scope on their own element only.
+        let siblings: String = (0..MAX_NAMESPACES_IN_SCOPE * 4)
+            .map(|i| format!(r#"<x:Pad xmlns:p{i}="urn:p:{i}"/>"#))
+            .collect();
+        let xml = response(&format!(
+            "<samlp:Extensions xmlns:x=\"urn:pad\">{siblings}</samlp:Extensions>{}",
+            assertion(&enveloped("#_assertion"))
+        ));
+        assert_eq!(check_signature_covers_the_response(&xml).unwrap(), SignedElement::Assertion);
     }
 
     /// A response answering `answered` whose assertion's `SubjectConfirmationData` names

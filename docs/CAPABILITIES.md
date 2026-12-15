@@ -554,7 +554,9 @@ five minutes and is accepted once: when only the assertion is signed, its
 itself must be signed, so a signed assertion cannot be sent again around another sign-in. The
 gateway holds at most 100,000 unfinished SAML sign-ins;
 past that, each new sign-in drops the oldest unfinished one. A response that answers no
-unfinished sign-in is refused before its signature is checked. At most four signatures are
+unfinished sign-in is refused before its signature is checked, and so is a response with more
+than 10,000 elements, more than 32 attributes on one element or more than 32 namespace
+declarations in scope. At most four signatures are
 checked at once, each by an `xmlsec1` run that gets only `PATH` from the gateway's environment
 and is stopped after 10 seconds; a response that waits more than 2 seconds for a free check
 gets a 503 page. Like `/api/saml/login`, `/api/saml/acs` answers only a page the browser opens:
