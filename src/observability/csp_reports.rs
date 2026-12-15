@@ -134,6 +134,7 @@ impl MinuteLimit {
         }
     }
 
+    #[cfg(test)]
     fn admits(
         &self,
         minute: u64,
