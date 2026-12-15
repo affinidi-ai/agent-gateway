@@ -125,7 +125,7 @@ impl ListenerInfo {
             metadata.borrow(),
             self.client.ml_kem_identity(),
             peer_did,
-            |sender| admits_sender(&self.inbound_acl, sender),
+            |sender| is_known_peer(&self.inbound_acl, sender),
         )
         .await;
         if refused {
@@ -2507,13 +2507,13 @@ pub(crate) async fn inbound_acl_for(
     }
 }
 
-/// Whether `inbound_acl` lets `sender` send to the connection point.
-fn admits_sender(
+/// Whether `inbound_acl` names `sender` as a known peer; an open one names nobody.
+fn is_known_peer(
     inbound_acl: &InboundAcl,
     sender: &str,
 ) -> bool {
     match inbound_acl {
-        InboundAcl::Open => true,
+        InboundAcl::Open => false,
         InboundAcl::Peers(peers) => peers
             .iter()
             .any(|peer| peer == sender),
@@ -3233,7 +3233,7 @@ async fn process_messages<CS: super::ConnectionPointStore + 'static>(
                     &downgrade_receiver,
                     &metadata,
                     client.ml_kem_identity(),
-                    |sender| admits_sender(inbound_acl, sender),
+                    |sender| is_known_peer(inbound_acl, sender),
                 )
                 .await
                 {
@@ -5025,6 +5025,15 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
     use std::time::Duration;
+
+    #[test]
+    fn only_a_peer_on_the_list_is_a_known_peer() {
+        let peers = super::InboundAcl::Peers(vec!["did:example:peer".to_string()]);
+
+        assert!(super::is_known_peer(&peers, "did:example:peer"));
+        assert!(!super::is_known_peer(&peers, "did:example:stranger"));
+        assert!(!super::is_known_peer(&super::InboundAcl::Open, "did:example:peer"));
+    }
 
     #[test]
     fn a_peer_past_its_open_rate_is_refused_without_slowing_other_peers() {

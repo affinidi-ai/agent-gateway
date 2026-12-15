@@ -309,8 +309,9 @@ fn sender_and_recipient<'a>(
 /// message must be refused. `ml_kem_identity` is the receiving DID when it publishes ML-KEM
 /// keys; without it nothing is expected to be post-quantum. `receiver` names the receiving
 /// connection in logs and the alert, e.g. `Connection point 'acme'`. `admitted` says whether the
-/// receiver's inbound ACL lets the authenticated sender DID in; only admitted senders are
-/// recorded, and only their post-quantum messages refresh a cached classical document of theirs
+/// authenticated sender DID is a known peer of the receiver (on its peer list, or the trust
+/// registry); only known peers are recorded, and only their post-quantum messages refresh a cached
+/// classical document of theirs
 /// (see [`crate::gateways::peer_document`]).
 pub async fn check_inbound(
     receiver: &str,
@@ -322,7 +323,7 @@ pub async fn check_inbound(
 }
 
 /// [`check_inbound`] for a reply to a message sent to `peer_did`: only a reply that peer
-/// authenticated, and `admitted` lets in, is recorded.
+/// authenticated, and `admitted` accepts, is recorded.
 pub async fn check_reply(
     receiver: &str,
     metadata: &UnpackMetadata,
@@ -619,6 +620,27 @@ mod tests {
                 .await
                 .unwrap(),
             Observation::Downgrade { alert: true }
+        );
+    }
+
+    #[tokio::test]
+    async fn only_a_sender_the_receiver_knows_is_recorded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = PeerEnvelopeStore::new(tmp.path().to_path_buf(), false)
+            .await
+            .unwrap();
+        let message = metadata(PEER, US, true);
+
+        assert!(!check_inbound_in(Some(&store), "test", &message, Some(US), |_| false).await);
+        assert_eq!(store.get(PEER, US), None, "an open receiver leaves the store empty");
+
+        assert!(!check_inbound_in(Some(&store), "test", &message, Some(US), |sender| sender == PEER).await);
+        assert_eq!(
+            store
+                .get(PEER, US)
+                .unwrap()
+                .last_envelope,
+            Envelope::PostQuantum
         );
     }
 
