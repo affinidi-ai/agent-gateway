@@ -382,7 +382,7 @@ async fn check_inbound_in(
     ml_kem_identity: Option<&str>,
     admitted: impl FnOnce(&str) -> bool,
 ) -> bool {
-    let (Some(store), Some(ml_kem_identity)) = (store, ml_kem_identity) else {
+    let Some(ml_kem_identity) = ml_kem_identity else {
         return false;
     };
     let Some((peer_did, recipient_did)) = sender_and_recipient(metadata, ml_kem_identity) else {
@@ -395,6 +395,9 @@ async fn check_inbound_in(
     if post_quantum {
         crate::gateways::peer_document::on_post_quantum_from(peer_did).await;
     }
+    let Some(store) = store else {
+        return false;
+    };
     let observation = match store
         .observe(peer_did, recipient_did, post_quantum)
         .await
@@ -707,6 +710,21 @@ mod tests {
                 .unwrap(),
             Observation::Downgrade { alert: true }
         );
+    }
+
+    #[tokio::test]
+    async fn a_known_post_quantum_sender_is_checked_without_a_store() {
+        let message = metadata(PEER, US, true);
+        let mut checked = false;
+
+        let refused = check_inbound_in(None, "test", &message, Some(US), |sender| {
+            checked = sender == PEER;
+            checked
+        })
+        .await;
+
+        assert!(!refused);
+        assert!(checked, "the sender must be admitted-checked even when no store is open");
     }
 
     #[tokio::test]
