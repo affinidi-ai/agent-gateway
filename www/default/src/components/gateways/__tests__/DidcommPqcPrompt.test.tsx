@@ -2,7 +2,7 @@ import React from 'react';
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import '@testing-library/jest-dom';
-import { DidcommPqcPrompt, NEEDS_WEBVH_DOMAIN_MESSAGE } from '../DidcommPqcPrompt';
+import { DidcommPqcPrompt, NEEDS_WEBVH_DOMAIN_MESSAGE, formatPeerWait } from '../DidcommPqcPrompt';
 import { apiClient } from '../../../api';
 import { showToast } from '../../../utils/toaster';
 
@@ -46,7 +46,7 @@ describe('DidcommPqcPrompt', () => {
     expect(container).toBeEmptyDOMElement();
   });
 
-  it('says a did:peer or did:key connection needs a did:webvh domain, with no prompt', () => {
+  it('says ML-KEM is not yet supported for did:peer and did:key, with no prompt', () => {
     render(
       <DidcommPqcPrompt
         gateway={{ id: 'gw-1', didcomm_key_agreement: 'needs_webvh_domain' }}
@@ -107,6 +107,98 @@ describe('DidcommPqcPrompt', () => {
       method: 'POST',
     });
     expect(toast).toHaveBeenCalledWith('success', expect.stringContaining('DIDComm keys updated'));
+  });
+
+  it('formats the peer cache wait in hours, then days', () => {
+    expect(formatPeerWait(300)).toBe('1 hour');
+    expect(formatPeerWait(86400)).toBe('24 hours');
+    expect(formatPeerWait(172800)).toBe('48 hours');
+    expect(formatPeerWait(172801)).toBe('3 days');
+    expect(formatPeerWait(604800)).toBe('7 days');
+  });
+
+  it('tells the operator how long peers may take, from the answer', async () => {
+    mockFetch.mockReturnValue(
+      answer(200, {
+        connection_points: [{ connection_point_id: 'cp-1', outcome: 'upgraded' }],
+        peer_cache_seconds: 259200,
+      })
+    );
+    render(
+      <DidcommPqcPrompt
+        gateway={{ id: 'gw-1', didcomm_key_agreement: 'classical' }}
+        canEdit
+        onUpgraded={jest.fn()}
+      />
+    );
+
+    await userEvent.click(screen.getByTestId('gateway-didcomm-pqc-gw-1'));
+    await userEvent.click(screen.getByTestId('gateway-didcomm-pqc-confirm-gw-1'));
+
+    await waitFor(() =>
+      expect(toast).toHaveBeenCalledWith(
+        'success',
+        'DIDComm keys updated. Peers see them once their caches refresh, within 3 days.'
+      )
+    );
+  });
+
+  it('reads the per-point errors of a 500 answer and reloads', async () => {
+    const onUpgraded = jest.fn();
+    mockFetch.mockReturnValue(
+      answer(500, {
+        connection_points: [
+          { connection_point_id: 'cp-1', error: 'the ML-KEM keys could not be added' },
+        ],
+        peer_cache_seconds: 86400,
+      })
+    );
+    render(
+      <DidcommPqcPrompt
+        gateway={{ id: 'gw-1', didcomm_key_agreement: 'classical' }}
+        canEdit
+        onUpgraded={onUpgraded}
+      />
+    );
+
+    await userEvent.click(screen.getByTestId('gateway-didcomm-pqc-gw-1'));
+    await userEvent.click(screen.getByTestId('gateway-didcomm-pqc-confirm-gw-1'));
+
+    await waitFor(() =>
+      expect(toast).toHaveBeenCalledWith('error', 'cp-1: the ML-KEM keys could not be added')
+    );
+    expect(toast).not.toHaveBeenCalledWith('success', expect.anything());
+  });
+
+  it('says when the downgrade grace start was not recorded', async () => {
+    mockFetch.mockReturnValue(
+      answer(200, {
+        connection_points: [
+          {
+            connection_point_id: 'cp-1',
+            outcome: 'upgraded',
+            grace_error: 'the downgrade grace start was not recorded',
+          },
+        ],
+      })
+    );
+    render(
+      <DidcommPqcPrompt
+        gateway={{ id: 'gw-1', didcomm_key_agreement: 'classical' }}
+        canEdit
+        onUpgraded={jest.fn()}
+      />
+    );
+
+    await userEvent.click(screen.getByTestId('gateway-didcomm-pqc-gw-1'));
+    await userEvent.click(screen.getByTestId('gateway-didcomm-pqc-confirm-gw-1'));
+
+    await waitFor(() =>
+      expect(toast).toHaveBeenCalledWith(
+        'error',
+        expect.stringMatching(/cp-1: the downgrade grace start was not recorded, so peers/)
+      )
+    );
   });
 
   it('names each connection point that could not be updated', async () => {

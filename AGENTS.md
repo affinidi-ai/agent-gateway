@@ -246,7 +246,7 @@ _Verifiable Trust Agent tab and Gateway signing_ in
 
 A remote gateway on the Gateways list whose `didcomm_key_agreement` is `classical` shows a
 `gateways.edit` user **Make DIDComm PQC safe**, which confirms and posts to
-`POST /v1/gateways/{id}/didcomm/ml-kem`; `needs_webvh_domain` says it needs a did:webvh domain.
+`POST /v1/gateways/{id}/didcomm/ml-kem`; `needs_webvh_domain` says ML-KEM is not yet supported for did:peer and did:key connection points.
 See [`docs/FABRIC.md`](docs/FABRIC.md#moving-a-connection-to-ml-kem-key-agreement).
 
 Wherever a signing key is chosen (a surface, an issuer, Gateway signing) the field is **Signing key

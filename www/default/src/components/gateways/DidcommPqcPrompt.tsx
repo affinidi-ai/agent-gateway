@@ -19,10 +19,34 @@ interface ConnectionPointUpgrade {
   error?: string | null;
   restart_error?: string | null;
   publish_error?: string | null;
+  grace_error?: string | null;
 }
 
+interface MlKemResponse {
+  connection_points: ConnectionPointUpgrade[];
+  peer_cache_seconds?: number;
+}
+
+const HOUR_SECONDS = 3600;
+
+/** The wait in whole hours up to 48 hours, then in days, rounded up. */
+export const formatPeerWait = (seconds: number): string => {
+  const hours = Math.max(1, Math.ceil(seconds / HOUR_SECONDS));
+  if (hours <= 48) return `${hours} hour${hours === 1 ? '' : 's'}`;
+  return `${Math.ceil(hours / 24)} days`;
+};
+
+const parseUpgrade = (text: string): MlKemResponse | null => {
+  try {
+    const body = JSON.parse(text);
+    return Array.isArray(body?.connection_points) ? body : null;
+  } catch {
+    return null;
+  }
+};
+
 export const NEEDS_WEBVH_DOMAIN_MESSAGE =
-  'DIDComm with this gateway is not PQC safe: its did:peer or did:key identity cannot carry ML-KEM keys. It needs a did:webvh domain.';
+  'DIDComm with this gateway is not PQC safe: ML-KEM is not yet supported for its did:peer and did:key connection points. Connecting with a did:webvh domain is the way to get it today.';
 
 /**
  * Offers to add ML-KEM-1024 and ML-KEM-768 keys to a remote gateway's DIDComm
@@ -43,15 +67,17 @@ export const DidcommPqcPrompt: React.FC<DidcommPqcPromptProps> = ({
         `/api/v1/gateways/${encodeURIComponent(gateway.id)}/didcomm/ml-kem`,
         { method: 'POST' }
       );
-      if (!response.ok) {
-        showToast('error', (await response.text()) || 'The DIDComm keys could not be updated.');
+      const text = await response.text();
+      const body = parseUpgrade(text);
+      if (!body) {
+        showToast('error', (!response.ok && text) || 'The DIDComm keys could not be updated.');
         return;
       }
-      const body: { connection_points: ConnectionPointUpgrade[] } = await response.json();
       const failed = body.connection_points.filter(cp => cp.error);
       const notRestarted = body.connection_points.filter(cp => cp.restart_error);
       const notPublished = body.connection_points.filter(cp => cp.publish_error);
-      if (failed.length || notRestarted.length || notPublished.length) {
+      const graceUnrecorded = body.connection_points.filter(cp => cp.grace_error);
+      if (failed.length || notRestarted.length || notPublished.length || graceUnrecorded.length) {
         showToast(
           'error',
           [
@@ -60,6 +86,10 @@ export const DidcommPqcPrompt: React.FC<DidcommPqcPromptProps> = ({
               cp =>
                 `${cp.connection_point_id}: the DID log has the ML-KEM keys, but not every copy peers read was updated (${cp.publish_error}). Publish the new DID version by hand.`
             ),
+            ...graceUnrecorded.map(
+              cp =>
+                `${cp.connection_point_id}: ${cp.grace_error}, so peers whose caches still hold the earlier document may be taken for downgrades.`
+            ),
             ...notRestarted.map(
               cp =>
                 `${cp.connection_point_id}: the ML-KEM keys are published, but its listener did not restart. Restart the gateway so it can open messages sent to the new keys.`
@@ -67,7 +97,12 @@ export const DidcommPqcPrompt: React.FC<DidcommPqcPromptProps> = ({
           ].join('; ')
         );
       } else {
-        showToast('success', 'DIDComm keys updated. Peers see them once their caches refresh.');
+        showToast(
+          'success',
+          body.peer_cache_seconds
+            ? `DIDComm keys updated. Peers see them once their caches refresh, within ${formatPeerWait(body.peer_cache_seconds)}.`
+            : 'DIDComm keys updated. Peers see them once their caches refresh.'
+        );
       }
       setConfirming(false);
       await onUpgraded();

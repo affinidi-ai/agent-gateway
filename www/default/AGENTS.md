@@ -3907,10 +3907,15 @@ The **Remote** tab of a remote gateway starts with the **Issuer DIDs** card
   `didcomm_key_agreement`. `classical` shows a `gateways.edit` user **Make DIDComm PQC safe**
   (the shared `PqcRotatePrompt`, `gateway-didcomm-pqc-<id>`), which opens an inline confirmation
   naming the peer cache delays, a day or longer for a gateway that caches DID documents longer (`-confirm-text-`, `-confirm-`, `-cancel-<id>`) and posts to
-  `POST /v1/gateways/{id}/didcomm/ml-kem`; per-connection-point `error`s, `restart_error`s and `publish_error`s (a did:webvh log updated but its
-  did:web form or log storage not), each a short fixed message, are toasted, then the
-  list reloads. `needs_webvh_domain` shows a warning line instead
-  (`gateway-didcomm-needs-webvh-<id>`). Clicks inside it do not open the row.
+  `POST /v1/gateways/{id}/didcomm/ml-kem`; per-connection-point `error`s, `restart_error`s,
+  `publish_error`s (a did:webvh log updated but its did:web form or log storage not) and
+  `grace_error`s, each a short fixed message, are toasted, then the list reloads. A `409` or
+  `500` answer carries the same body, so its per-point errors are toasted too. The success toast
+  says how long peers may take to see the keys, from the returned `peer_cache_seconds` (hours, or
+  days from 48 hours). `needs_webvh_domain` shows a warning line instead
+  (`gateway-didcomm-needs-webvh-<id>`) saying ML-KEM is not yet supported for did:peer and did:key
+  connection points and that a did:webvh domain is the way to get it today. Clicks inside it do
+  not open the row.
 
 ## Remote gateway exposure
 

@@ -38,7 +38,7 @@ export interface GatewayListItem extends GatewayRecord {
   didcomm_key_agreement?: DidcommKeyAgreement;
 }
 
-/** `post_quantum`: ML-KEM-1024 published; `needs_webvh_domain`: a did:key/did:peer identity that cannot carry it. */
+/** `post_quantum`: ML-KEM-1024 published; `needs_webvh_domain`: a did:key/did:peer identity, for which ML-KEM is not yet supported. */
 export type DidcommKeyAgreement = 'post_quantum' | 'classical' | 'needs_webvh_domain';
 
 /** Whether a gateway is still waiting to be connected or approved. */
