@@ -39,7 +39,7 @@ changes:
   removed: []
   security:
     - timestamp: '2026-12-08T00:00:00Z'
-      title: Run nothing from a .venv another user owns or git tracks in any make target
+      title: Run nothing from a .venv another user owns or git tracks for changelog tooling
       description: >-
         make install-python-deps now leaves an existing .venv alone, without running its python3
         or pip, when the .venv directory or its bin directory is not owned by the current user,
@@ -47,7 +47,9 @@ changes:
         else, or committed to the repository, is never executed. It says
         to remove .venv and re-run. make install-deps, make lint-changelog and the CI targets that
         run the changelog tooling treat such a .venv as absent and use the python3 on PATH, and
-        make python-deps-lock refuses it.
+        make python-deps-lock refuses it. When the python3 on PATH is that .venv's own, as in a
+        shell that activated it, these targets stop without running Python and say to remove
+        .venv and take it off PATH.
     - timestamp: '2026-12-08T00:00:00Z'
       title: Install pip-tools only into a .venv python3 that runs in a virtual environment
       description: >-
