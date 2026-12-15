@@ -130,12 +130,13 @@ fn verification_methods(document: &Value) -> &[Value] {
 /// Publishes an ML-KEM-1024 and an ML-KEM-768 key agreement key in the DID document of
 /// `connection_point`, whose key folder is under `storage_path`, and stores their secrets after
 /// its other keys. When anything fails, the published document and the stored keys stay as they
-/// were.
+/// were. Once a did:webvh log version is appended, a failure to refresh its did:web form or the
+/// DID log storage no longer undoes it: the upgrade is returned with that failure.
 pub async fn add_ml_kem_keys(
     connection_point: &GatewayConnectionPoint,
     storage_path: &Path,
     log_storage: Option<&std::sync::Arc<dyn crate::storage::DidLogStorage>>,
-) -> std::result::Result<Upgrade, UpgradeError> {
+) -> std::result::Result<(Upgrade, Option<String>), UpgradeError> {
     use crate::storage::file_lock::LockOutcome;
 
     let did = &connection_point.connection_point_did;
@@ -155,7 +156,7 @@ pub async fn add_ml_kem_keys(
     let upgrade = match connection_point.did_method {
         #[cfg(feature = "didwebvh")]
         ConnectionPointDidMethod::Webvh => upgrade_webvh(&dir, did, log_storage).await?,
-        ConnectionPointDidMethod::Web => upgrade_web(&dir, did).await?,
+        ConnectionPointDidMethod::Web => (upgrade_web(&dir, did).await?, None),
         ConnectionPointDidMethod::Peer => return Err(UpgradeError::NeedsWebvhDomain(did.clone())),
     };
     Ok(upgrade)
@@ -174,6 +175,11 @@ pub struct ConnectionPointUpgrade {
     /// keys, but the running listener holds only the earlier secrets until the gateway restarts.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub restart_error: Option<String>,
+    /// Why the new DID version did not reach every place peers read it after an upgrade: the
+    /// DID log is updated, but the did:web form or the DID log storage is not, so it stays
+    /// classical there until it is published by hand.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub publish_error: Option<String>,
 }
 
 /// Moves every connection point in `connection_points` that can carry ML-KEM keys to them, then,
@@ -198,7 +204,10 @@ pub async fn upgrade_connection_points(
         let did = point
             .connection_point_did
             .clone();
-        let result = add_ml_kem_keys(point, storage_path, log_storage).await;
+        let (result, publish_error) = match add_ml_kem_keys(point, storage_path, log_storage).await {
+            Ok((outcome, publish_error)) => (Ok(outcome), publish_error),
+            Err(e) => (Err(e), None),
+        };
         let mut restart_error = None;
         if matches!(result, Ok(Upgrade::Upgraded)) {
             if let Some(store) = crate::gateways::peer_envelope::global()
@@ -237,6 +246,7 @@ pub async fn upgrade_connection_points(
             outcome,
             error,
             restart_error,
+            publish_error,
         });
     }
     Some(results)
@@ -271,7 +281,7 @@ async fn upgrade_webvh(
     dir: &Path,
     did: &str,
     log_storage: Option<&std::sync::Arc<dyn crate::storage::DidLogStorage>>,
-) -> Result<Upgrade> {
+) -> Result<(Upgrade, Option<String>)> {
     use crate::identity::didwebvh::handlers::{build_signing_secret, build_webvh_state, generate_parallel_did_web};
     use crate::identity::didwebvh::signing_key_repair::{latest_entry, log_entries, wait_before_next_version};
     use affinidi_tdk_common::secrets_resolver::secrets::SecretMaterial;
@@ -289,7 +299,7 @@ async fn upgrade_webvh(
         .cloned()
         .context("DID log entry has no state")?;
     if publishes_ml_kem_1024(&document) {
-        return Ok(Upgrade::Unchanged);
+        return Ok((Upgrade::Unchanged, None));
     }
     let existing = stored_secrets_without_strays(dir, &document).await?;
     let update_key = match existing
@@ -330,6 +340,7 @@ async fn upgrade_webvh(
         return Err(e);
     }
 
+    let mut publish_errors = Vec::new();
     let entry: Value = serde_json::from_str(&entry_json)?;
     if let Some(scid) = did.split(':').nth(2) {
         let parallel = generate_parallel_did_web(&entry["state"], did, scid);
@@ -337,6 +348,7 @@ async fn upgrade_webvh(
             crate::storage::did_artifacts::write_did_document(dir, &serde_json::to_string_pretty(&parallel)?).await
         {
             tracing::warn!("Could not refresh the did:web form of {did}: {e:#}");
+            publish_errors.push(format!("the did:web form was not refreshed: {e:#}"));
         }
     }
     if let Some(storage) = log_storage
@@ -345,8 +357,9 @@ async fn upgrade_webvh(
             .await
     {
         tracing::warn!("Could not add the new version of {did} to the DID log storage: {e:#}");
+        publish_errors.push(format!("the DID log storage was not updated: {e:#}"));
     }
-    Ok(Upgrade::Upgraded)
+    Ok((Upgrade::Upgraded, (!publish_errors.is_empty()).then(|| publish_errors.join("; "))))
 }
 
 /// One past the highest `#key-N` fragment in `document`.
@@ -519,11 +532,12 @@ mod tests {
         let point = web_connection_point(storage.path()).await;
         assert_eq!(posture(&point, storage.path()).await, KeyAgreementPosture::Classical);
 
-        let outcome = add_ml_kem_keys(&point, storage.path(), None)
+        let (outcome, publish_error) = add_ml_kem_keys(&point, storage.path(), None)
             .await
             .unwrap();
 
         assert_eq!(outcome, Upgrade::Upgraded);
+        assert_eq!(publish_error, None);
         let document = load_did_json(storage.path(), &point).await;
         assert_eq!(key_agreement_ids(&document), ["key-2", "key-3", "key-4"]);
         assert!(publishes_ml_kem_1024(&document));
@@ -539,7 +553,7 @@ mod tests {
             add_ml_kem_keys(&point, storage.path(), None)
                 .await
                 .unwrap(),
-            Upgrade::Unchanged
+            (Upgrade::Unchanged, None)
         );
         assert_eq!(load_did_json(storage.path(), &point).await, document);
     }
@@ -680,11 +694,12 @@ mod tests {
         let point = connection_point(&id, &did, ConnectionPointDidMethod::Webvh);
         assert_eq!(posture(&point, storage.path()).await, KeyAgreementPosture::Classical);
 
-        let outcome = add_ml_kem_keys(&point, storage.path(), None)
+        let (outcome, publish_error) = add_ml_kem_keys(&point, storage.path(), None)
             .await
             .unwrap();
 
         assert_eq!(outcome, Upgrade::Upgraded);
+        assert_eq!(publish_error, None);
         let dir = storage.path().join(&id);
         let log = crate::storage::did_artifacts::read_did_log_raw(&dir)
             .await
@@ -704,7 +719,52 @@ mod tests {
             add_ml_kem_keys(&point, storage.path(), None)
                 .await
                 .unwrap(),
-            Upgrade::Unchanged
+            (Upgrade::Unchanged, None)
+        );
+    }
+
+    #[cfg(feature = "didwebvh")]
+    #[tokio::test]
+    async fn a_did_web_form_that_cannot_be_refreshed_is_reported_with_the_upgrade() {
+        use crate::gateways::connection_points::handlers::generate_connection_point_identity_webvh;
+
+        let storage = tempfile::tempdir().unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let (did, _, _) = generate_connection_point_identity_webvh(
+            &id,
+            "example.com",
+            storage.path(),
+            "https://mediator.example.com",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let point = connection_point(&id, &did, ConnectionPointDidMethod::Webvh);
+        let did_json = storage
+            .path()
+            .join(&id)
+            .join("did.json");
+        tokio::fs::remove_file(&did_json)
+            .await
+            .unwrap();
+        tokio::fs::create_dir(&did_json)
+            .await
+            .unwrap();
+
+        let results = upgrade_connection_points(std::slice::from_ref(&point), storage.path(), None, None)
+            .await
+            .unwrap();
+
+        assert_eq!(results[0].outcome, Some(Upgrade::Upgraded));
+        assert!(results[0].error.is_none());
+        let publish_error = results[0]
+            .publish_error
+            .as_deref()
+            .unwrap();
+        assert!(
+            publish_error.starts_with("the did:web form was not refreshed: writing DID document "),
+            "{publish_error}"
         );
     }
 }

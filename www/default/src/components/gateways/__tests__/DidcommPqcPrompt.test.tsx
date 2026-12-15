@@ -143,6 +143,40 @@ describe('DidcommPqcPrompt', () => {
     expect(toast).not.toHaveBeenCalledWith('success', expect.anything());
   });
 
+  it('says when a connection point was updated but its DID copies were not all published', async () => {
+    mockFetch.mockReturnValue(
+      answer(200, {
+        connection_points: [
+          {
+            connection_point_id: 'cp-1',
+            outcome: 'upgraded',
+            publish_error: 'the did:web form was not refreshed: disk full',
+          },
+        ],
+      })
+    );
+    render(
+      <DidcommPqcPrompt
+        gateway={{ id: 'gw-1', didcomm_key_agreement: 'classical' }}
+        canEdit
+        onUpgraded={jest.fn()}
+      />
+    );
+
+    await userEvent.click(screen.getByTestId('gateway-didcomm-pqc-gw-1'));
+    await userEvent.click(screen.getByTestId('gateway-didcomm-pqc-confirm-gw-1'));
+
+    await waitFor(() =>
+      expect(toast).toHaveBeenCalledWith(
+        'error',
+        expect.stringMatching(
+          /cp-1: .*not every copy.*\(the did:web form was not refreshed: disk full\)\. Publish the new DID version by hand/
+        )
+      )
+    );
+    expect(toast).not.toHaveBeenCalledWith('success', expect.anything());
+  });
+
   it('shows the refusal and keeps the confirmation open', async () => {
     mockFetch.mockReturnValue(answer(503, 'A Standby node does not change DID documents'));
     render(

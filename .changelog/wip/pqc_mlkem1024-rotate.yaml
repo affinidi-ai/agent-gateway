@@ -13,6 +13,8 @@ changes:
         did_cache.ttl_seconds if longer), while older peers may still use their cached classical
         documents, a classical message to an updated connection point is not taken for a
         DIDComm downgrade.
+        A did:webvh whose did:web form or DID log storage could not be updated after the new
+        log version is reported in publish_error, and the dashboard says so.
   changed: []
   fixed: []
   removed: []

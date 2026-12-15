@@ -621,8 +621,11 @@ others, then the listener restarts to load them. A connection point already publ
 ML-KEM-1024 is left `unchanged`. A failure leaves that document and its keys as they were and
 is reported in its `error`; the others still move. A listener that does not restart is reported
 in `restart_error`: the document already advertises the ML-KEM keys, but until the gateway
-restarts that listener cannot open messages sent to them. Classical keys stay, so peers keep
-working meanwhile.
+restarts that listener cannot open messages sent to them. A did:webvh whose new log version
+was appended but whose did:web form or DID log storage could not be updated is reported in
+`publish_error`: the outcome is still `upgraded`, a second run finds the log already updated and
+changes nothing, and peers reading the did:web form see classical keys until it is published by
+hand. Classical keys stay, so peers keep working meanwhile.
 
 did:peer and did:key cannot carry ML-KEM keys. A gateway with only those answers `422`; it needs
 a new pairing on a did:webvh domain.
