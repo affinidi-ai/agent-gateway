@@ -333,22 +333,12 @@ fn verify_vc_proof_dates(
     what: &str,
 ) -> Result<()> {
     let now = Utc::now();
-    let date = |name: &str| -> Result<Option<DateTime<Utc>>> {
-        proof
-            .get(name)
-            .and_then(Value::as_str)
-            .map(|text| {
-                text.parse()
-                    .with_context(|| format!("{what} proof {name} is not a date"))
-            })
-            .transpose()
-    };
-    if let Some(expires) = date("expires")?
+    if let Some(expires) = proof_date(proof, "expires", what)?
         && now > expires
     {
         anyhow::bail!("{what} proof has expired (expires: {expires})");
     }
-    if let Some(created) = date("created")?
+    if let Some(created) = proof_date(proof, "created", what)?
         && created > now + Duration::seconds(VP_CLOCK_SKEW_SECONDS)
     {
         anyhow::bail!("{what} proof is created in the future (created: {created})");
@@ -356,66 +346,61 @@ fn verify_vc_proof_dates(
     Ok(())
 }
 
+/// The date a proof gives as `name`, refusing one that is not a date in text.
+fn proof_date(
+    proof: &Value,
+    name: &str,
+    what: &str,
+) -> Result<Option<DateTime<Utc>>> {
+    match proof.get(name) {
+        None => Ok(None),
+        Some(Value::String(text)) => text
+            .parse()
+            .map(Some)
+            .with_context(|| format!("{what} proof {name} is not a date")),
+        Some(_) => anyhow::bail!("{what} proof {name} is not a date"),
+    }
+}
+
 /// Checks one VP proof's lifetime: its `expires`, or its `created` plus the VP lifetime when it
 /// has none, must not have passed.
 fn verify_vp_proof_lifetime(proof: &Value) -> Result<()> {
     let now = Utc::now();
     let skew = Duration::seconds(VP_CLOCK_SKEW_SECONDS);
-
-    if let Some(expires) = proof
-        .get("expires")
-        .and_then(|v| v.as_str())
+    let lifetime = Duration::minutes(VP_LIFETIME_MINUTES);
+    let created = proof_date(proof, "created", "VP")?;
+    if let Some(created) = created
+        && created > now + skew
     {
-        let expires_dt: DateTime<Utc> = expires
-            .parse()
-            .context("Invalid proof expires date format")?;
-        if now > expires_dt {
-            anyhow::bail!("VP proof has expired (expires: {})", expires);
+        anyhow::bail!("VP proof is created in the future (created: {created})");
+    }
+
+    if let Some(expires) = proof_date(proof, "expires", "VP")? {
+        if now > expires {
+            anyhow::bail!("VP proof has expired (expires: {expires})");
         }
-        if expires_dt > now + Duration::minutes(VP_LIFETIME_MINUTES) + skew {
+        if expires > now + lifetime + skew {
             anyhow::bail!(
-                "VP proof expires too far ahead (expires: {}, at most {} minutes allowed)",
-                expires,
-                VP_LIFETIME_MINUTES
+                "VP proof expires too far ahead (expires: {expires}, at most {VP_LIFETIME_MINUTES} minutes allowed)"
             );
         }
         // A signed created bounds the whole window, so a long-lived proof
         // does not become acceptable once enough of it has elapsed.
-        if let Some(created) = proof
-            .get("created")
-            .and_then(|v| v.as_str())
+        if let Some(created) = created
+            && expires - created > lifetime + skew
         {
-            let created_dt: DateTime<Utc> = created
-                .parse()
-                .context("Invalid proof created date format")?;
-            if created_dt > now + skew {
-                anyhow::bail!("VP proof is created in the future (created: {})", created);
-            }
-            if expires_dt - created_dt > Duration::minutes(VP_LIFETIME_MINUTES) + skew {
-                anyhow::bail!(
-                    "VP proof lifetime is too long (created: {}, expires: {}, at most {} minutes allowed)",
-                    created,
-                    expires,
-                    VP_LIFETIME_MINUTES
-                );
-            }
+            anyhow::bail!(
+                "VP proof lifetime is too long (created: {created}, expires: {expires}, at most \
+                 {VP_LIFETIME_MINUTES} minutes allowed)"
+            );
         }
         return Ok(());
     }
 
     // Proofs without expires are bounded by their signed created timestamp instead.
-    let created = proof
-        .get("created")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow::anyhow!("VP proof has neither expires nor created"))?;
-    let created_dt: DateTime<Utc> = created
-        .parse()
-        .context("Invalid proof created date format")?;
-    if created_dt > now + skew {
-        anyhow::bail!("VP proof is created in the future (created: {})", created);
-    }
-    if now > created_dt + Duration::minutes(VP_LIFETIME_MINUTES) {
-        anyhow::bail!("VP proof has expired (created: {}, no expires)", created);
+    let created = created.ok_or_else(|| anyhow::anyhow!("VP proof has neither expires nor created"))?;
+    if now > created + lifetime {
+        anyhow::bail!("VP proof has expired (created: {created}, no expires)");
     }
     Ok(())
 }
@@ -2433,6 +2418,19 @@ mod tests {
 
         assert!(refusal.contains("VC[0]"), "{refusal}");
         assert!(refusal.contains("more work to canonicalise than the gateway allows"), "{refusal}");
+    }
+
+    #[test]
+    fn proof_dates_refuse_a_date_that_is_not_text() {
+        for name in ["expires", "created"] {
+            let proof = json!({ name: 1_700_000_000 });
+
+            let credential = verify_vc_proof_dates(&proof, "VC[0]").expect_err("credential proof");
+            let presentation = verify_vp_proof_lifetime(&proof).expect_err("presentation proof");
+
+            assert!(format!("{credential:#}").contains(&format!("{name} is not a date")), "{credential:#}");
+            assert!(format!("{presentation:#}").contains(&format!("{name} is not a date")), "{presentation:#}");
+        }
     }
 
     async fn refusal_of(vp: &Value) -> String {

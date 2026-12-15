@@ -36,7 +36,9 @@ changes:
         proof had expired, or was created far ahead of the gateway's clock,
         still counted. The gateway now refuses a presentation carrying such a
         credential, with the same 2 minutes of clock skew it allows
-        presentation proofs, before checking any signature.
+        presentation proofs, before checking any signature. A proof date on a
+        credential or presentation that is not written as text is now refused
+        too, where it used to be skipped.
     - timestamp: '2026-12-15T19:00:00Z'
       title: Refuse a misaddressed presentation before verifying it
       description: >-
