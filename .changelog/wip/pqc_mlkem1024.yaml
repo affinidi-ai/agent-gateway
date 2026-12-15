@@ -13,14 +13,17 @@ changes:
       title: ⭐ Detect DIDComm downgrades from post-quantum peers
       description: >-
         For each connection point or trust registry identity that publishes ML-KEM keys, the
-        gateway records whether each admitted peer last sent it a post-quantum or classical
-        DIDComm envelope, and shows it on the gateway API as peer_envelope. A peer that sent a
-        post-quantum envelope to that identity and then sends a classical one, in a request
-        or in a reply to the gateway, raises a warning and a notification to every approved
-        administrator, once per downgrade and again if did.refuse_didcomm_downgrade changes
-        meanwhile; with did.refuse_didcomm_downgrade = true the message is also dropped,
-        as it is when the record cannot be read. Classical messages to classical
-        identities are never recorded, and at most 10,000 peer and identity pairs are kept.
+        gateway records whether each known peer (the peer of a paired connection point, or the
+        trust registry) last sent it a post-quantum or classical DIDComm envelope, and shows it
+        on the gateway API as peer_envelope. A peer that sent a post-quantum envelope to that
+        identity and then sends a classical one, in a request or in a reply to the gateway,
+        raises a warning and a notification to every approved administrator, at most once an
+        hour per pair and again if did.refuse_didcomm_downgrade changes meanwhile; with
+        did.refuse_didcomm_downgrade = true (read at startup) the message is also dropped, even
+        when its record cannot be saved. Connection points that admit any sender are not
+        checked, classical messages to classical identities are never recorded, and at most
+        10,000 peer and identity pairs are kept. A store that fails to open stops startup
+        when the setting is true and turns detection off with a warning when it is false.
     - timestamp: '2026-12-14T12:00:00Z'
       title: Re-resolve a peer's DID document when it starts sending post-quantum messages
       description: >-
@@ -35,6 +38,7 @@ changes:
       description: >-
         Upgrades the DIDComm messaging SDK to 0.55, the TDK common crate to 0.10, the DID
         resolver cache to 0.11, the data-integrity crate to 0.11 and the did:webvh library to
+        0.10, with the trust-task proof crate that matches them.
   fixed:
     - timestamp: '2026-12-13T12:00:00Z'
       title: Show new gateway connection requests to administrators

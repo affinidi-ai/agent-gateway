@@ -46,18 +46,37 @@ them by DIDComm message type. Applicable messages are persisted and connection m
 The metrics keep, in memory, when the paired peer gateway was last heard from: an authenticated
 message whose sender is the DID on the Connection Point's gateway, or a pong to a gateway ping.
 `GET /v1/gateways` reports the latest per gateway as `peer_last_seen_at`, absent until the peer
-has been heard from since the process started.
+has been heard from since the process started. It also reports `peer_envelope`: the DIDComm
+envelope that peer last used toward the connection point (`last_envelope`, `post_quantum` or
+`classical`), when it first sent a post-quantum one, its downgrades and when the administrators
+were last alerted (see [Downgrade detection](#downgrade-detection)); absent until the peer has sent
+a post-quantum message.
 A forwarded G2G request also emits a dashboard `PayloadCaptured` event through the payload-capture
 helper.
 
 A peer packs the hybrid post-quantum envelope only when its own DID document opts in to it (an
-ML-KEM `keyAgreement` key and the `didcomm/v2;env=pq-hybrid` accept profile). So when an admitted,
-authenticated post-quantum message, request or reply, comes from a peer whose document the gateway
+ML-KEM `keyAgreement` key and the `didcomm/v2;env=pq-hybrid` accept profile). So when an authenticated
+post-quantum message, request or reply, comes from a known peer (see [Downgrade detection](#downgrade-detection)) whose document the gateway
 holds in its DID cache or shared resolver without that opt-in, the peer has just added ML-KEM keys:
 the gateway re-resolves the document, replaces it in the DID cache (memory and disk), the shared
 resolver and every connection point and trust registry client that holds it, and from then on
 encrypts to the peer post-quantum. It re-resolves one peer at most once a minute; if resolution
 fails, the old document stays.
+
+### Downgrade detection
+
+For each identity that publishes ML-KEM keys (a connection point or a trust registry), the gateway
+records which envelope each known peer last sent it: the peer of a paired connection point, or the
+trust registry itself. A connection point that admits any sender records nothing. A classical
+message from a peer that has sent a post-quantum one to that identity is a downgrade; it is always
+logged and counted. The administrators are notified at most once an hour per pair, and again when
+`did.refuse_didcomm_downgrade` has changed since the last notification. With the setting on, a
+refused request is deleted and a refused reply looks like no reply. Classical messages to an
+identity without ML-KEM keys, and from peers never seen post-quantum, are not recorded. At most
+10,000 pairs are kept. Records live under `<gateways storage path>/peer_envelopes/`; a node reads
+them from its cache, so a record written by another node shows only after a restart or, with
+`cache_refresh_interval_secs` above `0`, that interval. Settings and how to reset a pair:
+[`did` in the configuration reference](CONFIGURATION_REFERENCE.md#gatewayjson).
 
 Forward responses are correlated to pending requests by message ID. Resolving the pending
 `oneshot` completes the HTTP request that initiated the G2G call.
