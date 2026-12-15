@@ -195,59 +195,65 @@ fn page_opener_policy_is(
     assert_eq!(page_header(world, "cross-origin-opener-policy"), expected);
 }
 
+/// A `report-uri` report of `blocked` under `directive` on a dashboard page, as a browser sends it.
+async fn violation_report(
+    world: &mut SurfaceWorld,
+    blocked: &str,
+    directive: &str,
+) -> Vec<u8> {
+    let port = running_gateway_port(world).await;
+    serde_json::json!({"csp-report": {
+        "document-uri": format!("http://127.0.0.1:{port}/settings/general"),
+        "effective-directive": directive,
+        "violated-directive": directive,
+        "blocked-uri": blocked,
+    }})
+    .to_string()
+    .into_bytes()
+}
+
 #[when(expr = "a browser reports that the Content-Security-Policy blocked {string} under {string}")]
 async fn browser_reports_a_violation(
     world: &mut SurfaceWorld,
     blocked: String,
     directive: String,
 ) {
-    let port = running_gateway_port(world).await;
-    let report = serde_json::json!({"csp-report": {
-        "document-uri": format!("http://127.0.0.1:{port}/settings/general"),
-        "effective-directive": directive,
-        "violated-directive": directive,
-        "blocked-uri": blocked,
-    }});
-    send_csp_report(
-        world,
-        "application/csp-report",
-        report
-            .to_string()
-            .into_bytes(),
-    )
-    .await;
+    let report = violation_report(world, &blocked, &directive).await;
+    send_csp_report(world, "application/csp-report", report).await;
 }
 
-#[when(
-    expr = "a browser delivers a report of another type, then violations blocking {string} and {string}, in one Reporting API batch"
-)]
-async fn browser_delivers_a_reporting_api_batch(
+#[when(expr = "a browser reports {int} blocked scripts")]
+async fn browser_reports_blocked_scripts(
     world: &mut SurfaceWorld,
-    first: String,
-    second: String,
+    count: usize,
 ) {
-    let port = running_gateway_port(world).await;
-    let document = format!("http://127.0.0.1:{port}/settings/general");
-    let violation = |blocked: &str| {
-        serde_json::json!({"type": "csp-violation", "url": document, "body": {
-            "documentURL": document, "effectiveDirective": "script-src-elem", "blockedURL": blocked,
-        }})
-    };
-    let batch = serde_json::json!([
-        {"type": "deprecation", "url": document, "body": {"id": "an-old-api"}},
-        violation(&first),
-        violation(&second),
-    ]);
-    send_csp_report(world, "application/reports+json", batch.to_string().into_bytes()).await;
+    for script in 1..=count {
+        let report = violation_report(world, &format!("https://cdn.example/{script}.js"), "script-src-elem").await;
+        send_csp_report(world, "application/csp-report", report).await;
+    }
 }
 
-#[when(expr = "a caller sends a report body of {int} KiB")]
-async fn caller_sends_a_report_body_of(
+/// A page on another site can send a body as `text/plain` or a form without the gateway's
+/// consent, but not as `application/csp-report`.
+#[when(expr = "a page on another site reports that the Content-Security-Policy blocked {string}, as {string}")]
+async fn another_site_reports_a_violation(
     world: &mut SurfaceWorld,
+    blocked: String,
+    content_type: String,
+) {
+    let report = violation_report(world, &blocked, "script-src-elem").await;
+    send_csp_report(world, &content_type, report).await;
+}
+
+#[when(expr = "a browser reports that the Content-Security-Policy blocked {string}, padded to {int} KiB")]
+async fn browser_reports_a_padded_violation(
+    world: &mut SurfaceWorld,
+    blocked: String,
     kib: usize,
 ) {
-    running_gateway_port(world).await;
-    send_csp_report(world, "application/csp-report", vec![b' '; kib * 1024]).await;
+    let mut report = violation_report(world, &blocked, "script-src-elem").await;
+    report.resize(kib * 1024, b' ');
+    send_csp_report(world, "application/csp-report", report).await;
 }
 
 async fn running_gateway_port(world: &mut SurfaceWorld) -> u16 {

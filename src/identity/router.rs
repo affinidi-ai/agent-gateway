@@ -466,11 +466,7 @@ pub async fn create_identity_api_router(
         .route("/v1/health", get(handlers::health_check))
         .route("/v1/alive", get(handlers::alive_check))
         // Content-Security-Policy violation reports from the dashboard (public, logged)
-        .route(
-            "/v1/csp-reports",
-            post(crate::observability::csp_reports::receive_csp_report)
-                .layer(axum::extract::DefaultBodyLimit::max(crate::observability::csp_reports::MAX_REPORT_BYTES)),
-        )
+        .route("/v1/csp-reports", crate::observability::csp_reports::route())
         // Version check
         .route("/v1/version", get(handlers::get_version))
         // Settings routes (GET is open to all; POST/DELETE require admin and are registered below)

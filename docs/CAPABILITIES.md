@@ -643,9 +643,16 @@ static files are served with `Content-Security-Policy: default-src 'self'; scrip
 style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src
 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none';
 report-uri /api/v1/csp-reports` and `Cross-Origin-Opener-Policy: same-origin`, besides
-`X-Frame-Options: DENY` and `X-Content-Type-Options: nosniff`. A browser reports what the policy
+`X-Frame-Options: DENY` and `X-Content-Type-Options: nosniff`. Every `static` route in
+`gateway.json` is served with these headers, not only the dashboard's. A page may run no inline
+script and no `eval`, and a dashboard build whose `REACT_APP_WS_URL` names another origin loses its
+live updates, since the page may connect only to the gateway. A browser reports what the policy
 blocks to `POST /api/v1/csp-reports`, which the gateway logs
-([`OBSERVABILITY.md`](OBSERVABILITY.md#dashboard-content-security-policy-reports)).
+([`OBSERVABILITY.md`](OBSERVABILITY.md#dashboard-content-security-policy-reports)); the path assumes
+the identity API at `/api`, so with it at another prefix the reports are not logged. `'self'` is
+the dashboard's origin, which a listener shares with the Access Points it serves, so the policy
+also admits scripts and connections to their paths: to keep the two apart, serve the dashboard on
+a host or port of its own.
 
 The gateway integrates with the rest of an enterprise estate: OpenTelemetry for metrics,
 logs, and traces; email and Slack for operator notifications; and webhooks for system

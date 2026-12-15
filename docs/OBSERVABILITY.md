@@ -514,22 +514,26 @@ fault, rejected request or Trust Recorder write, so it leaves the dashboard metr
 
 The dashboard's static files are served with a Content-Security-Policy whose `report-uri` is
 `/api/v1/csp-reports`, so a browser that blocks something on a dashboard page reports it there
-(see [Managing the gateway](CAPABILITIES.md#managing-the-gateway)). The endpoint needs no session,
-reads at most 16 KiB and answers `204` whatever the body holds, a longer one included. It logs
-each violation in a report it can read, in the `report-uri` or the Reporting API format, as one
-`WARN` event on the `csp_report` target: every `csp-violation` of a Reporting API batch is logged,
-and its reports of other types are skipped. At most 30 violations a minute are logged across all
-callers. The first one over that limit logs one notice for the minute, so dropped reports show in
-the log; the rest of that minute's reports are dropped without being read.
+(see [Managing the gateway](CAPABILITIES.md#managing-the-gateway)). The endpoint needs no session
+and answers `204` whatever it is sent. It reads a body only when it is sent as
+`application/csp-report`, the type a browser gives these reports and one a page on another site
+cannot send without the gateway's consent, and only up to 16 KiB. It logs the violation in a report
+it can read as one `WARN` event. At most 30 violations a minute are logged across all callers. The
+first one over that limit logs one notice for the minute, so dropped reports show in the log; the
+rest of that minute's reports are answered without being read. Accepted risk: a report carries no
+credential, so any caller that reaches the endpoint can send a false one, or use up the minute's
+30; the policy still blocks what it blocks.
 
 | Event | Fields |
 | --- | --- |
-| `Dashboard Content-Security-Policy violation` | `directive` (the effective directive), `blocked` (the blocked URL, or `inline` or `eval`), `document` (the page) |
+| `Dashboard Content-Security-Policy violation` | `directive` (the effective directive, or the violated one when a report gives none), `blocked` (the blocked URL, or `inline` or `eval`), `document` (the page) |
 | `Dashboard Content-Security-Policy reports over the limit are not logged until the next minute` | `limit` (30). Logged once a minute, for the first report over the limit |
 
-Each field is cut at 256 characters, without control characters or Unicode line and paragraph
-separators, and loses its query and fragment, so a token in a URL is not logged. It is logged as
-one quoted token with its quotes and backslashes escaped, so a value cannot read as another field.
+Search the log for the event's message. Both events are on the `csp_report` target, which
+`RUST_LOG` can filter by; the log file does not show it. Each field loses its query and fragment,
+so a token in a URL is not logged, and is logged as one quoted token with its quotes, backslashes,
+control characters and Unicode line and paragraph separators escaped, so a value cannot read as
+another field or start a line. A field longer than 256 characters is cut there and ends with `...`.
 
 ## Proof purpose metric
 

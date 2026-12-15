@@ -14,10 +14,11 @@ pub const MAX_REPORT_BYTES: usize = 16 * 1024;
 /// Reports logged in one minute, from every caller together; the rest are dropped.
 const REPORTS_PER_MINUTE: u64 = 30;
 
-/// Characters of a report field kept in the log line.
-const MAX_FIELD_CHARS: usize = 256;
+/// The type a browser sends a `report-uri` report as. A page on another site cannot send it
+/// without a CORS preflight, which the gateway grants only to the origins `network.cors` lists.
+const CSP_REPORT_TYPE: &str = "application/csp-report";
 
-/// What a violation report says, as logged.
+/// What a violation report says, as logged: each field without its query or fragment.
 #[derive(Debug, PartialEq, Eq)]
 struct Violation {
     directive: String,
@@ -26,72 +27,27 @@ struct Violation {
 }
 
 impl Violation {
-    /// The violations in `body`: the one of a `report-uri` report (`{"csp-report": {...}}`), or
-    /// each `csp-violation` of a Reporting API delivery (`[{"type": "csp-violation", "body":
-    /// {...}}, ...]`), whose reports of other types are skipped. A report whose body is not an
-    /// object, and anything else, holds none.
-    fn all_in(body: &[u8]) -> Vec<Self> {
-        let Ok(report) = serde_json::from_slice::<Value>(body) else {
-            return Vec::new();
-        };
-        if let Some(report) = report.get("csp-report") {
-            return report
-                .as_object()
-                .map(|_| {
-                    Self::from_fields(
-                        report,
-                        "effective-directive",
-                        "violated-directive",
-                        "blocked-uri",
-                        "document-uri",
-                    )
-                })
-                .into_iter()
-                .collect();
-        }
-        let Some(reports) = report.as_array() else {
-            return Vec::new();
-        };
-        reports
-            .iter()
-            .filter(|report| {
-                report
-                    .get("type")
-                    .and_then(Value::as_str)
-                    == Some("csp-violation")
-            })
-            .filter_map(|report| {
-                report
-                    .get("body")
-                    .filter(|body| body.is_object())
-            })
-            .map(|body| {
-                Self::from_fields(body, "effectiveDirective", "effectiveDirective", "blockedURL", "documentURL")
-            })
-            .collect()
-    }
-
-    fn from_fields(
-        report: &Value,
-        directive: &str,
-        fallback_directive: &str,
-        blocked: &str,
-        document: &str,
-    ) -> Self {
+    /// The violation of a `report-uri` report (`{"csp-report": {...}}`), the only format the
+    /// dashboard's policy asks for. A body that is not such a report holds none.
+    fn in_report(body: &[u8]) -> Option<Self> {
+        let report = serde_json::from_slice::<Value>(body).ok()?;
+        let report = report
+            .get("csp-report")
+            .filter(|report| report.is_object())?;
         let field = |name: &str| {
             report
                 .get(name)
                 .and_then(Value::as_str)
                 .unwrap_or_default()
         };
-        let directive = Some(field(directive))
+        let directive = Some(field("effective-directive"))
             .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| field(fallback_directive));
-        Self {
-            directive: loggable(without_query(directive)),
-            blocked: loggable(without_query(field(blocked))),
-            document: loggable(without_query(field(document))),
-        }
+            .unwrap_or_else(|| field("violated-directive"));
+        Some(Self {
+            directive: without_query(directive).to_string(),
+            blocked: without_query(field("blocked-uri")).to_string(),
+            document: without_query(field("document-uri")).to_string(),
+        })
     }
 }
 
@@ -101,22 +57,6 @@ fn without_query(value: &str) -> &str {
         .split(['?', '#'])
         .next()
         .unwrap_or_default()
-}
-
-/// Whether `c` could start a new line where a log is read: a control character, or a Unicode
-/// line or paragraph separator.
-fn breaks_a_line(c: char) -> bool {
-    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
-}
-
-/// `value` without the characters that could break its log line ([`breaks_a_line`]), cut to
-/// [`MAX_FIELD_CHARS`] characters.
-fn loggable(value: &str) -> String {
-    value
-        .chars()
-        .filter(|c| !breaks_a_line(*c))
-        .take(MAX_FIELD_CHARS)
-        .collect()
 }
 
 /// Admits at most [`REPORTS_PER_MINUTE`] reports in each minute. The minute and the count of
@@ -199,63 +139,90 @@ static LOGGED_REPORTS: MinuteLimit = MinuteLimit::new();
 const OVER_THE_LIMIT: &str =
     "Dashboard Content-Security-Policy reports over the limit are not logged until the next minute";
 
-/// `POST /v1/csp-reports`: logs each violation in a browser's report of what the dashboard's
-/// Content-Security-Policy blocked ([`Violation::all_in`]) at warn on the `csp_report` target, at
-/// most [`REPORTS_PER_MINUTE`] a minute. It needs no session, because a browser sends the report
-/// without one, and answers `204` whatever the body holds, including a body over
-/// [`MAX_REPORT_BYTES`], which it does not read past the limit.
-pub async fn receive_csp_report(request: axum::extract::Request) -> StatusCode {
-    let minute = chrono::Utc::now()
-        .timestamp()
-        .div_euclid(60)
-        .unsigned_abs();
-    receive(request, &LOGGED_REPORTS, minute).await
+/// Whole minutes since the gateway's first report, on a monotonic clock, so a step of the wall
+/// clock neither spends a minute's limit early nor keeps it spent.
+fn current_minute() -> u64 {
+    static FIRST_REPORT: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
+    FIRST_REPORT
+        .elapsed()
+        .as_secs()
+        / 60
+}
+
+/// The Admin API's `POST /v1/csp-reports`: it logs the violation in a browser's report of what the
+/// dashboard's Content-Security-Policy blocked, at warn on the `csp_report` target, at most
+/// [`REPORTS_PER_MINUTE`] a minute. It needs no session, because a browser sends the report without
+/// one, and answers `204` whatever it is sent. It reads a body only when it is sent as
+/// [`CSP_REPORT_TYPE`], and only up to [`MAX_REPORT_BYTES`].
+pub fn route<S: Clone + Send + Sync + 'static>() -> axum::routing::MethodRouter<S> {
+    route_for(&LOGGED_REPORTS, current_minute)
+}
+
+/// The report route, logging what `limit` admits in the minute `minute` gives when a report comes.
+fn route_for<S: Clone + Send + Sync + 'static>(
+    limit: &'static MinuteLimit,
+    minute: fn() -> u64,
+) -> axum::routing::MethodRouter<S> {
+    axum::routing::post(move |request: axum::extract::Request| receive(request, limit, minute()))
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_REPORT_BYTES))
 }
 
 /// Read the report in `request`, within the route's body limit, and log what `limit` admits in
-/// `minute`. Once the minute's limit is spent, the body is not read at all.
+/// `minute`. A body is not read at all once the minute's limit is spent, or when it is not sent as
+/// [`CSP_REPORT_TYPE`].
 async fn receive(
     request: axum::extract::Request,
     limit: &MinuteLimit,
     minute: u64,
 ) -> StatusCode {
-    if limit.is_spent(minute) {
+    if limit.is_spent(minute) || !is_sent_as_a_csp_report(&request) {
         return StatusCode::NO_CONTENT;
     }
     let body: Result<Bytes, BytesRejection> =
         <Bytes as axum::extract::FromRequest<()>>::from_request(request, &()).await;
     if let Ok(body) = body {
-        log_violations(&body, limit, minute);
+        log_violation(&body, limit, minute);
     }
     StatusCode::NO_CONTENT
 }
 
-/// Log each violation in `body` that `limit` admits in `minute`, and none after the first it
-/// refuses. The first refusal in a minute logs [`OVER_THE_LIMIT`]; after it, a body is not read
-/// until the next minute.
-fn log_violations(
+/// Whether `request` says its body is a [`CSP_REPORT_TYPE`], in any case, parameters aside.
+fn is_sent_as_a_csp_report(request: &axum::extract::Request) -> bool {
+    request
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|media_type| {
+            media_type
+                .trim()
+                .eq_ignore_ascii_case(CSP_REPORT_TYPE)
+        })
+}
+
+/// Log the violation in `body` if `limit` admits it in `minute`. Each field is logged through
+/// [`untrusted`], which escapes what could break the line and marks a field it cuts. The first
+/// refusal in a minute logs [`OVER_THE_LIMIT`]; after it, a body is not read until the next minute.
+fn log_violation(
     body: &[u8],
     limit: &MinuteLimit,
     minute: u64,
 ) {
-    if limit.is_spent(minute) {
+    let Some(violation) = Violation::in_report(body) else {
         return;
-    }
-    for violation in Violation::all_in(body) {
-        match limit.admit(minute) {
-            Admission::Admitted => tracing::warn!(
-                target: "csp_report",
-                directive = %untrusted(&violation.directive),
-                blocked = %untrusted(&violation.blocked),
-                document = %untrusted(&violation.document),
-                "Dashboard Content-Security-Policy violation"
-            ),
-            Admission::FirstRefused => {
-                tracing::warn!(target: "csp_report", limit = REPORTS_PER_MINUTE, "{OVER_THE_LIMIT}");
-                break;
-            }
-            Admission::Refused => break,
+    };
+    match limit.admit(minute) {
+        Admission::Admitted => tracing::warn!(
+            target: "csp_report",
+            directive = %untrusted(&violation.directive),
+            blocked = %untrusted(&violation.blocked),
+            document = %untrusted(&violation.document),
+            "Dashboard Content-Security-Policy violation"
+        ),
+        Admission::FirstRefused => {
+            tracing::warn!(target: "csp_report", limit = REPORTS_PER_MINUTE, "{OVER_THE_LIMIT}");
         }
+        Admission::Refused => {}
     }
 }
 
@@ -263,6 +230,31 @@ fn log_violations(
 mod tests {
     use super::*;
     use crate::component_tests::helpers::formatted_logs::FormattedLogs;
+    use tower::ServiceExt as _;
+
+    /// A `report-uri` report of a blocked script, as a browser sends it.
+    const REPORT: &[u8] = br#"{"csp-report": {"document-uri": "https://gw.example/",
+        "effective-directive": "script-src-elem", "blocked-uri": "https://one.example/a.js"}}"#;
+
+    fn report_request(
+        content_type: Option<&str>,
+        body: impl Into<axum::body::Body>,
+    ) -> axum::extract::Request {
+        let mut request = axum::http::Request::post("/v1/csp-reports");
+        if let Some(content_type) = content_type {
+            request = request.header("content-type", content_type);
+        }
+        request
+            .body(body.into())
+            .unwrap()
+    }
+
+    /// How many more reports `limit` admits in minute 7.
+    fn left_in_minute_seven(limit: &MinuteLimit) -> u64 {
+        (0..=REPORTS_PER_MINUTE)
+            .filter(|_| limit.admits(7))
+            .count() as u64
+    }
 
     #[test]
     fn a_report_uri_report_is_read() {
@@ -271,46 +263,13 @@ mod tests {
             "blocked-uri": "https://cdn.example/lib.js?v=1"}}"#;
 
         assert_eq!(
-            Violation::all_in(body),
-            vec![Violation {
+            Violation::in_report(body),
+            Some(Violation {
                 directive: "script-src-elem".into(),
                 blocked: "https://cdn.example/lib.js".into(),
                 document: "https://gw.example/settings".into(),
-            }]
+            })
         );
-    }
-
-    #[test]
-    fn a_reporting_api_report_is_read() {
-        let body = br#"[{"type": "csp-violation", "url": "https://gw.example/",
-            "body": {"documentURL": "https://gw.example/", "effectiveDirective": "style-src-elem",
-            "blockedURL": "inline"}}]"#;
-
-        assert_eq!(
-            Violation::all_in(body),
-            vec![Violation {
-                directive: "style-src-elem".into(),
-                blocked: "inline".into(),
-                document: "https://gw.example/".into(),
-            }]
-        );
-    }
-
-    /// A Reporting API delivery with a report of another type first, then two violations.
-    const BATCH: &[u8] = br#"[{"type": "deprecation", "url": "https://gw.example/", "body": {"id": "old-api"}},
-        {"type": "csp-violation", "body": {"documentURL": "https://gw.example/",
-            "effectiveDirective": "script-src-elem", "blockedURL": "https://one.example/a.js"}},
-        {"type": "csp-violation", "body": {"documentURL": "https://gw.example/",
-            "effectiveDirective": "img-src", "blockedURL": "https://two.example/b.png"}}]"#;
-
-    #[test]
-    fn every_violation_of_a_reporting_api_delivery_is_read_and_its_other_reports_skipped() {
-        let blocked: Vec<String> = Violation::all_in(BATCH)
-            .into_iter()
-            .map(|violation| violation.blocked)
-            .collect();
-
-        assert_eq!(blocked, ["https://one.example/a.js", "https://two.example/b.png"]);
     }
 
     #[test]
@@ -319,33 +278,40 @@ mod tests {
             &b"not json"[..],
             b"{}",
             b"[]",
-            br#"[{"type": "deprecation", "body": {}}]"#,
             b"42",
             br#"{"csp-report": null}"#,
             br#"{"csp-report": "script-src-elem"}"#,
             br#"[{"type": "csp-violation", "body": null}]"#,
         ] {
-            assert!(Violation::all_in(body).is_empty(), "{}", String::from_utf8_lossy(body));
+            assert_eq!(Violation::in_report(body), None, "{}", String::from_utf8_lossy(body));
         }
     }
 
+    /// The policy names only `report-uri`, so a browser never sends a Reporting API delivery here.
     #[test]
-    fn a_logged_field_has_no_control_characters_or_line_separators_and_a_bounded_length() {
+    fn a_reporting_api_delivery_is_not_read() {
+        let delivery = br#"[{"type": "csp-violation", "body": {"documentURL": "https://gw.example/",
+            "effectiveDirective": "script-src-elem", "blockedURL": "https://one.example/a.js"}}]"#;
+
+        assert_eq!(Violation::in_report(delivery), None);
+    }
+
+    /// A field is logged through `untrusted`, which escapes what could break the line and marks a
+    /// field it cuts, so a shortened URL does not look complete.
+    #[test]
+    fn a_logged_field_is_escaped_not_stripped_and_marked_when_cut() {
         let long = format!("https://gw.example/{}", "a".repeat(1000));
         let body = serde_json::json!({"csp-report": {
-            "effective-directive": "img-src\nforged\u{2028}log\u{2029}line", "blocked-uri": long, "document-uri": "x"
+            "effective-directive": "img-src\nforged\u{2028}log\u{2029}line\u{202e}", "blocked-uri": long, "document-uri": "x"
         }});
+        let logs = FormattedLogs::capture();
 
-        let violations = Violation::all_in(body.to_string().as_bytes());
+        log_violation(body.to_string().as_bytes(), &MinuteLimit::new(), 7);
 
-        assert_eq!(violations[0].directive, "img-srcforgedlogline");
-        assert_eq!(
-            violations[0]
-                .blocked
-                .chars()
-                .count(),
-            MAX_FIELD_CHARS
-        );
+        let text = logs.text();
+        assert!(text.contains(r#"directive="img-src\nforged\u{2028}log\u{2029}line\u{202e}""#), "{text}");
+        assert!(!text.contains("forged\u{2028}"), "{text}");
+        assert!(text.contains(&format!(r#"blocked="https://gw.example/{}"..."#, "a".repeat(256 - 19))), "{text}");
     }
 
     #[test]
@@ -355,46 +321,13 @@ mod tests {
             "blocked-uri": "https://cdn.example/lib.js?token=secret", "document-uri": "https://gw.example/#token"
         }});
 
-        let violations = Violation::all_in(body.to_string().as_bytes());
-
         assert_eq!(
-            violations,
-            [Violation {
+            Violation::in_report(body.to_string().as_bytes()),
+            Some(Violation {
                 directive: "script-src https://cdn.example/lib.js".into(),
                 blocked: "https://cdn.example/lib.js".into(),
                 document: "https://gw.example/".into(),
-            }]
-        );
-    }
-
-    #[test]
-    fn each_violation_of_a_delivery_is_logged_until_the_limit_refuses_one() {
-        let limit = MinuteLimit::new();
-        for _ in 0..REPORTS_PER_MINUTE - 1 {
-            assert!(limit.admits(7));
-        }
-        let logs = FormattedLogs::capture();
-
-        log_violations(BATCH, &limit, 7);
-
-        let text = logs.text();
-        assert_eq!(
-            text.matches("Dashboard Content-Security-Policy violation")
-                .count(),
-            1,
-            "{text}"
-        );
-        assert!(text.contains(r#"blocked="https://one.example/a.js""#), "{text}");
-
-        log_violations(BATCH, &limit, 8);
-
-        let text = logs.text();
-        assert!(text.contains(r#"blocked="https://two.example/b.png""#), "{text}");
-        assert_eq!(
-            text.matches("Dashboard Content-Security-Policy violation")
-                .count(),
-            3,
-            "{text}"
+            })
         );
     }
 
@@ -406,7 +339,7 @@ mod tests {
             "blocked-uri": "inline", "document-uri": "https://gw.example/\"x\""}}"#;
         let logs = FormattedLogs::capture();
 
-        log_violations(body, &MinuteLimit::new(), 7);
+        log_violation(body, &MinuteLimit::new(), 7);
 
         let text = logs.text();
         assert!(text.contains(r#"directive="img-src document=https://forged.example""#), "{text}");
@@ -419,73 +352,70 @@ mod tests {
         );
     }
 
-    /// Reports dropped once the minute's limit is reached are not silent: the first refused one
-    /// logs one notice, the rest of that minute log nothing, and the next minute logs again.
+    /// Reports are logged until the minute's limit; the first one over it logs one notice, the
+    /// rest of that minute log nothing, and the next minute logs again.
     #[test]
-    fn the_first_report_over_the_minute_limit_logs_one_notice() {
+    fn reports_are_logged_up_to_the_minute_limit_and_the_first_one_over_it_logs_one_notice() {
         let limit = MinuteLimit::new();
-        for _ in 0..REPORTS_PER_MINUTE {
+        for _ in 0..REPORTS_PER_MINUTE - 1 {
             assert!(limit.admits(7));
         }
         let logs = FormattedLogs::capture();
 
-        log_violations(BATCH, &limit, 7);
-        log_violations(BATCH, &limit, 7);
+        for _ in 0..3 {
+            log_violation(REPORT, &limit, 7);
+        }
 
         let text = logs.text();
+        assert_eq!(
+            text.matches("Dashboard Content-Security-Policy violation")
+                .count(),
+            1,
+            "{text}"
+        );
         assert_eq!(
             text.matches(OVER_THE_LIMIT)
                 .count(),
             1,
             "{text}"
         );
-        assert!(!text.contains("Dashboard Content-Security-Policy violation"), "{text}");
 
-        log_violations(BATCH, &limit, 8);
+        log_violation(REPORT, &limit, 8);
 
         let text = logs.text();
-        assert_eq!(
-            text.matches(OVER_THE_LIMIT)
-                .count(),
-            1,
-            "{text}"
-        );
         assert_eq!(
             text.matches("Dashboard Content-Security-Policy violation")
                 .count(),
             2,
             "{text}"
         );
+        assert_eq!(
+            text.matches(OVER_THE_LIMIT)
+                .count(),
+            1,
+            "{text}"
+        );
     }
 
-    /// The report path as the Admin API serves it (`identity/router.rs`).
-    fn report_route() -> axum::Router {
-        axum::Router::new().route(
-            "/v1/csp-reports",
-            axum::routing::post(receive_csp_report).layer(axum::extract::DefaultBodyLimit::max(MAX_REPORT_BYTES)),
-        )
-    }
-
+    /// The route the Admin API serves answers `204` to anything, a body over the size limit
+    /// included.
     #[tokio::test]
     async fn every_report_is_answered_no_content_also_one_over_the_size_limit() {
-        use tower::ServiceExt as _;
-        for body in [
-            br#"{"csp-report": {"effective-directive": "script-src-elem"}}"#.to_vec(),
-            b"not a report".to_vec(),
-            vec![b' '; MAX_REPORT_BYTES + 1],
+        for (content_type, body) in [
+            (Some(CSP_REPORT_TYPE), REPORT.to_vec()),
+            (Some(CSP_REPORT_TYPE), b"not a report".to_vec()),
+            (Some(CSP_REPORT_TYPE), vec![b' '; MAX_REPORT_BYTES + 1]),
+            (Some("text/plain"), REPORT.to_vec()),
+            (None, REPORT.to_vec()),
         ] {
             let length = body.len();
-            let request = axum::http::Request::post("/v1/csp-reports")
-                .header("content-type", "application/csp-report")
-                .body(axum::body::Body::from(body))
-                .unwrap();
-
-            let response = report_route()
-                .oneshot(request)
+            let response = axum::Router::new()
+                .route("/v1/csp-reports", route())
+                .oneshot(report_request(content_type, body))
                 .await
                 .unwrap();
 
-            assert_eq!(response.status(), StatusCode::NO_CONTENT, "a body of {length} bytes");
+            assert_eq!(response.status(), StatusCode::NO_CONTENT, "{content_type:?}, {length} bytes");
         }
     }
 
@@ -496,13 +426,13 @@ mod tests {
         use std::sync::atomic::AtomicBool;
 
         let read = |flag: Arc<AtomicBool>| {
-            axum::http::Request::post("/v1/csp-reports")
-                .header("content-type", "application/csp-report")
-                .body(axum::body::Body::from_stream(futures::stream::poll_fn(move |_| {
+            report_request(
+                Some(CSP_REPORT_TYPE),
+                axum::body::Body::from_stream(futures::stream::poll_fn(move |_| {
                     flag.store(true, Ordering::SeqCst);
                     std::task::Poll::Ready(None::<Result<Bytes, std::io::Error>>)
-                })))
-                .unwrap()
+                })),
+            )
         };
         let limit = MinuteLimit::new();
         (0..=REPORTS_PER_MINUTE).for_each(|_| {
@@ -518,49 +448,60 @@ mod tests {
         assert!(next_minute.load(Ordering::SeqCst), "a report in the next minute was not read");
     }
 
-    /// The route keeps its size limit: a report padded past [`MAX_REPORT_BYTES`] is not read, and
-    /// one within it is.
+    /// The route the Admin API serves keeps its size limit: a report padded past
+    /// [`MAX_REPORT_BYTES`] is not read, and one padded up to it is.
     #[tokio::test]
     async fn the_route_reads_a_report_only_within_the_size_limit() {
-        use tower::ServiceExt as _;
         static OVER: MinuteLimit = MinuteLimit::new();
         static WITHIN: MinuteLimit = MinuteLimit::new();
-        let report = br#"{"csp-report": {"effective-directive": "script-src-elem"}}"#;
         for (limit, length) in [(&OVER, MAX_REPORT_BYTES + 1), (&WITHIN, MAX_REPORT_BYTES)] {
-            let mut body = report.to_vec();
+            let mut body = REPORT.to_vec();
             body.resize(length, b' ');
-            let route = axum::Router::new().route(
-                "/v1/csp-reports",
-                axum::routing::post(move |request| receive(request, limit, 7))
-                    .layer(axum::extract::DefaultBodyLimit::max(MAX_REPORT_BYTES)),
-            );
-            let request = axum::http::Request::post("/v1/csp-reports")
-                .body(axum::body::Body::from(body))
+            let response = axum::Router::new()
+                .route("/v1/csp-reports", route_for(limit, || 7))
+                .oneshot(report_request(Some(CSP_REPORT_TYPE), body))
+                .await
                 .unwrap();
 
-            assert_eq!(
-                route
-                    .oneshot(request)
-                    .await
-                    .unwrap()
-                    .status(),
-                StatusCode::NO_CONTENT
-            );
+            assert_eq!(response.status(), StatusCode::NO_CONTENT);
         }
 
-        let admitted = |limit: &MinuteLimit| {
-            (0..REPORTS_PER_MINUTE)
-                .filter(|_| limit.admits(7))
-                .count() as u64
-        };
-        assert_eq!(admitted(&OVER), REPORTS_PER_MINUTE, "a report over the size limit was read");
-        assert_eq!(admitted(&WITHIN), REPORTS_PER_MINUTE - 1, "a report within the size limit was not read");
+        assert_eq!(left_in_minute_seven(&OVER), REPORTS_PER_MINUTE, "a report over the size limit was read");
+        assert_eq!(
+            left_in_minute_seven(&WITHIN),
+            REPORTS_PER_MINUTE - 1,
+            "a report within the size limit was not read"
+        );
     }
 
-    #[test]
-    fn the_report_path_needs_no_session() {
-        for path in ["/v1/csp-reports", "/api/v1/csp-reports"] {
-            assert!(crate::auth_manager::middleware::is_public_path(path), "{path}");
+    /// A body not sent as `application/csp-report`, the type a browser gives a `report-uri`
+    /// report, is not read. A page on another site can send a form or `text/plain` without asking,
+    /// but not that type.
+    #[tokio::test]
+    async fn a_report_not_sent_as_a_csp_report_is_not_read() {
+        let read = |content_type: Option<&str>| {
+            let limit = MinuteLimit::new();
+            let request = report_request(content_type, REPORT.to_vec());
+            async move {
+                assert_eq!(receive(request, &limit, 7).await, StatusCode::NO_CONTENT);
+                left_in_minute_seven(&limit) == REPORTS_PER_MINUTE - 1
+            }
+        };
+
+        for content_type in [
+            None,
+            Some("text/plain"),
+            Some("text/plain;charset=UTF-8"),
+            Some("application/x-www-form-urlencoded"),
+            Some("multipart/form-data; boundary=x"),
+            Some("application/json"),
+            Some("application/reports+json"),
+            Some("application/csp-reports"),
+        ] {
+            assert!(!read(content_type).await, "a body sent as {content_type:?} was read");
+        }
+        for content_type in ["application/csp-report", "Application/CSP-Report; charset=utf-8"] {
+            assert!(read(Some(content_type)).await, "a body sent as {content_type} was not read");
         }
     }
 
@@ -577,6 +518,7 @@ mod tests {
         assert!(next_minute);
     }
 
+    /// A caller that read the clock just before the minute turned can report after the others.
     #[test]
     fn a_report_stamped_with_an_earlier_minute_counts_against_the_current_one() {
         let limit = MinuteLimit::new();
@@ -585,7 +527,6 @@ mod tests {
             .count();
         assert_eq!(admitted as u64, REPORTS_PER_MINUTE);
 
-        // A caller that read the clock just before the minute turned reports after the others.
         assert!(!limit.admits(7), "the late report started a new count");
         assert!(!limit.admits(8), "the late report reset the current minute's count");
     }

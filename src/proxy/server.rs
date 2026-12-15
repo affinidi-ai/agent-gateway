@@ -1293,17 +1293,19 @@ fn static_files(static_path: &str) -> Router {
     )
 }
 
-/// The Content-Security-Policy of the dashboard's static files. Its pages load scripts, styles,
-/// fonts and images only from the gateway (styles may also be inline, images and fonts `data:`
-/// URLs, images `blob:` ones), connect and submit forms only to it, embed no plug-ins and may not
-/// be framed. A browser reports a violation to the Admin API's `/v1/csp-reports`.
+/// The Content-Security-Policy of the dashboard's static files, and of every other `static` route's
+/// ([`with_static_site_headers`]). Its pages load scripts, styles, fonts and images only from the
+/// gateway (styles may also be inline, images and fonts `data:` URLs, images `blob:` ones), run no
+/// inline script or `eval`, connect and submit forms only to it, embed no plug-ins and may not be
+/// framed. A browser reports a violation to `/api/v1/csp-reports`, the Admin API's
+/// `/v1/csp-reports` with the identity API at its usual `/api`.
 pub(crate) const DASHBOARD_CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; \
      style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; \
      object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; \
      report-uri /api/v1/csp-reports";
 
 /// `router` under the cache and security headers of the dashboard's static files, each set only
-/// where the response has none.
+/// where the response has none. Every `static` route gets them, the dashboard's and any other.
 fn with_static_site_headers(router: Router) -> Router {
     use hyper::header::CACHE_CONTROL;
     use hyper::http::HeaderValue;

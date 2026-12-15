@@ -74,7 +74,7 @@ const PUBLIC_PATH_PREFIXES: &[&str] = &[
 ];
 
 /// Returns true if the given path is considered public and should bypass session auth.
-pub(crate) fn is_public_path(path: &str) -> bool {
+fn is_public_path(path: &str) -> bool {
     PUBLIC_EXACT_PATHS.contains(&path)
         || PUBLIC_PATH_PREFIXES
             .iter()
@@ -2783,5 +2783,15 @@ mod tests {
         assert_eq!(get_status_with_bearer(&app, "/auth/logout", &token).await, 200);
         assert_eq!(get_status_with_bearer(&app, "/oidc/logout", &token).await, 200);
         assert_eq!(get_status_with_bearer(&app, "/auth/login/start", &token).await, 200);
+    }
+
+    /// A browser sends a Content-Security-Policy report without a session, so its path is public,
+    /// and nothing below it.
+    #[test]
+    fn the_csp_report_path_needs_no_session() {
+        for path in ["/v1/csp-reports", "/api/v1/csp-reports"] {
+            assert!(is_public_path(path), "{path}");
+        }
+        assert!(!is_public_path("/v1/csp-reports/x"));
     }
 }
