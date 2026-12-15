@@ -1080,19 +1080,22 @@ impl VCIssuer {
     /// as its own: only when the surface already uses that managed identity and no surface of
     /// another tenant or of the appliance does, as for [`Self::scoped_payload_hash`]. A DID the
     /// issuer cannot check is refused.
+    /// The record's creating role is ignored: a tenant's callers and managed agents share one record
+    /// under a tenant-scoped hash, so what counts is the surface's recorded managed use.
     pub async fn tenant_surface_may_assert_did(
         &self,
         did: &str,
         tenant_id: &str,
         surface_id: &str,
     ) -> bool {
-        let Ok(Some(record)) = self
+        let Ok(Some(mut record)) = self
             .identity_store
             .find_by_did(did)
             .await
         else {
             return false;
         };
+        record.origin = None;
         self.tenant_surface_holds(&record, crate::identity::IdentityOrigin::Managed, tenant_id, surface_id)
             .await
     }

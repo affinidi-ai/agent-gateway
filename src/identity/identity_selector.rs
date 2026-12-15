@@ -950,6 +950,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_tenant_surface_may_name_a_did_a_caller_created_that_it_also_uses_as_its_managed_agent() {
+        let fixture = fixture().await;
+        save_surface(&fixture, "surface-t", Some("tenant-a")).await;
+        let caller = identify(&fixture, IdentityOrigin::ExternalCaller, "surface-t", Some("tenant-a")).await;
+        let managed = identify(&fixture, IdentityOrigin::Managed, "surface-t", Some("tenant-a")).await;
+        assert_eq!(managed.did, caller.did);
+        assert!(
+            fixture
+                .selector
+                .get_vc_issuer()
+                .tenant_surface_may_assert_did(&managed.did, "tenant-a", "surface-t")
+                .await
+        );
+    }
+
+    #[tokio::test]
     async fn an_upstream_on_an_appliance_surface_cannot_name_a_did_a_tenant_owns() {
         let fixture = fixture().await;
         save_surface(&fixture, "surface-t", Some("tenant-a")).await;
