@@ -21,3 +21,9 @@ Feature: An avatar is stored only as the image its bytes are
     When operator "pete" uploads an SVG document as their avatar, sent as "image/png"
     Then the admin API response status is 400
     And operator "pete" has no avatar they uploaded
+
+  Scenario: An avatar over the size limit is refused and not stored
+    When operator "pete" uploads a PNG image of 3 MiB as their avatar
+    Then the admin API response status is 413
+    And the admin API error response mentions "Avatar must be 2 MiB or smaller"
+    And operator "pete" has no avatar they uploaded

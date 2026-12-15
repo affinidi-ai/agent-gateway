@@ -5238,12 +5238,21 @@ mod static_route_tests {
         }
     }
 
-    /// Any other `static` route keeps the dashboard's static-site headers.
+    /// Any other `static` route keeps the dashboard's static-site headers, whatever their policy is.
     #[tokio::test]
     async fn another_static_route_keeps_the_static_site_headers() {
+        let site = super::with_static_site_headers(axum::Router::new().route("/", axum::routing::get(|| async { "" })))
+            .oneshot(
+                Request::get("/")
+                    .body(axum::body::Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("the static-site headers answer");
+        let site_policy = &site.headers()["content-security-policy"];
         for prefix in ["/", "/docs", "/avatars-old", "/media/avatars"] {
             let headers = served_headers(prefix, "page.html").await;
-            assert_eq!(headers["content-security-policy"], "frame-ancestors 'none'", "{prefix}");
+            assert_eq!(&headers["content-security-policy"], site_policy, "{prefix}");
             assert_eq!(headers["x-content-type-options"], "nosniff", "{prefix}");
         }
     }

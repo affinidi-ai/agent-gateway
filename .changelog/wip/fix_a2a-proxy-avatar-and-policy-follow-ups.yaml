@@ -4,39 +4,36 @@ changes:
   changed: []
   fixed:
     - timestamp: '2026-12-14T20:13:00Z'
-      title: Answer 400, not 500, to an avatar upload whose body cannot be read
+      title: Say why an avatar upload was refused
       description: >-
-        An avatar upload cut off by its client, or otherwise unreadable, was answered as a
-        server error. It now gets 400. One over the size limit still gets 413, now with the
-        message "Avatar must be 2 MiB or smaller", and the profile page shows the gateway's
-        reason for a 400 or 413 instead of a generic failure.
-    - timestamp: '2026-12-14T20:13:00Z'
-      title: Answer 400 when an A2A proxy that fails its checks is moved to a tenant
-      description: >-
-        Moving an A2A proxy stored with a base URL off the Direct Line service hosts to another
-        tenant answered 500. It now answers 400 with the reason, and nothing changes, as an edit
-        of that proxy does.
+        An avatar upload over the size limit is answered 413 with the message "Avatar must be
+        2 MiB or smaller", and the profile page shows the gateway's reason for a refused upload
+        instead of a generic failure. A refusal that is not the gateway's own plain-text answer,
+        such as a proxy's error page, is not shown: a 413 gets the size limit and anything else
+        the generic failure.
   removed: []
   security:
     - timestamp: '2026-12-14T20:13:00Z'
-      title: Let the local A2A proxy switch reach only local hosts
+      title: Let the local A2A proxy switch reach only local addresses
       description: >-
         AG_ALLOW_LOCAL_A2A_PROXY, a development switch, let requests through an A2A proxy
-        stored with any base URL, public hosts included. It now admits only a local host
-        (a loopback or private address, or a localhost name) besides the Direct Line service
-        hosts, so a proxy stored with another public host is never sent its secret.
+        stored with any base URL, public hosts included. It now admits only a loopback,
+        unspecified, private, link-local or unique-local address, or the name localhost, besides
+        the Direct Line service hosts, so a proxy stored with another host is never sent its
+        secret.
     - timestamp: '2026-12-14T20:13:00Z'
-      title: Keep why an A2A proxy target is refused out of the caller's answer
+      title: Tell an A2A proxy's caller only that its target is unavailable
       description: >-
-        A request through an A2A proxy stored with a base URL off the Direct Line hosts was told
-        the Target was not a Direct Line host. The caller now gets only "A2A proxy target is
-        unavailable" (JSON-RPC -32020); the reason is in the gateway's warning log.
+        A request through an A2A proxy that could not reach its target was told why. The caller
+        now gets only "A2A proxy target is unavailable" (JSON-RPC -32020); the reason is in the
+        gateway's warning log.
     - timestamp: '2026-12-14T20:13:00Z'
-      title: Save A2A proxy updates one at a time
+      title: Change, delete and move each A2A proxy one at a time
       description: >-
-        A2A proxy updates, and moves of a proxy to another tenant, now run one after the other,
-        from the read of the stored proxy to its write, so the secrets.view check always compares
-        an update with the secret and base URL it replaces, and neither undoes the other.
+        A2A proxy updates, deletes and moves of a proxy to another tenant now run one after the
+        other, from the read of the stored proxy to its write, so the secrets.view check always
+        compares an update with the secret and base URL it replaces, a move checks the secret the
+        proxy names when it moves, and none undoes another.
     - timestamp: '2026-12-14T20:13:00Z'
       title: Serve avatar files so a browser neither sniffs nor runs them
       description: >-

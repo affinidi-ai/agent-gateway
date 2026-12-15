@@ -341,8 +341,10 @@ request through it fails as target unavailable before it is charged, with the re
 warning in the log, until an administrator saves it with a Direct Line host. Until then the proxy
 takes no save at all, a rename or a disable included, and is not moved to another tenant: each
 answers `400`. `AG_ALLOW_LOCAL_A2A_PROXY`, for development only, lets requests through a proxy
-stored with a local host (a loopback or private address, or a `localhost` name), as a Direct
-Line stand-in is; it lifts the host rule for no other host, and never for a save.
+stored with a local address (a loopback, unspecified, private, link-local or unique-local IP
+address, or the name `localhost`), as a Direct Line stand-in is; it lifts the host rule for no
+other host, no other name ending in `.localhost` or a container's service name included, and
+never for a save.
 
 ## Frontend use
 

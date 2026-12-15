@@ -3,7 +3,7 @@ use reqwest::Method;
 use reqwest::multipart::{Form, Part};
 use serde_json::Value;
 
-use crate::bdd_support::admin_client::{AdminApiClient, recorded_response};
+use crate::bdd_support::admin_client::{AdminApiClient, recorded_response, recorded_response_keeping_text};
 use crate::world::SurfaceWorld;
 
 const PNG_IMAGE: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0";
@@ -22,7 +22,7 @@ fn operator_client<'a>(
 async fn upload_avatar(
     world: &mut SurfaceWorld,
     operator: &str,
-    bytes: &'static [u8],
+    bytes: impl Into<std::borrow::Cow<'static, [u8]>>,
     sent_as: &str,
 ) {
     let port = world
@@ -45,7 +45,7 @@ async fn upload_avatar(
         .await
         .unwrap_or_else(|error| panic!("uploading an avatar as operator '{operator}': {error}"));
     world.admin_response = Some(
-        recorded_response(response)
+        recorded_response_keeping_text(response)
             .await
             .expect("reading the avatar upload answer"),
     );
@@ -79,6 +79,17 @@ async fn operator_uploads_svg_avatar(
     sent_as: String,
 ) {
     upload_avatar(world, &operator, SVG_DOCUMENT, &sent_as).await;
+}
+
+#[when(expr = "operator {string} uploads a PNG image of {int} MiB as their avatar")]
+async fn operator_uploads_large_png_avatar(
+    world: &mut SurfaceWorld,
+    operator: String,
+    mib: usize,
+) {
+    let mut image = PNG_IMAGE.to_vec();
+    image.resize(mib * 1024 * 1024, 0);
+    upload_avatar(world, &operator, image, "image/png").await;
 }
 
 /// The headers the avatar of `operator` is served with, after a `200`, at the URL the dashboard

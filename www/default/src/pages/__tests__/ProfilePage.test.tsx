@@ -42,6 +42,11 @@ async function openProfilePage() {
   return (await screen.findByLabelText('Upload Avatar')) as HTMLInputElement;
 }
 
+/** The headers of a refusal, as `Response.headers` gives them. */
+function textHeaders(contentType: string) {
+  return { get: (name: string) => (name.toLowerCase() === 'content-type' ? contentType : null) };
+}
+
 function avatarUploads(): unknown[][] {
   return mockedApi.fetch.mock.calls.filter(([url]) => url === '/api/v1/profile/avatar');
 }
@@ -94,7 +99,12 @@ describe('ProfilePage avatar upload', () => {
     [400, 'Avatar must be a PNG, JPEG, GIF or WebP image'],
     [413, 'Avatar must be 2 MiB or smaller'],
   ])('shows why the gateway refused the upload with %i', async (status, reason) => {
-    mockedApi.fetch.mockResolvedValue({ ok: false, status, text: async () => reason });
+    mockedApi.fetch.mockResolvedValue({
+      ok: false,
+      status,
+      headers: textHeaders('text/plain; charset=utf-8'),
+      text: async () => reason,
+    });
     const input = await openProfilePage();
 
     await userEvent.upload(input, imageFile('me.png', 'image/png', 100));
@@ -102,10 +112,41 @@ describe('ProfilePage avatar upload', () => {
     expect(await screen.findByText(reason)).toBeInTheDocument();
   });
 
+  it('shows the size limit, not the page a proxy sent, when a proxy refuses the upload as too large', async () => {
+    mockedApi.fetch.mockResolvedValue({
+      ok: false,
+      status: 413,
+      headers: textHeaders('text/html'),
+      text: async () => '<html><body><h1>413 Request Entity Too Large</h1></body></html>',
+    });
+    const input = await openProfilePage();
+
+    await userEvent.upload(input, imageFile('me.png', 'image/png', 100));
+
+    expect(await screen.findByText('Image size must be 2 MB or less')).toBeInTheDocument();
+    expect(screen.queryByText(/Request Entity Too Large/)).not.toBeInTheDocument();
+  });
+
+  it('gives the generic message for a refusal whose body is not plain text', async () => {
+    mockedApi.fetch.mockResolvedValue({
+      ok: false,
+      status: 400,
+      headers: textHeaders('text/html'),
+      text: async () => '<html><body>Bad Request</body></html>',
+    });
+    const input = await openProfilePage();
+
+    await userEvent.upload(input, imageFile('me.png', 'image/png', 100));
+
+    expect(await screen.findByText('Failed to upload avatar')).toBeInTheDocument();
+    expect(screen.queryByText(/Bad Request/)).not.toBeInTheDocument();
+  });
+
   it('gives no reason it was not sent for another refusal', async () => {
     mockedApi.fetch.mockResolvedValue({
       ok: false,
       status: 500,
+      headers: textHeaders('text/plain; charset=utf-8'),
       text: async () => 'internal detail',
     });
     const input = await openProfilePage();

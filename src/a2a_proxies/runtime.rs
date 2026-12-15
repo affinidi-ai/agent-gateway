@@ -95,6 +95,7 @@ fn prepare_request_dialling(
             channel = channel_name,
             proxy_id = %proxy.id,
             proxy_name = %proxy.name,
+            local_dial = local_dial_note(allow_local),
             "{OFF_THE_DIRECT_LINE_HOSTS}; the request is refused"
         );
         return Err(Box::new(jsonrpc_error(request_id, JSONRPC_TARGET_UNAVAILABLE, TARGET_UNAVAILABLE)));
@@ -190,17 +191,18 @@ pub async fn send_prepared(
                     );
                     jsonrpc_error(request_id, JSONRPC_TARGET_TIMEOUT, "A2A proxy target timed out")
                 }
-                Err(A2aProxyRuntimeError::TargetUnavailable(message)) => {
+                Err(A2aProxyRuntimeError::TargetUnavailable(reason)) => {
                     warn!(
                         channel = channel_name,
                         proxy_id = %proxy.id,
                         proxy_name = %proxy.name,
                         backend_kind = "copilot_direct_line",
                         result = "target_unavailable",
+                        reason = %reason,
                         duration_ms = started.elapsed().as_millis(),
                         "A2A proxy dispatch failed"
                     );
-                    jsonrpc_error(request_id, JSONRPC_TARGET_UNAVAILABLE, &message)
+                    jsonrpc_error(request_id, JSONRPC_TARGET_UNAVAILABLE, TARGET_UNAVAILABLE)
                 }
                 Err(A2aProxyRuntimeError::Internal(message)) => {
                     error!(
@@ -220,22 +222,35 @@ pub async fn send_prepared(
     }
 }
 
-/// What a caller is told when a proxy's base URL may not be sent its secret. The reason, which says
-/// what the Target is and how it is set up, goes only to the log ([`OFF_THE_DIRECT_LINE_HOSTS`]).
+/// What a caller is told when a dispatch through a proxy cannot reach its Target, whatever the
+/// reason, such as a base URL that may not be sent its secret ([`OFF_THE_DIRECT_LINE_HOSTS`]), an
+/// address the egress policy refuses, a failed connection or a missing secret. The reason, which can
+/// say what the Target is and how it is set up, goes only to the log.
 const TARGET_UNAVAILABLE: &str = "A2A proxy target is unavailable";
 
 /// Why a proxy's base URL may not be sent its secret, for the log.
 const OFF_THE_DIRECT_LINE_HOSTS: &str = "A2A proxy base URL is not an https URL on a Direct Line service host";
 
 /// Whether `backend` may be sent its secret: its base URL is an `https` URL on a Direct Line service
-/// host or, with the local dial switch on ([`allow_local_a2a_dial`]), names a local host, a loopback
-/// or private address or a `localhost` name, as a development stand-in does. The switch lets no
-/// other host through.
+/// host or, with the local dial switch on ([`allow_local_a2a_dial`]), names a loopback, unspecified,
+/// private, link-local or unique-local IP address, or the name `localhost`, as a development
+/// stand-in does ([`is_local_address_url`](crate::url_validation::is_local_address_url)). The switch
+/// lets no other host through, no other name included, since a name is not resolved here.
 fn may_be_sent_its_secret(
     backend: &CopilotDirectLineBackend,
     allow_local: bool,
 ) -> bool {
-    backend.sends_to_direct_line() || (allow_local && crate::url_validation::is_local_url(backend.base_url.trim()))
+    backend.sends_to_direct_line()
+        || (allow_local && crate::url_validation::is_local_address_url(backend.base_url.trim()))
+}
+
+/// What the log says about the local dial switch when a proxy's base URL is refused.
+fn local_dial_note(allow_local: bool) -> &'static str {
+    if allow_local {
+        "on, and it admits only a local IP address or the name localhost"
+    } else {
+        "off"
+    }
 }
 
 #[derive(Debug)]
@@ -390,6 +405,7 @@ async fn send_via_direct_line(
             channel = channel_name,
             proxy_id = %proxy.id,
             proxy_name = %proxy.name,
+            local_dial = local_dial_note(allow_local),
             "{OFF_THE_DIRECT_LINE_HOSTS}; its secret is not sent"
         );
         return Err(A2aProxyRuntimeError::TargetUnavailable(TARGET_UNAVAILABLE.to_string()));
@@ -1085,6 +1101,52 @@ mod tests {
         );
     }
 
+    /// A dispatch that fails for any reason tells the caller only that the Target is unavailable.
+    /// The reason, which can name the Target's addresses or its secret's state, goes to the log.
+    #[tokio::test]
+    async fn a_failed_dispatch_tells_the_caller_no_reason() {
+        let proxy = proxy_at("https://europe.directline.botframework.com/v3/directline");
+        let prepared = prepare_request_dialling(&proxy, message_send_body().as_bytes(), "alpha", false)
+            .expect("a proxy on a Direct Line host is prepared");
+        let secrets: Arc<dyn crate::secrets::SecretsStore> =
+            Arc::new(crate::integrations::definitions::test_secrets::Secrets(Vec::new()));
+        let logs = crate::component_tests::helpers::formatted_logs::FormattedLogs::capture();
+
+        let answer = reply_body(
+            send_prepared(&proxy, prepared, Some(&secrets), "alpha", CallerAssertion::Authenticated, NO_TENANT).await,
+        )
+        .await;
+
+        assert_eq!(answer["error"]["code"], JSONRPC_TARGET_UNAVAILABLE);
+        assert_eq!(answer["error"]["message"], TARGET_UNAVAILABLE, "{answer}");
+        let text = logs.text();
+        assert!(
+            text.lines()
+                .any(|line| line.contains("A2A proxy dispatch failed") && line.contains("Direct Line secret not found")),
+            "{text}"
+        );
+    }
+
+    /// A refusal under the local dial switch says the switch is on and what it admits, so a stand-in
+    /// on a name the switch does not admit, such as a container's service name, is not a mystery.
+    #[test]
+    fn a_refusal_under_the_local_dial_switch_says_what_it_admits() {
+        let proxy = proxy_at("http://directline-mock:8080/v3/directline");
+        let logs = crate::component_tests::helpers::formatted_logs::FormattedLogs::capture();
+
+        assert!(prepare_request_dialling(&proxy, message_send_body().as_bytes(), "alpha", true).is_err());
+        assert!(prepare_request_dialling(&proxy, message_send_body().as_bytes(), "alpha", false).is_err());
+
+        let text = logs.text();
+        let refusals: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains(OFF_THE_DIRECT_LINE_HOSTS))
+            .collect();
+        assert_eq!(refusals.len(), 2, "{text}");
+        assert!(refusals[0].contains("local_dial=") && refusals[0].contains("admits only"), "{}", refusals[0]);
+        assert!(refusals[1].contains(r#"local_dial="off""#), "{}", refusals[1]);
+    }
+
     /// The local dial switch lets a proxy reach a local stand-in, and no other host off the Direct
     /// Line service.
     #[test]
@@ -1105,6 +1167,8 @@ mod tests {
             "https://example.com/v3/directline",
             "http://203.0.113.7/v3/directline",
             "https://directline.botframework.com.example.com/v3/directline",
+            "http://stand-in.localhost:9/v3/directline",
+            "http://LOCALHOST.example:9/v3/directline",
         ] {
             let proxy = proxy_at(base_url);
             assert!(prepare_request_dialling(&proxy, body.as_bytes(), "alpha", true).is_err(), "{base_url}");

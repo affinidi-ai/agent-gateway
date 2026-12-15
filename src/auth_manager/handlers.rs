@@ -623,6 +623,10 @@ pub fn avatar_body_limit() -> axum::extract::DefaultBodyLimit {
     axum::extract::DefaultBodyLimit::max(avatar::MAX_AVATAR_UPLOAD_BYTES)
 }
 
+/// What an uploader is told when the upload's body could not be read. The parser's error goes to
+/// the log.
+const UNREADABLE_UPLOAD: &str = "Failed to read the upload";
+
 /// The answer to an upload whose body could not be read: `413` with [`avatar::AVATAR_TOO_LARGE`]
 /// when it is over the route's body limit, otherwise `400`, so a malformed or cut-off upload, such
 /// as one whose client went away, is not answered as a server error.
@@ -630,7 +634,8 @@ fn refused_upload(error: axum::extract::multipart::MultipartError) -> (StatusCod
     if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
         (StatusCode::PAYLOAD_TOO_LARGE, avatar::AVATAR_TOO_LARGE.to_string())
     } else {
-        (StatusCode::BAD_REQUEST, format!("Failed to read the upload: {error}"))
+        tracing::info!(error = %error, "{UNREADABLE_UPLOAD}");
+        (StatusCode::BAD_REQUEST, UNREADABLE_UPLOAD.to_string())
     }
 }
 
@@ -2176,7 +2181,8 @@ mod tests {
                 .member("member-1", UserStatus::Approved, false)
                 .await;
 
-            let (cut_off, _) = fixture
+            let logs = crate::component_tests::helpers::formatted_logs::FormattedLogs::capture();
+            let (cut_off, cut_off_message) = fixture
                 .upload_stream("member-1", 0, true)
                 .await;
             let (too_large, message) = fixture
@@ -2184,6 +2190,13 @@ mod tests {
                 .await;
 
             assert_eq!(cut_off, StatusCode::BAD_REQUEST, "the client's broken upload is not a server error");
+            assert_eq!(cut_off_message, UNREADABLE_UPLOAD, "the uploader is not shown the parser's error");
+            let text = logs.text();
+            assert!(
+                text.lines()
+                    .any(|line| line.contains(UNREADABLE_UPLOAD) && line.contains("error=")),
+                "the parser's error is logged: {text}"
+            );
             assert_eq!(too_large, StatusCode::PAYLOAD_TOO_LARGE);
             assert_eq!(message, crate::auth::avatar::AVATAR_TOO_LARGE);
             assert!(avatar_files_of(&fixture, "member-1").is_empty(), "nothing is stored");

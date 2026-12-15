@@ -22,6 +22,25 @@ interface UserProfile {
 
 const MAX_AVATAR_SIZE = 2 * 1024 * 1024;
 const AVATAR_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
+const AVATAR_TOO_LARGE = 'Image size must be 2 MB or less';
+const UPLOAD_FAILED = 'Failed to upload avatar';
+
+/**
+ * What to show for a refused avatar upload. The gateway says why it refused the file (not an
+ * image, or too large) in a plain-text `400` or `413`. A proxy in front of it can answer `413`
+ * with a page of its own, so a body that is not plain text is never shown: a `413` gets the size
+ * limit, and anything else the generic message.
+ */
+async function uploadRefusal(response: Response): Promise<string> {
+  const plainText = (response.headers.get('content-type') ?? '')
+    .toLowerCase()
+    .startsWith('text/plain');
+  if (plainText && (response.status === 400 || response.status === 413)) {
+    const reason = (await response.text()).trim();
+    if (reason) return reason;
+  }
+  return response.status === 413 ? AVATAR_TOO_LARGE : UPLOAD_FAILED;
+}
 
 const ProfilePage: React.FC = () => {
   const navigate = useNavigate();
@@ -107,7 +126,7 @@ const ProfilePage: React.FC = () => {
         return;
       }
       if (file.size > MAX_AVATAR_SIZE) {
-        setError('Image size must be 2 MB or less');
+        setError(AVATAR_TOO_LARGE);
         return;
       }
 
@@ -127,19 +146,13 @@ const ProfilePage: React.FC = () => {
           body: formData,
         });
         if (!response.ok) {
-          // The gateway says why it refused the file (not an image, or too large); any other
-          // failure gets the generic message.
-          const reason =
-            response.status === 400 || response.status === 413
-              ? (await response.text()).trim()
-              : '';
-          throw new Error(reason || 'Failed to upload avatar');
+          throw new Error(await uploadRefusal(response));
         }
         setSuccess('Avatar uploaded successfully');
         setTimeout(() => setSuccess(''), 3000);
         fetchProfile();
       } catch (err: any) {
-        setError(err.message || 'Failed to upload avatar');
+        setError(err.message || UPLOAD_FAILED);
         setAvatarPreview(avatarImageSrc(profile?.avatar_path) ?? '');
       } finally {
         setUploading(false);
