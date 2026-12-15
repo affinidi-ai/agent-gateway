@@ -50,6 +50,16 @@ impl SigningKey {
         &self,
         subject: &str,
     ) -> Value {
+        self.sign_credential_with_proof_expiry(subject, None)
+            .await
+    }
+
+    /// A [`Self::sign_credential`] whose proof expires at `proof_expires`, when given.
+    async fn sign_credential_with_proof_expiry(
+        &self,
+        subject: &str,
+        proof_expires: Option<chrono::DateTime<Utc>>,
+    ) -> Value {
         let now = Utc::now();
         let credential = json!({
             "@context": [CREDENTIALS_V2],
@@ -62,7 +72,12 @@ impl SigningKey {
         });
         let credential: vc::v2::SpecializedJsonCredential =
             serde_json::from_value(credential).expect("the credential is a v2 credential");
-        let (methods, signer, options) = self.signing_parts(ProofPurpose::Assertion);
+        let (methods, signer, mut options) = self.signing_parts(ProofPurpose::Assertion);
+        options.expires = proof_expires.map(|time| {
+            time.to_rfc3339()
+                .parse()
+                .expect("an RFC 3339 time")
+        });
         let signed = AnySuite::EdDsaRdfc2022
             .sign_with(SignatureEnvironment::default(), credential, &methods, signer, options, Default::default())
             .await
@@ -400,6 +415,20 @@ impl PresentationSigner {
         let credential = self
             .signer
             .sign_credential(&self.signer.did)
+            .await;
+        self.signer
+            .sign_presentation_for(vec![credential], ProofTimes::ExpiresIn(Duration::minutes(5)), Some(domain))
+            .await
+    }
+
+    /// A [`Self::present_own_credential_addressed_to`] whose credential's proof expired a minute ago.
+    pub async fn present_own_credential_with_expired_proof_addressed_to(
+        &self,
+        domain: &str,
+    ) -> Value {
+        let credential = self
+            .signer
+            .sign_credential_with_proof_expiry(&self.signer.did, Some(Utc::now() - Duration::minutes(1)))
             .await;
         self.signer
             .sign_presentation_for(vec![credential], ProofTimes::ExpiresIn(Duration::minutes(5)), Some(domain))

@@ -643,6 +643,15 @@ async fn caller_sends_presentation_of_own_credentials(
     send_presentation(world, presentation, vec![]).await;
 }
 
+#[when("the caller sends a request with a presentation of a credential it issued itself whose proof has expired")]
+async fn caller_sends_presentation_of_credential_with_expired_proof(world: &mut SurfaceWorld) {
+    let receiver = access_point_origin(world).await;
+    let presentation = presentation_signer(world)
+        .present_own_credential_with_expired_proof_addressed_to(&receiver)
+        .await;
+    send_presentation(world, presentation, vec![]).await;
+}
+
 #[then(expr = "the gateway answered the presentation within {int} second(s)")]
 fn gateway_answered_presentation_within(
     world: &mut SurfaceWorld,

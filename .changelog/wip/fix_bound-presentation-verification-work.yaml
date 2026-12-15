@@ -29,4 +29,12 @@ changes:
         request can no longer make the gateway expand and canonicalise a
         document of any size, or resolve DIDs and check signatures for an
         unbounded number of credentials.
+    - timestamp: '2026-12-15T18:00:00Z'
+      title: Refuse credentials whose proof has expired or is created in the future
+      description: >-
+        A credential's proof dates were not checked, so a credential whose
+        proof had expired, or was created far ahead of the gateway's clock,
+        still counted. The gateway now refuses a presentation carrying such a
+        credential, with the same 2 minutes of clock skew it allows
+        presentation proofs, before checking any signature.
   breaking: []

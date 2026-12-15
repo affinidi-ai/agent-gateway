@@ -306,6 +306,37 @@ fn check_same_receivers(
     Err(anyhow::Error::new(refusal).context("VP proofs name different receivers"))
 }
 
+/// Checks one credential proof's dates: its `expires`, when present, must not have passed, and
+/// its `created`, when present, must not be later than the gateway's clock plus clock skew.
+/// Unlike a presentation proof, a credential proof may live as long as its issuer chose.
+fn verify_vc_proof_dates(
+    proof: &Value,
+    what: &str,
+) -> Result<()> {
+    let now = Utc::now();
+    let date = |name: &str| -> Result<Option<DateTime<Utc>>> {
+        proof
+            .get(name)
+            .and_then(Value::as_str)
+            .map(|text| {
+                text.parse()
+                    .with_context(|| format!("{what} proof {name} is not a date"))
+            })
+            .transpose()
+    };
+    if let Some(expires) = date("expires")?
+        && now > expires
+    {
+        anyhow::bail!("{what} proof has expired (expires: {expires})");
+    }
+    if let Some(created) = date("created")?
+        && created > now + Duration::seconds(VP_CLOCK_SKEW_SECONDS)
+    {
+        anyhow::bail!("{what} proof is created in the future (created: {created})");
+    }
+    Ok(())
+}
+
 /// Checks one VP proof's lifetime: its `expires`, or its `created` plus the VP lifetime when it
 /// has none, must not have passed.
 fn verify_vp_proof_lifetime(proof: &Value) -> Result<()> {
@@ -1035,6 +1066,17 @@ impl LocalVerifier {
             anyhow::bail!("VP verifiableCredential must be an object or array");
         };
         check_document_limits(&vcs)?;
+        for (i, vc) in vcs.iter().enumerate() {
+            let what = format!("VC[{i}]");
+            let proofs = match vc.get("proof") {
+                Some(Value::Array(proofs)) => proofs.iter().collect(),
+                Some(proof) => vec![proof],
+                None => vec![],
+            };
+            for proof in proofs {
+                verify_vc_proof_dates(proof, &what)?;
+            }
+        }
 
         // Reject a stale or far-future presentation before doing any signature
         // work: the proof's own `expires`, falling back to its signed `created`
@@ -2419,6 +2461,46 @@ mod tests {
         let refusal = refusal_of(&vp).await;
 
         assert!(refusal.contains("VC[0] carries more than 8 status entries"), "{refusal}");
+    }
+
+    #[tokio::test]
+    async fn verify_vp_refuses_a_credential_whose_proof_has_expired() {
+        let (mut vp, _) = mint_vp().await;
+        first_vc_mut(&mut vp)["proof"]["expires"] = json!((Utc::now() - Duration::minutes(1)).to_rfc3339());
+
+        let refusal = refusal_of(&vp).await;
+
+        assert!(refusal.contains("VC[0] proof has expired"), "{refusal}");
+    }
+
+    #[tokio::test]
+    async fn verify_vp_refuses_a_credential_whose_proof_is_created_in_the_future() {
+        let (mut vp, _) = mint_vp().await;
+        first_vc_mut(&mut vp)["proof"]["created"] = json!((Utc::now() + Duration::minutes(10)).to_rfc3339());
+
+        let refusal = refusal_of(&vp).await;
+
+        assert!(refusal.contains("VC[0] proof is created in the future"), "{refusal}");
+    }
+
+    #[test]
+    fn credential_proof_dates_accept_a_long_lived_proof_created_within_clock_skew() {
+        let proof = json!({
+            "created": (Utc::now() + Duration::seconds(VP_CLOCK_SKEW_SECONDS - 10)).to_rfc3339(),
+            "expires": (Utc::now() + Duration::days(365)).to_rfc3339(),
+        });
+
+        verify_vc_proof_dates(&proof, "VC[0]").expect("a credential proof may live long");
+    }
+
+    #[test]
+    fn credential_proof_dates_accept_a_proof_without_dates() {
+        verify_vc_proof_dates(&json!({ "type": "DataIntegrityProof" }), "VC[0]").expect("no dates to check");
+    }
+
+    #[test]
+    fn credential_proof_dates_refuse_an_unreadable_date() {
+        verify_vc_proof_dates(&json!({ "expires": "tomorrow" }), "VC[0]").expect_err("an unreadable expires");
     }
 
     #[test]

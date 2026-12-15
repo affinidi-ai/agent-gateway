@@ -1801,7 +1801,9 @@ clock skew. A proof with both `created` and `expires` may span at most 5 minutes
 of clock skew between them. No proof may be created more than 2 minutes ahead of the gateway's
 clock. A proof with `expires` but no `created` is bounded only by its `expires`, so it is accepted
 in the last 7 minutes before it expires. The gateway mints its own presentations with `created`
-and a 5 minute lifetime.
+and a 5 minute lifetime. A credential's proof may live as long as its issuer chose, but a
+presentation is refused when a credential proof's `expires` has passed or its `created` is more
+than 2 minutes ahead of the gateway's clock, before any signature is checked.
 
 A presentation may take at most 256 KiB written as JSON, and carry at most 16 credentials, each
 with at most 4 proofs and 8 `credentialStatus` entries. One that is larger or carries more is
