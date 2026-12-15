@@ -1059,6 +1059,21 @@ impl VCIssuer {
         false
     }
 
+    /// The tenant of the surface creating a record: a tenant surface only creates records under its
+    /// own tenant-scoped hash, so the record is the tenant's from the start and stays so once the
+    /// surface is deleted.
+    async fn creating_surface_tenant(
+        &self,
+        surface_id: Option<&str>,
+    ) -> Option<String> {
+        let surface = self
+            .surface_store()?
+            .get(surface_id?)
+            .await
+            .ok()??;
+        surface.tenant_id
+    }
+
     async fn record_tenant_owner(
         &self,
         record: &AgentIdentityRecord,
@@ -2450,6 +2465,11 @@ impl VCIssuer {
         record.identity_fields = identity_fields.clone();
         record.channel_config_id = channel_config_id.clone();
         record.origin = origin;
+        if record.tenant_id.is_none() {
+            record.tenant_id = self
+                .creating_surface_tenant(channel_config_id.as_deref())
+                .await;
+        }
         if let Some(source) = managed_source {
             record.apply_managed_source(source, &identity_fields);
         }

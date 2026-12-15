@@ -991,4 +991,26 @@ mod tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn an_upstream_cannot_name_a_did_a_tenant_surface_created_once_the_surface_is_deleted() {
+        use crate::surfaces::AgentSurfaceStore;
+        let fixture = fixture().await;
+        save_surface(&fixture, "surface-t", Some("tenant-a")).await;
+        save_surface(&fixture, "surface-g", None).await;
+        let tenant = identify(&fixture, IdentityOrigin::Managed, "surface-t", Some("tenant-a")).await;
+        fixture
+            .surfaces
+            .delete("surface-t")
+            .await
+            .unwrap();
+        let issuer = fixture
+            .selector
+            .get_vc_issuer();
+        assert!(
+            !issuer
+                .appliance_surface_may_assert_did(&tenant.did, "surface-g")
+                .await
+        );
+    }
 }
