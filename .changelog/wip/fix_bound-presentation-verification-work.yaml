@@ -37,4 +37,14 @@ changes:
         still counted. The gateway now refuses a presentation carrying such a
         credential, with the same 2 minutes of clock skew it allows
         presentation proofs, before checking any signature.
+    - timestamp: '2026-12-15T19:00:00Z'
+      title: Refuse a misaddressed presentation before verifying it
+      description: >-
+        At an Access Point, at the token exchange and on a Fabric request,
+        the receivers a presentation names in its proof's domain are now
+        checked before its signatures, DIDs and credentials, so a presentation
+        addressed to another receiver, to none or to a label is refused without
+        the work of verifying it. Such a presentation is now refused as
+        misaddressed even when its signature does not verify, where it used to
+        continue without a caller identity.
   breaking: []

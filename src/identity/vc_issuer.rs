@@ -81,6 +81,24 @@ fn warn_not_addressed(
     );
 }
 
+/// Refuses a presentation naming [`AUDIT_ONLY_VP_DOMAIN`] with
+/// [`crate::identity::VpDomainRefusal::Label`].
+fn refuse_audit_only(domains: &[String]) -> Result<()> {
+    if names_audit_only(domains) {
+        warn_not_addressed(domains, None);
+        return Err(crate::identity::VpDomainRefusal::Label.into());
+    }
+    Ok(())
+}
+
+/// The receivers `vp_input` names in its proofs' `domain`, read before it is verified, so a
+/// presentation addressed elsewhere is refused without the work of verifying it. `None` when they
+/// cannot be read, which verifying the presentation then reports.
+fn named_receivers(vp_input: &str) -> Option<Vec<String>> {
+    let presentation: serde_json::Value = serde_json::from_str(vp_input).ok()?;
+    crate::identity::ssi::verifier::presentation_domains(&presentation).ok()
+}
+
 /// Accepts a presentation a Fabric message carried to the Connection Point
 /// `recipient_did`: its `domain` must name that DID. One with no `domain`, one
 /// naming a label (including [`AUDIT_ONLY_VP_DOMAIN`]) and one naming another
@@ -2857,13 +2875,13 @@ impl VCIssuer {
         &self,
         vp_input: &str,
     ) -> Result<VerifiedAgentPresentation> {
+        if let Some(domains) = named_receivers(vp_input) {
+            refuse_audit_only(&domains)?;
+        }
         let verified = self
             .verify_agent_presentation_unaddressed(vp_input)
             .await?;
-        if names_audit_only(&verified.domains) {
-            warn_not_addressed(&verified.domains, None);
-            return Err(crate::identity::VpDomainRefusal::Label.into());
-        }
+        refuse_audit_only(&verified.domains)?;
         Ok(verified)
     }
 
@@ -2875,6 +2893,9 @@ impl VCIssuer {
         vp_input: &str,
         recipient_did: &str,
     ) -> Result<VerifiedAgentPresentation> {
+        if let Some(domains) = named_receivers(vp_input) {
+            check_presentation_audience(&domains, recipient_did)?;
+        }
         let verified = self
             .verify_agent_presentation_unaddressed(vp_input)
             .await?;
@@ -2932,17 +2953,25 @@ impl VCIssuer {
         vp_input: &str,
         receivers: &crate::identity::ExpectedReceivers,
     ) -> Result<VerifiedAgentPresentation> {
+        let refuse_another_receiver = |domains: &[String]| -> Result<()> {
+            if let Err(refusal) = receivers.check(domains) {
+                warn!(
+                    domain_count = domains.len(),
+                    expected = ?receivers,
+                    "Refusing an identity presentation that is not addressed to this gateway"
+                );
+                return Err(refusal.into());
+            }
+            Ok(())
+        };
+        if let Some(domains) = named_receivers(vp_input) {
+            refuse_audit_only(&domains)?;
+            refuse_another_receiver(&domains)?;
+        }
         let verified = self
             .verify_agent_presentation_full(vp_input)
             .await?;
-        if let Err(refusal) = receivers.check(&verified.domains) {
-            warn!(
-                domain_count = verified.domains.len(),
-                expected = ?receivers,
-                "Refusing an identity presentation that is not addressed to this gateway"
-            );
-            return Err(refusal.into());
-        }
+        refuse_another_receiver(&verified.domains)?;
         Ok(verified)
     }
 }
@@ -7023,6 +7052,75 @@ mod tests {
         ] {
             assert_eq!(domain_outcome(domain, &ours).await, outcome, "{domain:?}");
         }
+    }
+
+    /// A verifier for a site that must refuse before verifying.
+    struct NeverVerifies;
+
+    #[async_trait::async_trait]
+    impl crate::identity::ssi::verifier::Verifier for NeverVerifies {
+        async fn verify_vp(
+            &self,
+            _presentation: &serde_json::Value,
+        ) -> Result<crate::identity::ssi::verifier::VpVerificationResult> {
+            panic!("the presentation was verified before its receiver was checked")
+        }
+    }
+
+    /// A presentation bound to `domain`, as text, and an issuer that panics if it verifies one.
+    async fn unverifiable_presentation_bound_to(domain: &str) -> (VCIssuer, String, tempfile::TempDir) {
+        let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to(domain).await;
+        let (issuer, files) = crate::identity::test_helpers::test_vc_issuer().await;
+        (
+            issuer.with_verifier(Arc::new(NeverVerifies)),
+            signed
+                .presentation
+                .to_string(),
+            files,
+        )
+    }
+
+    fn domain_refusal(error: anyhow::Error) -> crate::identity::VpDomainRefusal {
+        *error
+            .downcast_ref::<crate::identity::VpDomainRefusal>()
+            .expect("a domain refusal")
+    }
+
+    #[tokio::test]
+    async fn a_presentation_for_another_receiver_is_refused_before_it_is_verified() {
+        let (issuer, presentation, _files) = unverifiable_presentation_bound_to("did:web:other.example").await;
+        let ours = crate::identity::ExpectedReceivers::dids(["did:web:receiver.example"]);
+
+        let error = issuer
+            .verify_agent_presentation_for_receivers(&presentation, &ours)
+            .await
+            .expect_err("refused");
+
+        assert_eq!(domain_refusal(error), crate::identity::VpDomainRefusal::Wrong);
+    }
+
+    #[tokio::test]
+    async fn a_presentation_for_another_connection_point_is_refused_before_it_is_verified() {
+        let (issuer, presentation, _files) = unverifiable_presentation_bound_to("did:web:other.example").await;
+
+        let error = issuer
+            .verify_agent_presentation_for(&presentation, "did:web:receiver.example")
+            .await
+            .expect_err("refused");
+
+        assert_eq!(domain_refusal(error), crate::identity::VpDomainRefusal::Wrong);
+    }
+
+    #[tokio::test]
+    async fn a_presentation_naming_a_label_is_refused_before_it_is_verified() {
+        let (issuer, presentation, _files) = unverifiable_presentation_bound_to(AUDIT_ONLY_VP_DOMAIN).await;
+
+        let error = issuer
+            .verify_agent_presentation_full(&presentation)
+            .await
+            .expect_err("refused");
+
+        assert_eq!(domain_refusal(error), crate::identity::VpDomainRefusal::Label);
     }
 
     #[tokio::test]

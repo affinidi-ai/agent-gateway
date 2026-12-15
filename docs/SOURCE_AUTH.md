@@ -1794,7 +1794,9 @@ sender's DID, and otherwise sends the answer without one.
 At an Access Point a presentation whose `domain` names no receiver it expects refuses the request
 with `422` `Invalid identity presentation` (`Invalid MCP identity presentation` on an MCP
 surface), and at the token exchange with `invalid_grant` `VP subject_token does not name this
-gateway as its receiver`.
+gateway as its receiver`. The receiver is read from the proofs before any signature is checked, so
+a presentation addressed elsewhere is refused without being verified, whether or not its
+signatures hold. A Fabric answer's receiver is still checked after verification.
 
 A presentation's proof may expire at most 5 minutes after it is verified, plus 2 minutes of
 clock skew. A proof with both `created` and `expires` may span at most 5 minutes plus 2 minutes

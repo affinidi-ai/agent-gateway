@@ -280,6 +280,25 @@ fn proof_domains(proof: &Value) -> Result<Vec<String>> {
     }
 }
 
+/// The receivers a presentation's proofs name in `domain`, as [`Verifier::verify_vp`] reports
+/// them, read without verifying anything, so a site can refuse a presentation addressed elsewhere
+/// before the work of verifying it.
+pub fn presentation_domains(presentation: &Value) -> Result<Vec<String>> {
+    receivers_of_proofs(&proofs_of(presentation, "VP")?)
+}
+
+/// The holder proof's receivers, which every later proof must name too.
+fn receivers_of_proofs(proofs: &[Value]) -> Result<Vec<String>> {
+    let Some((holder_proof, later)) = proofs.split_first() else {
+        anyhow::bail!("VP has no proof");
+    };
+    let domains = proof_domains(holder_proof)?;
+    for proof in later {
+        check_same_receivers(&domains, &proof_domains(proof)?)?;
+    }
+    Ok(domains)
+}
+
 /// Refuses a later proof whose `domain` names other receivers than the holder
 /// proof's `holder_domains`, in any order: [`crate::identity::VpDomainRefusal::Missing`]
 /// when it names none, `Label` when it names a label, `Wrong` otherwise.
@@ -1182,10 +1201,7 @@ impl LocalVerifier {
         // as the first, so the caller's check of those domains covers them all.
         // The caller also refuses a challenge on any proof, since this gateway
         // issues none.
-        let domains = proof_domains(&proofs[0])?;
-        for proof in &proofs[1..] {
-            check_same_receivers(&domains, &proof_domains(proof)?)?;
-        }
+        let domains = receivers_of_proofs(&proofs)?;
         let challenge = proofs
             .iter()
             .find_map(|proof| proof.get("challenge"))

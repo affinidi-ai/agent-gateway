@@ -99,6 +99,16 @@ async fn caller_sends_presentation_naming_another_gateway(world: &mut SurfaceWor
     send_own_presentation_naming(world, Some("https://another-gateway.example")).await;
 }
 
+#[when("the caller sends a request with a presentation that names another gateway and whose signature does not verify")]
+async fn caller_sends_unverifiable_presentation_naming_another_gateway(world: &mut SurfaceWorld) {
+    crate::steps::when::ensure_gateway_running(world).await;
+    let mut presentation = presentation_signer(world)
+        .present_own_credential_addressed_to("https://another-gateway.example")
+        .await;
+    presentation["id"] = json!("urn:uuid:00000000-0000-4000-8000-000000000000");
+    send_presentation(world, presentation, vec![]).await;
+}
+
 #[when("the caller sends a request with a presentation that names no receiver")]
 async fn caller_sends_presentation_naming_no_receiver(world: &mut SurfaceWorld) {
     send_own_presentation_naming(world, None).await;

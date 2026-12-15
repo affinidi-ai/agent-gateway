@@ -2,9 +2,11 @@ Feature: Caller presentation receiver
   A caller's presentation names the gateway it is meant for in its proof's domain: an origin
   the Access Point is published under. A presentation that names another receiver, names none,
   or names a label the gateway reserves for its own answers is refused, and the Target is never
-  called, so a copy of a presentation cannot be used at another gateway. A presentation is
-  accepted once: sent again, it is refused before the Target is called. A presentation in a proof
-  format the gateway cannot record as used is refused the same way.
+  called, so a copy of a presentation cannot be used at another gateway. The receiver is checked
+  before the presentation's signatures, so one addressed elsewhere is refused without being
+  verified. A presentation is accepted once: sent again, it is refused before the Target is
+  called. A presentation in a proof format the gateway cannot record as used is refused the same
+  way.
 
   Background:
     Given an A2A surface targeting managed agent "bravo"
@@ -19,6 +21,11 @@ Feature: Caller presentation receiver
 
   Scenario: A presentation that names another gateway is refused
     When the caller sends a request with a presentation that names another gateway
+    Then the response status is 422
+    And managed agent "bravo" was not called
+
+  Scenario: A presentation that names another gateway is refused as misaddressed before its signature is checked
+    When the caller sends a request with a presentation that names another gateway and whose signature does not verify
     Then the response status is 422
     And managed agent "bravo" was not called
 
