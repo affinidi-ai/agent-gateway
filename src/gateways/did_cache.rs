@@ -457,17 +457,30 @@ impl DIDCache {
     }
 
     /// Re-resolves `did` past this cache and the shared resolver's, replacing the entry in
-    /// memory and on disk. On failure the old entry stays, as the fallback it already was.
+    /// memory and on disk. On failure both old entries stay, the persistent one as the fallback it already was.
     pub async fn refresh(
         &self,
         did: &str,
     ) -> Result<affinidi_did_common::Document> {
-        self.resolver_client
+        let shared_entry = self
+            .resolver_client
             .remove(did)
             .await;
-        let document = self
+        let document = match self
             .resolve_from_network(did)
-            .await?;
+            .await
+        {
+            Ok(document) => document,
+            Err(e) => {
+                if let Some(entry) = shared_entry {
+                    self.resolver_client
+                        .get_cache()
+                        .insert(affinidi_did_resolver_cache_sdk::DIDCacheClient::hash_did(did), entry)
+                        .await;
+                }
+                return Err(e);
+            }
+        };
         self.store(did.to_string(), document.clone(), true)
             .await?;
         Ok(document)
@@ -1066,6 +1079,32 @@ mod tests {
                 .is_empty(),
             "the placeholder must be replaced on disk"
         );
+    }
+
+    /// A refresh that cannot resolve leaves the shared resolver's entry in place.
+    #[tokio::test]
+    async fn failed_refresh_keeps_the_shared_resolver_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = make_cache(tmp.path()).await;
+        let did = "did:web:localhost%3A1:refresh-failure";
+        let key = affinidi_did_resolver_cache_sdk::DIDCacheClient::hash_did(did);
+        let shared = super::shared_resolver().get_cache();
+        shared
+            .insert(key, minimal_document(did))
+            .await;
+
+        assert!(
+            cache
+                .refresh(did)
+                .await
+                .is_err()
+        );
+
+        let kept = shared
+            .get(&key)
+            .await
+            .expect("the shared entry must survive a failed refresh");
+        assert_eq!(kept.id.to_string(), did);
     }
 
     /// A just-stored entry must be returned by get() within the TTL.
