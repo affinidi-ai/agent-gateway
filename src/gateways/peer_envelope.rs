@@ -285,29 +285,30 @@ impl PeerEnvelopeStore {
         let Some(record) = record.filter(|_| observation != Observation::Unchanged) else {
             return Ok(observation);
         };
-        if previous.is_none() {
-            if self
+        if previous.is_none()
+            && self
                 .records
                 .load(Ordering::Relaxed)
                 >= self.max_records
+        {
+            if !self
+                .warned_full
+                .swap(true, Ordering::Relaxed)
             {
-                if !self
-                    .warned_full
-                    .swap(true, Ordering::Relaxed)
-                {
-                    warn!(
-                        max = self.max_records,
-                        "The DIDComm peer envelope store is full; new peers are not checked for downgrades"
-                    );
-                }
-                return Ok(Observation::Unchanged);
+                warn!(
+                    max = self.max_records,
+                    "The DIDComm peer envelope store is full; new peers are not checked for downgrades"
+                );
             }
-            self.records
-                .fetch_add(1, Ordering::Relaxed);
+            return Ok(Observation::Unchanged);
         }
         self.storage
             .save(&record)
             .await?;
+        if previous.is_none() {
+            self.records
+                .fetch_add(1, Ordering::Relaxed);
+        }
         Ok(observation)
     }
 
@@ -335,6 +336,16 @@ impl PeerEnvelopeStore {
                 added_at,
             })
             .await
+    }
+
+    /// Whether `did`'s start of publishing ML-KEM keys is recorded.
+    pub fn has_keys_added(
+        &self,
+        did: &str,
+    ) -> bool {
+        self.keys_added
+            .get_cached(&keys_added_id(did))
+            .is_some()
     }
 
     /// Lets a peer's classical messages through for `seconds` after an ML-KEM update; see
@@ -775,6 +786,55 @@ mod tests {
                 .unwrap(),
             Observation::Downgrade { alert: true }
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_save_does_not_use_up_a_place_in_the_store() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = PeerEnvelopeStore::with_capacity(tmp.path().to_path_buf(), false, 1)
+            .await
+            .unwrap();
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        let failed = store
+            .observe(PEER, US, true)
+            .await;
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(failed.is_err());
+        assert_eq!(
+            store
+                .observe(PEER, US, true)
+                .await
+                .unwrap(),
+            Observation::Recorded
+        );
+        assert_eq!(
+            store
+                .get(PEER, US)
+                .unwrap()
+                .last_envelope,
+            Envelope::PostQuantum
+        );
+    }
+
+    #[tokio::test]
+    async fn the_start_of_publishing_ml_kem_keys_is_known_once_recorded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = PeerEnvelopeStore::new(tmp.path().to_path_buf(), false)
+            .await
+            .unwrap();
+        assert!(!store.has_keys_added(US));
+
+        store
+            .ml_kem_keys_added(US, Utc::now())
+            .await
+            .unwrap();
+
+        assert!(store.has_keys_added(US));
+        assert!(!store.has_keys_added("did:web:other.example.com"));
     }
 
     #[tokio::test]

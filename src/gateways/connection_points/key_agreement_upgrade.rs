@@ -182,10 +182,32 @@ pub struct ConnectionPointUpgrade {
     pub publish_error: Option<String>,
 }
 
+/// Whether a connection point's listener must pick up its published ML-KEM keys: it was just
+/// `outcome`-ed, or its document already had them but the running listener holds none, as after
+/// an interrupted update. `listener_has_ml_kem` is `None` without a running listener.
+fn needs_follow_up(
+    outcome: Upgrade,
+    listener_has_ml_kem: Option<bool>,
+) -> bool {
+    match outcome {
+        Upgrade::Upgraded => true,
+        Upgrade::Unchanged => listener_has_ml_kem == Some(false),
+    }
+}
+
+/// What an update failure tells an operator; details stay in the log, as they carry storage paths.
+fn failure_message(error: &UpgradeError) -> String {
+    match error {
+        UpgradeError::NeedsWebvhDomain(_) | UpgradeError::Busy(_) => error.to_string(),
+        UpgradeError::Failed(_) => "the ML-KEM keys could not be added".to_string(),
+    }
+}
+
 /// Moves every connection point in `connection_points` that can carry ML-KEM keys to them, then,
-/// for each one upgraded, starts its DIDComm downgrade grace, drops its DID from this gateway's
-/// resolver cache and restarts its listener so it loads the new keys. Returns one result per connection point tried; `None` when none
-/// can carry ML-KEM keys.
+/// for each one upgraded, or already upgraded but with a listener that holds no ML-KEM keys,
+/// starts its DIDComm downgrade grace (once), drops its DID from this gateway's resolver cache
+/// and restarts its listener so it loads the keys. Returns one result per connection point tried;
+/// `None` when none can carry ML-KEM keys.
 pub async fn upgrade_connection_points(
     connection_points: &[GatewayConnectionPoint],
     storage_path: &Path,
@@ -209,8 +231,23 @@ pub async fn upgrade_connection_points(
             Err(e) => (Err(e), None),
         };
         let mut restart_error = None;
-        if matches!(result, Ok(Upgrade::Upgraded)) {
+        let listener_has_ml_kem = match listener_manager {
+            Some(manager) => manager
+                .get_listener(&point.id)
+                .await
+                .map(|listener| {
+                    listener
+                        .client
+                        .ml_kem_identity()
+                        .is_some()
+                }),
+            None => None,
+        };
+        if let Ok(outcome) = &result
+            && needs_follow_up(*outcome, listener_has_ml_kem)
+        {
             if let Some(store) = crate::gateways::peer_envelope::global()
+                && (*outcome == Upgrade::Upgraded || !store.has_keys_added(&did))
                 && let Err(e) = store
                     .ml_kem_keys_added(&did, chrono::Utc::now())
                     .await
@@ -221,23 +258,20 @@ pub async fn upgrade_connection_points(
                 resolver.remove(&did).await;
             }
             if let Some(manager) = listener_manager
-                && manager
-                    .get_listener(&point.id)
-                    .await
-                    .is_some()
+                && listener_has_ml_kem.is_some()
                 && let Err(e) = manager
                     .restart_listener(&point.id, LISTENER_RESTART_TIMEOUT)
                     .await
             {
                 tracing::warn!("Connection point {} uses its ML-KEM keys after its next restart: {e}", point.id);
-                restart_error = Some(e.to_string());
+                restart_error = Some("the listener did not restart".to_string());
             }
         }
         let (outcome, error) = match result {
             Ok(outcome) => (Some(outcome), None),
             Err(e) => {
                 tracing::warn!("Could not add ML-KEM keys to connection point {}: {e:#}", point.id);
-                (None, Some(e.to_string()))
+                (None, Some(failure_message(&e)))
             }
         };
         results.push(ConnectionPointUpgrade {
@@ -348,7 +382,7 @@ async fn upgrade_webvh(
             crate::storage::did_artifacts::write_did_document(dir, &serde_json::to_string_pretty(&parallel)?).await
         {
             tracing::warn!("Could not refresh the did:web form of {did}: {e:#}");
-            publish_errors.push(format!("the did:web form was not refreshed: {e:#}"));
+            publish_errors.push("the did:web form was not refreshed".to_string());
         }
     }
     if let Some(storage) = log_storage
@@ -357,7 +391,7 @@ async fn upgrade_webvh(
             .await
     {
         tracing::warn!("Could not add the new version of {did} to the DID log storage: {e:#}");
-        publish_errors.push(format!("the DID log storage was not updated: {e:#}"));
+        publish_errors.push("the DID log storage was not updated".to_string());
     }
     Ok((Upgrade::Upgraded, (!publish_errors.is_empty()).then(|| publish_errors.join("; "))))
 }
@@ -616,7 +650,17 @@ mod tests {
         assert_eq!(results[0].connection_point_id, web.id);
         assert_eq!(results[0].outcome, Some(Upgrade::Upgraded));
         assert_eq!(results[1].connection_point_id, "broken-1");
-        assert!(results[1].outcome.is_none() && results[1].error.is_some());
+        assert!(results[1].outcome.is_none());
+        assert_eq!(results[1].error.as_deref(), Some("the ML-KEM keys could not be added"));
+    }
+
+    #[test]
+    fn a_follow_up_is_due_after_an_upgrade_or_for_a_listener_without_ml_kem_keys() {
+        assert!(needs_follow_up(Upgrade::Upgraded, None));
+        assert!(needs_follow_up(Upgrade::Upgraded, Some(true)));
+        assert!(needs_follow_up(Upgrade::Unchanged, Some(false)));
+        assert!(!needs_follow_up(Upgrade::Unchanged, Some(true)));
+        assert!(!needs_follow_up(Upgrade::Unchanged, None));
     }
 
     #[tokio::test]
@@ -649,7 +693,7 @@ mod tests {
             results[0]
                 .restart_error
                 .as_deref(),
-            Some("Connection point 'cp-1' not found")
+            Some("the listener did not restart")
         );
     }
 
@@ -758,13 +802,11 @@ mod tests {
 
         assert_eq!(results[0].outcome, Some(Upgrade::Upgraded));
         assert!(results[0].error.is_none());
-        let publish_error = results[0]
-            .publish_error
-            .as_deref()
-            .unwrap();
-        assert!(
-            publish_error.starts_with("the did:web form was not refreshed: writing DID document "),
-            "{publish_error}"
+        assert_eq!(
+            results[0]
+                .publish_error
+                .as_deref(),
+            Some("the did:web form was not refreshed")
         );
     }
 }

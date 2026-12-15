@@ -14,7 +14,10 @@ changes:
         documents, a classical message to an updated connection point is not taken for a
         DIDComm downgrade.
         A did:webvh whose did:web form or DID log storage could not be updated after the new
-        log version is reported in publish_error, and the dashboard says so.
+        log version is reported in publish_error, and the dashboard says so. Sending the request
+        again repairs a connection point whose listener did not pick up the keys, and the update
+        finishes even when the client disconnects. Failures are reported with short fixed
+        messages that carry no storage paths.
   changed: []
   fixed: []
   removed: []

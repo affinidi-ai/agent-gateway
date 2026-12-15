@@ -4334,13 +4334,20 @@ pub async fn add_gateway_ml_kem_keys<S: GatewayStore>(
             .connection_points,
     );
 
-    let results = crate::gateways::connection_points::key_agreement_upgrade::upgrade_connection_points(
-        &connection_points,
-        &storage_path,
-        log_storage.as_ref(),
-        listener_manager.as_deref(),
-    )
+    let results = tokio::spawn(async move {
+        crate::gateways::connection_points::key_agreement_upgrade::upgrade_connection_points(
+            &connection_points,
+            &storage_path,
+            log_storage.as_ref(),
+            listener_manager.as_deref(),
+        )
+        .await
+    })
     .await
+    .map_err(|e| {
+        tracing::error!("The ML-KEM update of gateway {id} stopped early: {e}");
+        (StatusCode::INTERNAL_SERVER_ERROR, "The ML-KEM update stopped before it finished".to_string())
+    })?
     .ok_or_else(|| {
         (
             StatusCode::UNPROCESSABLE_ENTITY,

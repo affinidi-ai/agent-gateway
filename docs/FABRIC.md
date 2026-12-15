@@ -618,14 +618,25 @@ under `keyAgreement`, after the classical keys, and puts the `pq-hybrid` profile
 DIDComm service: a did:webvh gets a new log version signed by its update key (`#key-1`) and a
 refreshed did:web form, a did:web a new `did.json`. The secrets are stored encrypted beside the
 others, then the listener restarts to load them. A connection point already publishing
-ML-KEM-1024 is left `unchanged`. A failure leaves that document and its keys as they were and
-is reported in its `error`; the others still move. A listener that does not restart is reported
-in `restart_error`: the document already advertises the ML-KEM keys, but until the gateway
-restarts that listener cannot open messages sent to them. A did:webvh whose new log version
+ML-KEM-1024 is `unchanged`, and a
+second request never adds keys twice. A failure leaves that document and its keys as they were and
+is reported in its `error`, a short fixed message (the details are in the gateway log); the others
+still move. A connection point that moved is `upgraded`; its DID is dropped from this gateway's DID
+cache, its downgrade grace starts (see [Downgrade detection](#downgrade-detection)) and its
+listener restarts to load the keys. A listener that does not restart is reported in
+`restart_error`: the document already advertises the ML-KEM keys, but until the gateway restarts
+that listener cannot open messages sent to them. Sending the request again repairs that: a
+connection point that is `unchanged` whose running listener holds no ML-KEM keys gets the same
+follow-up (grace start, only if none is recorded, DID cache drop, listener restart), and the
+update runs to its end even when the client disconnects. A did:webvh whose new log version
 was appended but whose did:web form or DID log storage could not be updated is reported in
 `publish_error`: the outcome is still `upgraded`, a second run finds the log already updated and
 changes nothing, and peers reading the did:web form see classical keys until it is published by
 hand. Classical keys stay, so peers keep working meanwhile.
+
+The request answers `400` for this gateway's own record, `404` for an unknown gateway, `403`
+outside the token's scope, `503` on a Standby node (or without a connection point store) and `422`
+for a gateway without connection points.
 
 did:peer and did:key cannot carry ML-KEM keys. A gateway with only those answers `422`; it needs
 a new pairing on a did:webvh domain.
