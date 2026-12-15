@@ -204,13 +204,28 @@ const OVER_THE_LIMIT: &str =
 /// most [`REPORTS_PER_MINUTE`] a minute. It needs no session, because a browser sends the report
 /// without one, and answers `204` whatever the body holds, including a body over
 /// [`MAX_REPORT_BYTES`], which it does not read past the limit.
-pub async fn receive_csp_report(body: Result<Bytes, BytesRejection>) -> StatusCode {
+pub async fn receive_csp_report(request: axum::extract::Request) -> StatusCode {
+    let minute = chrono::Utc::now()
+        .timestamp()
+        .div_euclid(60)
+        .unsigned_abs();
+    receive(request, &LOGGED_REPORTS, minute).await
+}
+
+/// Read the report in `request`, within the route's body limit, and log what `limit` admits in
+/// `minute`. Once the minute's limit is spent, the body is not read at all.
+async fn receive(
+    request: axum::extract::Request,
+    limit: &MinuteLimit,
+    minute: u64,
+) -> StatusCode {
+    if limit.is_spent(minute) {
+        return StatusCode::NO_CONTENT;
+    }
+    let body: Result<Bytes, BytesRejection> =
+        <Bytes as axum::extract::FromRequest<()>>::from_request(request, &()).await;
     if let Ok(body) = body {
-        let minute = chrono::Utc::now()
-            .timestamp()
-            .div_euclid(60)
-            .unsigned_abs();
-        log_violations(&body, &LOGGED_REPORTS, minute);
+        log_violations(&body, limit, minute);
     }
     StatusCode::NO_CONTENT
 }
@@ -472,6 +487,74 @@ mod tests {
 
             assert_eq!(response.status(), StatusCode::NO_CONTENT, "a body of {length} bytes");
         }
+    }
+
+    /// Once a minute's limit is spent, a report's body is not read until the next minute.
+    #[tokio::test]
+    async fn a_report_is_not_read_once_the_minute_is_spent() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let read = |flag: Arc<AtomicBool>| {
+            axum::http::Request::post("/v1/csp-reports")
+                .header("content-type", "application/csp-report")
+                .body(axum::body::Body::from_stream(futures::stream::poll_fn(move |_| {
+                    flag.store(true, Ordering::SeqCst);
+                    std::task::Poll::Ready(None::<Result<Bytes, std::io::Error>>)
+                })))
+                .unwrap()
+        };
+        let limit = MinuteLimit::new();
+        (0..=REPORTS_PER_MINUTE).for_each(|_| {
+            limit.admits(7);
+        });
+
+        let spent = Arc::new(AtomicBool::new(false));
+        assert_eq!(receive(read(spent.clone()), &limit, 7).await, StatusCode::NO_CONTENT);
+        assert!(!spent.load(Ordering::SeqCst), "a report was read after the minute's limit was spent");
+
+        let next_minute = Arc::new(AtomicBool::new(false));
+        assert_eq!(receive(read(next_minute.clone()), &limit, 8).await, StatusCode::NO_CONTENT);
+        assert!(next_minute.load(Ordering::SeqCst), "a report in the next minute was not read");
+    }
+
+    /// The route keeps its size limit: a report padded past [`MAX_REPORT_BYTES`] is not read, and
+    /// one within it is.
+    #[tokio::test]
+    async fn the_route_reads_a_report_only_within_the_size_limit() {
+        use tower::ServiceExt as _;
+        static OVER: MinuteLimit = MinuteLimit::new();
+        static WITHIN: MinuteLimit = MinuteLimit::new();
+        let report = br#"{"csp-report": {"effective-directive": "script-src-elem"}}"#;
+        for (limit, length) in [(&OVER, MAX_REPORT_BYTES + 1), (&WITHIN, MAX_REPORT_BYTES)] {
+            let mut body = report.to_vec();
+            body.resize(length, b' ');
+            let route = axum::Router::new().route(
+                "/v1/csp-reports",
+                axum::routing::post(move |request| receive(request, limit, 7))
+                    .layer(axum::extract::DefaultBodyLimit::max(MAX_REPORT_BYTES)),
+            );
+            let request = axum::http::Request::post("/v1/csp-reports")
+                .body(axum::body::Body::from(body))
+                .unwrap();
+
+            assert_eq!(
+                route
+                    .oneshot(request)
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::NO_CONTENT
+            );
+        }
+
+        let admitted = |limit: &MinuteLimit| {
+            (0..REPORTS_PER_MINUTE)
+                .filter(|_| limit.admits(7))
+                .count() as u64
+        };
+        assert_eq!(admitted(&OVER), REPORTS_PER_MINUTE, "a report over the size limit was read");
+        assert_eq!(admitted(&WITHIN), REPORTS_PER_MINUTE - 1, "a report within the size limit was not read");
     }
 
     #[test]
