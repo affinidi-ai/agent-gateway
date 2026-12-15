@@ -1348,7 +1348,7 @@ async fn verify_identity_binding_presentation(
 
     let vc_issuer = selector.get_vc_issuer();
     match vc_issuer
-        .verify_agent_presentation_full(vp_jwt)
+        .verify_agent_presentation_for_receivers(vp_jwt, receivers)
         .await
     {
         Ok(verified) => {
@@ -2442,6 +2442,33 @@ mod tests {
             ),
             "an Access Point with no external_urls accepts no presentation"
         );
+    }
+
+    #[tokio::test]
+    async fn a_binding_presentation_naming_another_receiver_is_refused_before_it_is_verified() {
+        use crate::config::{AFFINIDI_AGENT_IDENTITY_BINDING_EXTENSION, ChannelProtocol};
+        let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to("https://other.example").await;
+        let (issuer, _files) = crate::identity::test_helpers::test_vc_issuer().await;
+        let issuer = Arc::new(issuer.with_verifier(Arc::new(crate::identity::test_helpers::NeverVerifies)));
+        let selector = Some(Arc::new(crate::identity::IdentitySelector::new(&json!({}), issuer).unwrap()));
+        let body = json!({"params": {"message": {"metadata": {
+            AFFINIDI_AGENT_IDENTITY_BINDING_EXTENSION: {"verifiablePresentation": signed.presentation.to_string()}
+        }}}})
+        .to_string();
+
+        let error = extract_identity_binding_vp(
+            body.as_bytes(),
+            &ChannelProtocol::A2a,
+            &selector,
+            "test",
+            None,
+            &ExpectedReceivers::origins([ACCESS_POINT_ORIGIN]),
+            FLOW_ACCESS_POINT,
+        )
+        .await
+        .expect_err("the binding is refused");
+
+        assert!(error.refusal.is_some(), "{error}");
     }
 
     #[tokio::test]

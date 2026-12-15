@@ -15,6 +15,20 @@ pub fn test_signing_key() -> ssi::jwk::JWK {
     ssi::jwk::JWK::generate_ed25519().expect("generate Ed25519 test key")
 }
 
+/// A verifier for a site that must refuse a presentation before verifying it: it panics if asked
+/// to verify one.
+pub struct NeverVerifies;
+
+#[async_trait::async_trait]
+impl crate::identity::ssi::verifier::Verifier for NeverVerifies {
+    async fn verify_vp(
+        &self,
+        _presentation: &serde_json::Value,
+    ) -> anyhow::Result<crate::identity::ssi::verifier::VpVerificationResult> {
+        panic!("the presentation was verified before its receiver was checked")
+    }
+}
+
 /// Creates a ready-to-use `VCIssuer` backed by in-memory mock stores.
 ///
 /// Handles `init_shared_resolver()` automatically (idempotent).
