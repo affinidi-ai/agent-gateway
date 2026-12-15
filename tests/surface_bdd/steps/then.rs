@@ -394,6 +394,17 @@ fn a2a_response_is_json_rpc_disabled_proxy_error(world: &mut SurfaceWorld) {
     assert_json_body_mentions(&response.body, "A2A proxy is disabled", "A2A proxy disabled error");
 }
 
+#[then("the A2A response is a JSON-RPC error for an A2A proxy outside the Direct Line service")]
+fn a2a_response_is_json_rpc_off_service_proxy_error(world: &mut SurfaceWorld) {
+    let response = get_caller_response(world);
+    assert_json_rpc_error_code(&response.body, -32020);
+    assert_json_body_mentions(
+        &response.body,
+        "A2A proxy target is not a Direct Line service host",
+        "A2A proxy outside the Direct Line service error",
+    );
+}
+
 #[then(expr = "managed agent {string} was not called")]
 fn named_managed_agent_was_not_called(
     world: &mut SurfaceWorld,

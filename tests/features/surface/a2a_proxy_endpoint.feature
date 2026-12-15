@@ -133,6 +133,15 @@ Feature: A2A proxy endpoint targets a non-A2A managed agent
     And the A2A response is a JSON-RPC error for a disabled A2A proxy
     And non-A2A managed agent "bravo" was not called
 
+  Scenario: An A2A proxy stored with a host outside the Direct Line service is refused before its Target service is called
+    Given A2A proxy "worker" was stored with a base URL outside the Direct Line service
+    And the gateway keeps its log of warnings
+    When the caller sends an A2A message/send request to surface "alpha" with text "hello worker"
+    Then the response status is 200
+    And the A2A response is a JSON-RPC error for an A2A proxy outside the Direct Line service
+    And non-A2A managed agent "bravo" was not called
+    And the gateway log has a warning containing "A2A proxy base URL is not on a Direct Line service host"
+
   Scenario: Target service timeout returns a Target timeout error
     Given non-A2A managed agent "bravo" does not answer before the proxy timeout
     When the caller sends an A2A message/send request to surface "alpha" with text "hello worker"
