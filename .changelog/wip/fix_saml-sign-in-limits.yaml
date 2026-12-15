@@ -8,10 +8,7 @@ changes:
     - timestamp: '2026-12-12T15:30:00Z'
       title: Accept a SAML response only for the sign-in its signature names
       description: >-
-        When only the assertion was signed, the response's own InResponseTo was not covered by
-        the signature, so a captured signed response could be sent again around another
-        unfinished sign-in and sign in once more while the assertion was still valid. The
-        assertion's SubjectConfirmationData must now name the sign-in the response answers;
+        The assertion's SubjectConfirmationData must now name the sign-in the response answers;
         without one, the response itself must be signed.
     - timestamp: '2026-12-12T15:30:00Z'
       title: Refuse SAML responses that another site posts from a frame
