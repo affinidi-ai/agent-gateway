@@ -23,6 +23,9 @@ use crate::storage::filesystem::{CachedFilesystemStorage, StorableEntity, cached
 /// The most peer and identity pairs recorded; a new pair beyond it is not tracked.
 pub const MAX_PEER_ENVELOPE_RECORDS: usize = 10_000;
 
+/// The least time between two administrator alerts for one pair.
+const ALERT_INTERVAL: chrono::Duration = chrono::Duration::hours(1);
+
 /// The envelope a message arrived in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -49,10 +52,13 @@ pub struct PeerEnvelope {
     pub downgrades: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_downgrade_at: Option<DateTime<Utc>>,
-    /// Whether the administrators were last told this downgrade was refused; `None` until they
-    /// are alerted, and again once the peer returns to the hybrid envelope.
+    /// Whether the administrators were last told a downgrade was refused; `None` until they are
+    /// alerted. Kept when the peer returns to the hybrid envelope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alerted_refused: Option<bool>,
+    /// When the administrators were last alerted to a downgrade on this pair.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_alerted_at: Option<DateTime<Utc>>,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -71,7 +77,7 @@ pub enum Observation {
     /// The first post-quantum message, or a return to the hybrid envelope.
     Recorded,
     /// Classical from a peer that has sent the hybrid envelope; `alert` when the administrators
-    /// have not yet been told of this downgrade with the current refusal policy.
+    /// were not told with the current refusal policy, or not within the last [`ALERT_INTERVAL`].
     Downgrade { alert: bool },
 }
 
@@ -100,6 +106,7 @@ impl PeerEnvelope {
                 downgrades: 0,
                 last_downgrade_at: None,
                 alerted_refused: None,
+                last_alerted_at: None,
                 updated_at: now,
             };
             return (Some(record), Observation::Recorded);
@@ -111,10 +118,15 @@ impl PeerEnvelope {
                     .downgrades
                     .saturating_add(1);
                 record.last_downgrade_at = Some(now);
-                record.alerted_refused = Some(refused);
-                Observation::Downgrade {
-                    alert: previous.alerted_refused != Some(refused),
+                let alert = previous.alerted_refused != Some(refused)
+                    || previous
+                        .last_alerted_at
+                        .is_none_or(|at| now - at >= ALERT_INTERVAL);
+                if alert {
+                    record.alerted_refused = Some(refused);
+                    record.last_alerted_at = Some(now);
                 }
+                Observation::Downgrade { alert }
             }
             Envelope::PostQuantum if previous.last_envelope == envelope => {
                 return (Some(record), Observation::Unchanged);
@@ -123,7 +135,6 @@ impl PeerEnvelope {
                 record.post_quantum_since = previous
                     .post_quantum_since
                     .or(Some(now));
-                record.alerted_refused = None;
                 Observation::Recorded
             }
         };
@@ -511,6 +522,56 @@ mod tests {
         let refusing = refusing.unwrap();
         assert_eq!(apply(&refusing, true).1, Observation::Downgrade { alert: false });
         assert_eq!(apply(&refusing, false).1, Observation::Downgrade { alert: true }, "refusal stopped");
+    }
+
+    #[test]
+    fn a_pair_that_alternates_envelopes_alerts_once_an_hour() {
+        let mut state = None;
+        let mut alerts = 0;
+        for (i, envelope) in [Envelope::PostQuantum, Envelope::Classical]
+            .into_iter()
+            .cycle()
+            .take(20)
+            .enumerate()
+        {
+            let (record, observation) =
+                PeerEnvelope::apply(state.as_ref(), PEER, US, envelope, false, at(i as i64 * 60));
+            state = record;
+            if observation == (Observation::Downgrade { alert: true }) {
+                alerts += 1;
+            }
+        }
+
+        assert_eq!(alerts, 1);
+        assert_eq!(state.unwrap().downgrades, 10, "every downgrade is still counted");
+    }
+
+    #[test]
+    fn a_downgrade_is_alerted_again_after_the_interval() {
+        let (record, _) = after(&[Envelope::PostQuantum, Envelope::Classical, Envelope::PostQuantum]);
+        let record = record.unwrap();
+        let classical = |previous: &PeerEnvelope, seconds: i64| {
+            PeerEnvelope::apply(Some(previous), PEER, US, Envelope::Classical, false, at(seconds)).1
+        };
+        let interval = ALERT_INTERVAL.num_seconds();
+
+        assert_eq!(classical(&record, interval), Observation::Downgrade { alert: false });
+        assert_eq!(classical(&record, 1 + interval), Observation::Downgrade { alert: true });
+    }
+
+    #[test]
+    fn a_record_saved_before_alerts_were_timed_loads_and_alerts() {
+        let json = serde_json::json!({
+            "id": "x", "peer_did": PEER, "recipient_did": US, "last_envelope": "post_quantum",
+            "downgrades": 1, "alerted_refused": false, "updated_at": "2026-12-01T00:00:00Z"
+        });
+        let record: PeerEnvelope = serde_json::from_value(json).unwrap();
+
+        assert_eq!(record.last_alerted_at, None);
+        assert_eq!(
+            PeerEnvelope::apply(Some(&record), PEER, US, Envelope::Classical, false, at(0)).1,
+            Observation::Downgrade { alert: true }
+        );
     }
 
     #[test]
