@@ -305,6 +305,9 @@ impl DidAuthSessionStore {
                 std::sync::atomic::Ordering::Relaxed,
             );
         }
+        if expires_at <= chrono::Utc::now() {
+            return false;
+        }
         answered
             .insert(nonce.to_string(), expires_at)
             .is_none()
@@ -703,6 +706,27 @@ mod tests {
         assert!(!text.contains(dashboard_token), "{text}");
     }
 
+    impl DidAuthSessionStore {
+        fn record_answered(
+            &self,
+            nonce: &str,
+            expires_at: chrono::DateTime<chrono::Utc>,
+        ) {
+            self.answered_challenges
+                .lock()
+                .expect("answered challenges lock")
+                .insert(nonce.to_string(), expires_at);
+        }
+    }
+
+    #[test]
+    fn an_answer_to_a_challenge_that_has_expired_is_refused() {
+        let store = DidAuthSessionStore::new();
+        let past = chrono::Utc::now() - chrono::Duration::seconds(1);
+        assert!(!store.answer_challenge("late", past));
+        assert_eq!(store.answered_challenge_count(), 0);
+    }
+
     #[test]
     fn a_challenge_is_answered_once() {
         let store = DidAuthSessionStore::new();
@@ -718,7 +742,7 @@ mod tests {
         let store = DidAuthSessionStore::new();
         let past = chrono::Utc::now() - chrono::Duration::seconds(1);
         for index in 0..PRUNE_ANSWERED_AT {
-            assert!(store.answer_challenge(&format!("n{index}"), past));
+            store.record_answered(&format!("n{index}"), past);
         }
         let expires = chrono::Utc::now() + chrono::Duration::seconds(60);
         assert!(store.answer_challenge("fresh", expires));
@@ -739,7 +763,7 @@ mod tests {
         assert_eq!(sweep_at, 2 * PRUNE_ANSWERED_AT);
         let past = chrono::Utc::now() - chrono::Duration::seconds(1);
         for index in 0..(sweep_at - PRUNE_ANSWERED_AT - 1) {
-            assert!(store.answer_challenge(&format!("late{index}"), past));
+            store.record_answered(&format!("late{index}"), past);
         }
         assert_eq!(store.answered_challenge_count(), sweep_at);
     }
