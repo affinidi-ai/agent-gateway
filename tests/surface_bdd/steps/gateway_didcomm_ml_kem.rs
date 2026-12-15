@@ -68,7 +68,30 @@ pub fn seed_remote_gateways(
             std::fs::write(dir.join(format!("{id}.json")), value.to_string())
                 .unwrap_or_else(|error| panic!("seeding {id}: {error}"));
         }
+        if gateway.did_method == "web" {
+            let key_folder = storage
+                .join("connection_points")
+                .join(&connection_point_id);
+            std::fs::create_dir_all(&key_folder)
+                .unwrap_or_else(|error| panic!("creating {}: {error}", key_folder.display()));
+            std::fs::write(key_folder.join("did.json"), classical_did_document(&connection_point_did).to_string())
+                .unwrap_or_else(|error| panic!("seeding the DID document of {connection_point_id}: {error}"));
+        }
     }
+}
+
+fn classical_did_document(did: &str) -> Value {
+    json!({
+        "@context": ["https://www.w3.org/ns/did/v1"],
+        "id": did,
+        "verificationMethod": [{
+            "id": format!("{did}#key-2"),
+            "type": "Multikey",
+            "controller": did,
+            "publicKeyMultibase": "z6LSbysY2xFMRpGMhb7tFTLMpeuPRaqaWM1yECx2AtzE3KCc",
+        }],
+        "keyAgreement": [format!("{did}#key-2")],
+    })
 }
 
 #[given(expr = "remote gateway {string} is connected through a {string} Connection Point")]
