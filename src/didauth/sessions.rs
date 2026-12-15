@@ -296,6 +296,22 @@ impl DidAuthSessionStore {
         }
     }
 
+    /// [`Self::take_pending_challenge`] for an answer that may wait before it is checked: the
+    /// challenge is only held, and goes back to the store unless the answer uses it up
+    /// ([`HeldChallenge`]).
+    pub async fn hold_pending_challenge(
+        &self,
+        did: &str,
+    ) -> Option<HeldChallenge> {
+        let pending = self
+            .take_pending_challenge(did)
+            .await?;
+        Some(HeldChallenge {
+            pending: Some(pending),
+            pending_challenges: Arc::clone(&self.pending_challenges),
+        })
+    }
+
     /// Consume the most recently issued pending challenge for `did`. Returns
     /// the pending challenge on hit (removing it from the pending set) or
     /// `None` when no challenge is pending. Newer challenges shadow older
@@ -440,6 +456,88 @@ impl DidAuthSessionStore {
             .await
             .len()
     }
+}
+
+/// A pending challenge an answer took ([`DidAuthSessionStore::hold_pending_challenge`]) and has not
+/// been checked against yet. Dropped before [`Self::use_up`], because the answer was refused before
+/// it was checked or its request ended while it waited, such as when its client disconnected, the
+/// challenge goes back to the store unless it has expired, so the same signed answer can be sent
+/// again. An answer that is checked uses the challenge up first, so it cannot be sent twice.
+#[must_use = "a held challenge goes back to the store when it is dropped"]
+pub struct HeldChallenge {
+    /// `None` only once the challenge is used up or given back.
+    pending: Option<PendingChallenge>,
+    pending_challenges: Arc<RwLock<HashMap<String, PendingChallenge>>>,
+}
+
+impl HeldChallenge {
+    /// The challenge held.
+    pub fn pending(&self) -> &PendingChallenge {
+        self.pending
+            .as_ref()
+            .expect("a challenge is held until it is used up or given back")
+    }
+
+    /// Use the challenge up, for an answer that is checked now: whatever the outcome, it does not
+    /// go back to the store.
+    pub fn use_up(mut self) -> PendingChallenge {
+        self.pending
+            .take()
+            .expect("a challenge is held until it is used up or given back")
+    }
+
+    /// Give the challenge back now, for an answer refused before it was checked, waiting for the
+    /// store while another request uses it. The challenge stays held until the store is free, so
+    /// it still goes back if the wait ends early.
+    pub async fn give_back(mut self) {
+        let mut challenges = self
+            .pending_challenges
+            .write()
+            .await;
+        if let Some(pending) = self.pending.take() {
+            put_back(&mut challenges, pending);
+        }
+    }
+}
+
+impl Drop for HeldChallenge {
+    fn drop(&mut self) {
+        let Some(pending) = self.pending.take() else {
+            return;
+        };
+        // A drop cannot wait for the store: the challenge goes back at once when the store is
+        // free, else from a task as soon as it is.
+        match self
+            .pending_challenges
+            .try_write()
+        {
+            Ok(mut challenges) => put_back(&mut challenges, pending),
+            Err(_) => {
+                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                    let pending_challenges = Arc::clone(&self.pending_challenges);
+                    runtime.spawn(async move {
+                        put_back(
+                            &mut *pending_challenges
+                                .write()
+                                .await,
+                            pending,
+                        );
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// Put `pending` back among `challenges`, unless it has expired.
+fn put_back(
+    challenges: &mut HashMap<String, PendingChallenge>,
+    pending: PendingChallenge,
+) {
+    if chrono::Utc::now() > pending.expires_at {
+        return;
+    }
+    challenges.insert(pending.challenge.clone(), pending);
 }
 
 impl Default for DidAuthSessionStore {
@@ -756,6 +854,166 @@ mod tests {
                 .is_none(),
             "second take must find nothing"
         );
+    }
+
+    #[tokio::test]
+    async fn a_held_challenge_goes_back_when_given_back_or_dropped_and_not_once_used_up() {
+        let store = DidAuthSessionStore::new();
+        let did = "did:example:carol".to_string();
+        let challenge = store
+            .create_challenge(did.clone(), 60)
+            .await;
+
+        let held = store
+            .hold_pending_challenge(&did)
+            .await
+            .unwrap();
+        assert_eq!(held.pending().challenge, challenge);
+        assert_eq!(
+            store
+                .pending_challenge_count()
+                .await,
+            0,
+            "a held challenge is out of the store"
+        );
+        held.give_back().await;
+        assert_eq!(
+            store
+                .pending_challenge_count()
+                .await,
+            1,
+            "a given back challenge is in the store"
+        );
+
+        drop(
+            store
+                .hold_pending_challenge(&did)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(
+            store
+                .pending_challenge_count()
+                .await,
+            1,
+            "a dropped hold gives its challenge back"
+        );
+
+        let used = store
+            .hold_pending_challenge(&did)
+            .await
+            .unwrap()
+            .use_up();
+        assert_eq!(used.challenge, challenge);
+        assert_eq!(
+            store
+                .pending_challenge_count()
+                .await,
+            0,
+            "a used up challenge does not go back"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hold_dropped_while_the_store_is_busy_gives_its_challenge_back_once_it_is_free() {
+        let store = DidAuthSessionStore::new();
+        let did = "did:example:dave".to_string();
+        store
+            .create_challenge(did.clone(), 60)
+            .await;
+        let held = store
+            .hold_pending_challenge(&did)
+            .await
+            .unwrap();
+
+        let busy = store
+            .pending_challenges
+            .write()
+            .await;
+        drop(held);
+        drop(busy);
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+
+        assert_eq!(
+            store
+                .pending_challenge_count()
+                .await,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_give_back_that_ends_while_the_store_is_busy_still_gives_the_challenge_back() {
+        let store = DidAuthSessionStore::new();
+        let did = "did:example:frank".to_string();
+        store
+            .create_challenge(did.clone(), 60)
+            .await;
+        let held = store
+            .hold_pending_challenge(&did)
+            .await
+            .unwrap();
+        let busy = store
+            .pending_challenges
+            .write()
+            .await;
+
+        let giving_back = tokio::spawn(held.give_back());
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        giving_back.abort();
+        assert!(
+            giving_back
+                .await
+                .unwrap_err()
+                .is_cancelled()
+        );
+        drop(busy);
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+
+        assert_eq!(
+            store
+                .pending_challenge_count()
+                .await,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn an_expired_held_challenge_does_not_go_back() {
+        let store = DidAuthSessionStore::new();
+        let did = "did:example:erin".to_string();
+        for give_back in [true, false] {
+            store
+                .create_challenge(did.clone(), 60)
+                .await;
+            let mut held = store
+                .hold_pending_challenge(&did)
+                .await
+                .unwrap();
+            if let Some(pending) = held.pending.as_mut() {
+                pending.expires_at = chrono::Utc::now() - chrono::Duration::seconds(1);
+            }
+
+            if give_back {
+                held.give_back().await;
+            } else {
+                drop(held);
+            }
+
+            assert_eq!(
+                store
+                    .pending_challenge_count()
+                    .await,
+                0,
+                "given back: {give_back}"
+            );
+        }
     }
 
     #[tokio::test]

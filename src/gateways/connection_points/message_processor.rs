@@ -15295,3 +15295,58 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod channel_did_proof_tests {
+    use base64::Engine as _;
+    use ed25519_dalek::{Signer as _, SigningKey};
+
+    fn base64url(bytes: &[u8]) -> String {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+    }
+
+    #[tokio::test]
+    async fn a_did_auth_answer_failure_does_not_refuse_a_connection_setup_proof() {
+        crate::gateways::did_cache::init_shared_resolver()
+            .await
+            .unwrap();
+        let signing_key = SigningKey::from_bytes(&[73u8; 32]);
+        let mut multicodec_key = vec![0xed, 0x01];
+        multicodec_key.extend_from_slice(
+            &signing_key
+                .verifying_key()
+                .to_bytes(),
+        );
+        let key_fragment = format!("z{}", bs58::encode(multicodec_key).into_string());
+        let did = format!("did:key:{key_fragment}");
+        // Failed in both DID Auth answer pools.
+        crate::didauth::verify::remember_failed_resolution(&did, &super::channel_did_proof_config());
+        crate::didauth::verify::remember_failed_resolution(
+            &did,
+            &crate::source_auth::models::DidAuthAuthConfig {
+                allowed_dids: vec![did.clone()],
+                ..super::channel_did_proof_config()
+            },
+        );
+        let header = serde_json::json!({ "alg": "EdDSA", "kid": format!("{did}#{key_fragment}") });
+        let now = chrono::Utc::now().timestamp();
+        let payload = serde_json::json!({ "challenge": "setup-challenge", "iat": now, "exp": now + 300 });
+        let signing_input = format!(
+            "{}.{}",
+            base64url(&serde_json::to_vec(&header).unwrap()),
+            base64url(&serde_json::to_vec(&payload).unwrap())
+        );
+        let proof = format!(
+            "{signing_input}.{}",
+            base64url(
+                &signing_key
+                    .sign(signing_input.as_bytes())
+                    .to_bytes()
+            )
+        );
+
+        let verified = super::verify_channel_did_proof(&did, &proof, "setup-challenge").await;
+
+        assert!(verified.is_ok(), "{verified:?}");
+    }
+}
