@@ -1133,7 +1133,7 @@ async fn resolve_inbound_credential_identity(
         Err(e) => {
             warn!(
                 channel = channel_name,
-                error = %crate::audit::request_events::capped_identity_binding_detail(&e.to_string()),
+                error = %crate::audit::request_events::capped_identity_binding_detail(&format!("{e:#}")),
                 "✗ A2A inbound VP verification failed; request carries no caller identity"
             );
             CredentialResolution::Rejected
@@ -1366,7 +1366,7 @@ async fn verify_identity_binding_presentation(
         Err(e) => {
             warn!(
                 channel = channel_name,
-                error = %crate::audit::request_events::capped_identity_binding_detail(&e.to_string()),
+                error = %crate::audit::request_events::capped_identity_binding_detail(&format!("{e:#}")),
                 "Identity binding VP verification FAILED"
             );
             if *receivers != crate::identity::ExpectedReceivers::Unchecked {
@@ -2551,6 +2551,91 @@ mod tests {
             ),
             "an unverifiable presentation must not fall back to the did claim"
         );
+    }
+
+    /// Writes what the gateway logs into a buffer a test reads.
+    struct CapturedLogs(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLogs {
+        fn write(
+            &mut self,
+            bytes: &[u8],
+        ) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap()
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// What `work` returns and the warnings logged while it runs.
+    async fn warnings_logged_by<T>(work: impl std::future::Future<Output = T>) -> (T, String) {
+        let buffer = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = buffer.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || CapturedLogs(writer.clone()))
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        let output = work.await;
+        drop(guard);
+        let logs = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
+        (output, logs)
+    }
+
+    /// A presentation the gateway refuses before checking any signature: it carries more credentials
+    /// than a presentation may.
+    fn presentation_of_too_many_credentials() -> String {
+        json!({ "holder": "did:web:agent.example", "verifiableCredential": vec![json!({}); 17] }).to_string()
+    }
+
+    async fn selector_for_tests() -> (Arc<crate::identity::IdentitySelector>, tempfile::TempDir) {
+        let (issuer, dir) = crate::identity::test_helpers::test_vc_issuer().await;
+        let selector =
+            Arc::new(crate::identity::IdentitySelector::new(&json!({ "type": "object" }), Arc::new(issuer)).unwrap());
+        (selector, dir)
+    }
+
+    #[tokio::test]
+    async fn a_refused_credential_presentation_is_logged_with_why_it_was_refused() {
+        let (selector, _dir) = selector_for_tests().await;
+        let ext = json!({ "verifiablePresentation": presentation_of_too_many_credentials() });
+
+        let (resolution, logs) = warnings_logged_by(resolve_inbound_credential_identity(
+            &ext,
+            &Some(selector),
+            "test-channel",
+            &ExpectedReceivers::Unchecked,
+        ))
+        .await;
+
+        assert!(matches!(resolution, CredentialResolution::Rejected));
+        assert!(logs.contains("VP carries more than 16 credentials"), "{logs}");
+    }
+
+    #[tokio::test]
+    async fn a_refused_binding_presentation_is_logged_with_why_it_was_refused() {
+        let (selector, _dir) = selector_for_tests().await;
+
+        let (outcome, logs) = warnings_logged_by(verify_identity_binding_presentation(
+            &presentation_of_too_many_credentials(),
+            None,
+            &Some(selector),
+            "test-channel",
+            None,
+            &ExpectedReceivers::Unchecked,
+            FLOW_ACCESS_POINT,
+        ))
+        .await;
+
+        assert!(outcome.is_err());
+        assert!(logs.contains("VP carries more than 16 credentials"), "{logs}");
     }
 
     #[tokio::test]

@@ -1,7 +1,16 @@
 branch: fix/bound-presentation-verification-work
 changes:
   added: []
-  changed: []
+  changed:
+    - timestamp: '2026-12-15T22:00:00Z'
+      title: Say why a presentation was refused in the log and the VP Audit Log
+      description: >-
+        When an Access Point refused a caller's presentation, its warning
+        said only that verification failed, and so did the VP Audit Log
+        record of a refused identity presentation on a Fabric answer, so a
+        presentation refused for its size or shape looked the same as a
+        forged one. Both now carry the reason, as the token exchange and
+        Fabric warnings already did.
   fixed: []
   removed: []
   security:
