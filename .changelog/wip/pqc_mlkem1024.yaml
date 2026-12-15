@@ -7,7 +7,8 @@ changes:
         With did.key_agreement_algorithm = "mlkem1024", a new connection point or trust registry
         identity on did:web or did:webvh also publishes an ML-KEM-1024 and an ML-KEM-768 key
         under keyAgreement, and its DIDComm service accepts the pq-hybrid profile first. The
-        keys are stored encrypted with the identity's other keys and redacted from exports.
+        keys are stored like the identity's other keys (encrypted when encryption at rest is on) and
+        redacted from exports.
         The default stays X25519; existing identities and did:peer are unchanged.
     - timestamp: '2026-12-12T21:00:00Z'
       title: ⭐ Detect DIDComm downgrades from post-quantum peers
