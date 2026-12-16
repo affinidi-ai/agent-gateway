@@ -182,6 +182,7 @@ pub async fn generate_did_webvh_identity(
         credential_updated_at: None,
         rotations: Vec::new(),
         rotation_count: 0,
+        tenant_id: None,
     };
 
     info!("[Identity Generation] Generated did:webvh identity: {}", final_did);

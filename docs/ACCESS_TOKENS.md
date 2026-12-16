@@ -214,6 +214,13 @@ means appliance-global, for backward compatibility.
 
 A tenant PAT sees same-tenant records plus global ones (except agent-keyed vault tokens and the
 records of `/api/v1/delegation-audit` and `/v1/audit`, [below](#delegation-vault-tokens)).
+The dashboard routes (`/v1/dashboard/*`, which carry every surface's metrics, identities and last
+request bodies) and the identity routes (`/v1/identities*`) span every tenant, so they are read
+only by a dashboard session or an access token with no tenant, resource pattern or required
+headers. A tenant or resource-scoped token answers `404` on a read and `403` on a write; a token
+scoped by required headers alone answers `403`, because the identity routes and every dashboard
+handler check it themselves.
+
 Dashboard sessions remain appliance-wide. A record that belongs to another tenant answers `404` on read and on every
 write (update, delete, trigger, reconnect, retry and the other record actions), with the same
 body as a missing record, so its ID cannot be probed. A record whose ID falls outside the PAT's
@@ -434,8 +441,8 @@ The server logs are unpartitioned as well and hold every tenant's request and cr
 delegation detail, so `GET /v1/logs/download` serves them only to an appliance-wide caller: a
 session, or a PAT with neither a resource pattern nor required headers. A tenant PAT, and a PAT
 scoped by a resource pattern or by required headers alone, gets `403`, `audit.view` or not. The
-log lines the dashboard shows follow the same rule: `GET /v1/dashboard/delta` and
-`GET /v1/dashboard/stats` answer such a PAT without any, `logs.view` or not
+dashboard follows the same rule: `GET /v1/dashboard/delta` and `GET /v1/dashboard/stats`, with
+the log lines they carry, refuse such a PAT, `logs.view` or not
 ([`RBAC.md`](RBAC.md#dashboard-log-lines)).
 
 So a tenant PAT has no way to read the per-call credential delegation events: `token_injected`,

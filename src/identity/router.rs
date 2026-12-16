@@ -421,7 +421,8 @@ pub async fn create_identity_api_router(
         )
         .route("/v1/dashboard/metrics/hierarchical", get(crate::observability::get_hierarchical_metrics))
         .route("/v1/dashboard/system-metrics", get(crate::observability::get_system_metrics))
-        .route("/v1/identities/by-hash/{identity_hash}/rotations", get(crate::observability::get_identity_rotations));
+        .route("/v1/identities/by-hash/{identity_hash}/rotations", get(crate::observability::get_identity_rotations))
+        .route_layer(axum::middleware::from_fn(crate::auth_manager::middleware::require_appliance_wide));
 
     // Add WebSocket routes conditionally based on auth requirement
     info!(
@@ -603,6 +604,7 @@ pub async fn create_identity_api_router(
                             .route("/saml/acs", post(crate::auth::saml::saml_acs))
                             .route("/saml/metadata", get(crate::auth::saml::saml_metadata))
                             .route("/saml/logout", post(crate::auth::saml::saml_logout))
+                            .layer(axum::extract::DefaultBodyLimit::max(crate::auth::saml::MAX_SAML_BODY_BYTES))
                             .layer(Extension(metric_store.clone()))
                             .with_state(saml_state_arc.clone()),
                     )
@@ -3451,6 +3453,8 @@ pub fn create_didwebvh_router(
             .route("/v1/identities/{id}/policy", put(crate::identity::didwebvh::update_policy_config))
             .route("/v1/identities/{id}/policy", get(crate::identity::didwebvh::get_policy_config));
 
+        let management =
+            management.layer(axum::middleware::from_fn(crate::auth_manager::middleware::require_appliance_wide));
         let management = match rbac {
             Some((storage, rbac_config)) => management.layer(crate::auth_manager::middleware::require_feature(
                 storage,

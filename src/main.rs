@@ -1537,6 +1537,7 @@ fn render_default_bootstrap_toml(
         pinned_external_consent_resource_origins: None,
         pinned_external_consent_issuers: None,
         pinned_external_consent_issuer_patterns: None,
+        pinned_didauth_throttle: None,
         audit: config::AuditConfig::default(),
     };
     let toml_str = toml::to_string_pretty(&config)?;

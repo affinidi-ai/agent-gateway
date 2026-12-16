@@ -263,9 +263,11 @@ personal access token, its feature scopes ([`dashboard.rs`](../src/observability
 The log holds every tenant's lines, the per-call credential delegation events among them, so the
 two routes below also give them only to an appliance-wide caller: a session, or a PAT with
 neither a resource pattern nor required headers. A tenant's PAT, and one scoped by a resource
-pattern or by required headers alone, is answered as a caller without `logs.view` is, `logs.view`
-or not, so it reads none of the per-call credential delegation events, which are written to this
-log only (see [`ACCESS_TOKENS.md`](ACCESS_TOKENS.md#what-tenancy-does-not-partition)):
+pattern or by required headers alone, is refused on the dashboard routes altogether (`404` for a
+tenant or resource-scoped token, `403` for one scoped by required headers alone), so it reads none
+of the per-call credential delegation events, which are written to this log only (see
+[`ACCESS_TOKENS.md`](ACCESS_TOKENS.md#what-tenancy-does-not-partition)). For an appliance-wide caller
+without `logs.view`:
 
 - `GET /v1/dashboard/delta` leaves out `changes.logs`, and `GET /v1/dashboard/stats` returns an
   empty `proxy_info.log_entries`, without reading the log file.

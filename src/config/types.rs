@@ -3443,6 +3443,12 @@ pub struct BootstrapConfig {
     #[serde(skip)]
     pub pinned_external_consent_issuer_patterns: Option<Option<Vec<crate::config::network::IssuerPattern>>>,
 
+    /// `gateway.json`'s `didauth_throttle` as the gateway started with it
+    /// ([`Self::pin_didauth_throttle`]); `None` until pinned. Every later load
+    /// of `gateway.json` takes this value instead of the file's.
+    #[serde(skip)]
+    pub pinned_didauth_throttle: Option<LoginThrottleConfig>,
+
     /// VP Audit Log rotation (`[audit]`). Omitted from a generated
     /// `config.toml` while it holds the defaults.
     #[serde(default, skip_serializing_if = "AuditConfig::is_default")]
