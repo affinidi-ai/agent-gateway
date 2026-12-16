@@ -144,30 +144,13 @@ impl GraphApiClient {
     ) -> Result<String> {
         use tokio::fs;
 
+        let extension = crate::auth::avatar::image_extension(avatar_bytes)
+            .context("the profile photo is not a PNG, JPEG, GIF or WebP image")?;
+
         // Create avatars directory if it doesn't exist
         fs::create_dir_all(storage_path)
             .await
             .context("Failed to create avatars directory")?;
-
-        // Determine image format from magic bytes (file signature)
-        let extension = if avatar_bytes.starts_with(b"\x89PNG\r\n\x1A\n") {
-            "png"
-        } else if avatar_bytes.starts_with(b"\xFF\xD8\xFF") {
-            "jpg"
-        } else if avatar_bytes.starts_with(b"GIF87a") || avatar_bytes.starts_with(b"GIF89a") {
-            "gif"
-        } else if avatar_bytes.len() >= 12 && &avatar_bytes[0..4] == b"RIFF" && &avatar_bytes[8..12] == b"WEBP" {
-            "webp"
-        } else if avatar_bytes.starts_with(b"BM") {
-            "bmp"
-        } else {
-            // Default to jpg for unknown formats
-            warn!(
-                "Unknown image format, defaulting to jpg. First bytes: {:02X?}",
-                &avatar_bytes[..std::cmp::min(16, avatar_bytes.len())]
-            );
-            "jpg"
-        };
 
         let filename = format!("{}.{}", user_id, extension);
         let file_path = Path::new(storage_path).join(&filename);
@@ -180,5 +163,42 @@ impl GraphApiClient {
         info!("Saved avatar to: {}", file_path.display());
 
         Ok(filename)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_profile_photo_is_saved_only_as_the_image_it_is() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let avatars = dir.path().join("avatars");
+        let avatars_path = avatars
+            .to_str()
+            .expect("utf-8 path");
+
+        let saved = GraphApiClient::save_avatar(b"\xff\xd8\xff\xe0\0\x10JFIF", "user-1", avatars_path)
+            .await
+            .expect("a JPEG photo is saved");
+        assert_eq!(saved, "user-1.jpg");
+
+        for photo in [&b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>"[..], &b"BM\x36\0\0\0\0\0\0\0"[..], &b""[..]] {
+            assert!(
+                GraphApiClient::save_avatar(photo, "user-2", avatars_path)
+                    .await
+                    .is_err(),
+                "{photo:?}"
+            );
+        }
+        let stored: Vec<_> = std::fs::read_dir(&avatars)
+            .expect("avatars")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+            })
+            .collect();
+        assert_eq!(stored, ["user-1.jpg"]);
     }
 }

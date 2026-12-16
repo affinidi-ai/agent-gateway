@@ -202,6 +202,15 @@ login. `App.tsx` renders it in place of `AuthenticatedApp`, so it has no sidebar
   path built from the consent query (`loginNextTarget`), so a SAML or OIDC sign-in continues the
   flow.
 
+## Profile page
+
+The avatar picker on `/profile` (`pages/ProfilePage.tsx`) offers only PNG, JPEG, GIF and WebP
+files (its `accept` lists those four types) and refuses another type, or a file over 2 MB, before
+it uploads, with "Please select a PNG, JPEG, GIF or WebP image" or "Image size must be 2 MB or
+less". Its help text reads "Max size: 2 MB. Formats: PNG, JPEG, GIF, WebP". These match the
+gateway, which judges an avatar by its bytes and refuses anything else with `400` and a file over
+2 MiB with `413` (`POST /v1/profile/avatar`), so change both together.
+
 ## Surface Builder
 
 - The palette offers the A2A Transit Point and the MCP Transit Point on A2A, AP2 and MCP

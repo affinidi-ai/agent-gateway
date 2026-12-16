@@ -543,6 +543,9 @@ async fn start_gateway_if_needed(world: &mut SurfaceWorld) {
         .surface_config
         .a2a_proxy_target
         .is_some()
+        && !world
+            .surface_config
+            .a2a_proxy_without_local_dial
     {
         gateway_env.insert("AG_ALLOW_LOCAL_A2A_PROXY".to_string(), "true".to_string());
     }

@@ -54,7 +54,7 @@ use crate::source_auth::peer_cert::{PeerCertAcceptor, forwarded_peer_cert, promo
 fn ensure_rustls() {
     static INIT: OnceLock<()> = OnceLock::new();
     INIT.get_or_init(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::server::tls::install_crypto_provider();
     });
 }
 
