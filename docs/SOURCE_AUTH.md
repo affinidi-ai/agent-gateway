@@ -1818,7 +1818,9 @@ Before it canonicalises a presentation or credential signed in an RDF-canonicali
 canonicalisation on each graph `ssi` builds for it, counting its steps: the document without its
 proofs, which for a presentation holds its credentials, once for each proof `ssi` checks, and each
 proof's configuration on its own. Every graph of the presentation and its credentials is counted
-before any DID is resolved or signature checked.
+before any DID is resolved or signature checked. A document `ssi` canonicalises must name each
+JSON-LD context it uses by its URL; one that defines a context of its own, at any depth, is refused
+before it is expanded.
 Canonicalisation tells apart blank nodes that look alike by trying the orderings of their relations,
 so its work grows with the factorial of how many there are, and its work also grows with the size
 of what it hashes. A step is one statement or 64 bytes hashed. One presentation,

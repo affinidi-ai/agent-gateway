@@ -536,6 +536,39 @@ async fn check_bindings_and_jcs_proofs(
     Ok(())
 }
 
+/// Refuses `document`, which `ssi` expands as JSON-LD, when it defines a JSON-LD context of its own
+/// anywhere rather than naming one by its URL, so expanding it uses only the terms of the contexts
+/// the gateway knows.
+fn ensure_contexts_are_named(
+    document: &Value,
+    what: &str,
+) -> Result<()> {
+    anyhow::ensure!(names_its_contexts_only(document), "{what} defines a JSON-LD context of its own");
+    Ok(())
+}
+
+/// Whether every `@context` in `json`, at any depth, is a URL or a list of URLs.
+fn names_its_contexts_only(json: &Value) -> bool {
+    match json {
+        Value::Object(object) => object
+            .iter()
+            .all(|(key, value)| match key.as_str() {
+                "@context" => match value {
+                    Value::String(_) => true,
+                    Value::Array(contexts) => contexts
+                        .iter()
+                        .all(Value::is_string),
+                    _ => false,
+                },
+                _ => names_its_contexts_only(value),
+            }),
+        Value::Array(values) => values
+            .iter()
+            .all(names_its_contexts_only),
+        _ => true,
+    }
+}
+
 /// Whether `document`'s proofs are of a JCS suite, which `ssi` does not verify, refusing a document
 /// that mixes a JCS suite with any other suite.
 fn carries_jcs_proofs(
@@ -1122,6 +1155,7 @@ impl LocalVerifier {
         let vp_for_ssi = if carries_jcs_proofs(presentation, "VP")? {
             None
         } else {
+            ensure_contexts_are_named(presentation, "VP")?;
             // Credentials are parsed as raw values, not as `AnyDataIntegrity`.
             // During the migration a presentation legitimately mixes suites —
             // VTA-signed JCS credentials inside a gateway-signed RDFC
@@ -1150,6 +1184,7 @@ impl LocalVerifier {
                 vcs_for_ssi.push(None);
                 continue;
             }
+            ensure_contexts_are_named(vc_json, &what)?;
             let vc: AnyDataIntegrity<JsonCredential> = serde_json::from_value((*vc_json).clone())
                 .with_context(|| format!("{} is not a Data Integrity credential", what))?;
             ensure_canonicalisation_is_bounded(&vc, &params, &what, &mut canonicalisation_budget).await?;
@@ -1465,29 +1500,31 @@ mod tests {
     #[tokio::test]
     async fn rejects_a_workload_attestation_reshaped_after_signing() {
         let f = fixture().await;
-        type Reshaping = (&'static str, fn(&mut Value));
+        type Reshaping = (&'static str, &'static str, fn(&mut Value));
         let reshapings: [Reshaping; 11] = [
-            ("delegated as an array", |vc| vc["credentialSubject"]["workloadBinding"]["delegated"] = json!([true])),
-            ("delegated as a value object", |vc| {
+            ("delegated as an array", "issued shape", |vc| {
+                vc["credentialSubject"]["workloadBinding"]["delegated"] = json!([true])
+            }),
+            ("delegated as a value object", "issued shape", |vc| {
                 vc["credentialSubject"]["workloadBinding"]["delegated"] = json!({ "@value": true })
             }),
-            ("target as an array", |vc| {
+            ("target as an array", "issued shape", |vc| {
                 vc["credentialSubject"]["workloadBinding"]["target"] = json!(["https://bravo.example.test/a2a"])
             }),
-            ("caller as an array", |vc| {
+            ("caller as an array", "issued shape", |vc| {
                 let binding = &mut vc["credentialSubject"]["workloadBinding"];
                 binding["caller"] = json!([binding["caller"].clone()])
             }),
-            ("assurance as an array", |vc| {
+            ("assurance as an array", "issued shape", |vc| {
                 vc["credentialSubject"]["workloadBinding"]["caller"]["assurance"] = json!(["gateway_attested"])
             }),
-            ("delegated under its compact IRI", |vc| {
+            ("delegated under its compact IRI", "issued shape", |vc| {
                 rename(&mut vc["credentialSubject"]["workloadBinding"], "delegated", "wa:delegated")
             }),
-            ("delegated under its IRI", |vc| {
+            ("delegated under its IRI", "issued shape", |vc| {
                 rename(&mut vc["credentialSubject"]["workloadBinding"], "delegated", WA_DELEGATED)
             }),
-            ("delegated nested under @nest", |vc| {
+            ("delegated nested under @nest", "issued shape", |vc| {
                 let binding = &mut vc["credentialSubject"]["workloadBinding"];
                 let delegated = binding
                     .as_object_mut()
@@ -1495,17 +1532,17 @@ mod tests {
                     .expect("delegated");
                 binding["@nest"] = json!({ "delegated": delegated });
             }),
-            ("user_hash under its compact IRI", |vc| {
+            ("user_hash under its compact IRI", "issued shape", |vc| {
                 rename(&mut vc["credentialSubject"]["workloadBinding"]["caller"], "user_hash", "wa:userHash")
             }),
-            ("delegated under a term an inline context defines", |vc| {
+            ("delegated under a term an inline context defines", "defines a JSON-LD context of its own", |vc| {
                 vc["@context"]
                     .as_array_mut()
                     .expect("the contexts")
                     .push(json!({ "flag": WA_DELEGATED }));
                 rename(&mut vc["credentialSubject"]["workloadBinding"], "delegated", "flag")
             }),
-            ("the binding moved into @included", |vc| {
+            ("the binding moved into @included", "issued shape", |vc| {
                 let subject = vc["credentialSubject"]
                     .as_object_mut()
                     .expect("the subject");
@@ -1516,7 +1553,7 @@ mod tests {
                 vc["@included"] = json!([{ "id": id, "workloadBinding": binding }]);
             }),
         ];
-        for (reshaping, reshape) in reshapings {
+        for (reshaping, refusal, reshape) in reshapings {
             let mut vc = issue_workload_vc(&f, &f.holder_did).await;
             reshape(&mut vc);
             let vp = present(&f.holder_key, &f.holder_did, vec![vc]).await;
@@ -1524,7 +1561,7 @@ mod tests {
             let Err(err) = verify(&f, &vp).await else {
                 panic!("{reshaping} verified");
             };
-            assert!(format!("{err:#}").contains("issued shape"), "{reshaping} refused for another reason: {err:#}");
+            assert!(format!("{err:#}").contains(refusal), "{reshaping} refused for another reason: {err:#}");
         }
     }
 
@@ -2777,6 +2814,38 @@ mod tests {
             .expect("four proofs hash 200 KB four times, more than the budget allows");
 
         assert!(refusal.contains("more work to canonicalise than the gateway allows"), "{refusal}");
+    }
+
+    #[tokio::test]
+    async fn refuses_a_context_the_document_defines() {
+        let f = fixture().await;
+        let (mut vp, _) = mint_vp().await;
+        vp["@context"]
+            .as_array_mut()
+            .expect("a list of contexts")
+            .push(json!({ "term": "https://vocab.example/term" }));
+
+        let Err(refusal) = verify(&f, &vp).await else {
+            panic!("a context the document defines itself is refused");
+        };
+
+        assert!(refusal.contains("defines a JSON-LD context of its own"), "{refusal}");
+    }
+
+    #[tokio::test]
+    async fn refuses_a_context_a_node_inside_the_document_defines() {
+        let f = fixture().await;
+        let (mut vp, _) = mint_vp().await;
+        vp["https://vocab.example/node"] = json!({
+            "@context": { "term": "https://vocab.example/term" },
+            "term": "a"
+        });
+
+        let Err(refusal) = verify(&f, &vp).await else {
+            panic!("a context a nested node defines is refused");
+        };
+
+        assert!(refusal.contains("defines a JSON-LD context of its own"), "{refusal}");
     }
 
     /// A delegation credential the gateway issues for `provider` with `scopes`, unsigned.

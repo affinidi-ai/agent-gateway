@@ -58,6 +58,15 @@ changes:
         the work of verifying it. Such a presentation is now refused as
         misaddressed even when its signature does not verify, where it used to
         continue without a caller identity.
+    - timestamp: '2026-12-16T16:00:00Z'
+      title: Refuse a presentation that defines a JSON-LD context of its own
+      description: >-
+        A presentation or credential signed in an RDF-canonicalised format
+        could define its own JSON-LD context, so a few hundred kilobytes could
+        expand into hundreds of megabytes of statements before any signature
+        was checked. Such a document must now name each context it uses by its
+        URL; one that defines a context itself, at any depth, is refused
+        before it is expanded, like a bad signature.
     - timestamp: '2026-12-16T16:10:00Z'
       title: Count every graph's canonicalisation before checking any signature
       description: >-
