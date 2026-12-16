@@ -5,6 +5,10 @@
 //! logged, the response continues, and the per-entry outcome is kept as the
 //! agent's recorder status (see [`super::recorder_status`]).
 //!
+//! A record the registry is known to hold is not sent again until
+//! [`KnownRecords`] lets it go: after the re-check interval, or once the
+//! registry's connection has been replaced.
+//!
 //! Wire path: `AgentSurface::access_point::trust_recorder`.
 //! Frontend element: `www/default/src/components/surface-builder/elements/trust-recorder/`.
 //!
@@ -14,9 +18,13 @@
 //! discovery + response.
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use async_trait::async_trait;
+use dashmap::{DashMap, DashSet};
+use sha2::{Digest, Sha256};
+use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 use super::authority_source::MissingAuthorities;
@@ -44,6 +52,12 @@ use crate::trust_registries::types::TrAdminRecordRequest;
 /// `www/default/src/components/surface-builder/elements/trust-recorder/definition.ts`.
 pub const SURFACE_ISSUER_DID_TEMPLATE: &str = "{{ surface.issuer_did }}";
 
+/// How long a record the registry holds is not sent again, unless
+/// `[trust_registry] recorder_recheck_interval_secs` sets another interval.
+pub const DEFAULT_RECORD_RECHECK_INTERVAL: Duration = Duration::from_secs(3600);
+
+const KNOWN_RECORDS_CAP: usize = 10_000;
+
 /// Result of writing one record to a trust registry.
 ///
 /// `detail` is the registry error text for the operator log only; it is never
@@ -66,6 +80,13 @@ pub trait RecordWriter: Send + Sync {
         trust_registry_id: &str,
         record: &TrAdminRecordRequest,
     ) -> RecordOutcome;
+
+    /// The generation of the connection that now serves the stored registry
+    /// `trust_registry_id`, or `None` while it has none.
+    async fn connection_generation(
+        &self,
+        trust_registry_id: &str,
+    ) -> Option<u64>;
 }
 
 #[async_trait]
@@ -83,16 +104,183 @@ impl RecordWriter for TrustRegistryListenerManager {
             Err(e) => classify_write_error(&e),
         }
     }
+
+    async fn connection_generation(
+        &self,
+        trust_registry_id: &str,
+    ) -> Option<u64> {
+        TrustRegistryListenerManager::connection_generation(self, trust_registry_id).await
+    }
 }
 
-/// Duplicate records are expected on every response from the same managed
-/// agent: the recorder is idempotent by design, so a duplicate is not a failure.
+/// A digest of the registry a record goes to and of the fields a trust
+/// registry tells one record from another by, so what is kept per record stays
+/// small however long those fields are. A record's `context` is left out: a
+/// record the registry already holds is never rewritten to change it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct RecordKey([u8; 32]);
+
+impl RecordKey {
+    fn new(
+        trust_registry_id: &str,
+        record: &TrAdminRecordRequest,
+    ) -> Self {
+        let mut digest = Sha256::new();
+        for field in [
+            trust_registry_id,
+            &record.authority_id,
+            &record.entity_id,
+            &record.action,
+            &record.resource,
+            &record.record_type,
+        ] {
+            digest.update((field.len() as u64).to_be_bytes());
+            digest.update(field.as_bytes());
+        }
+        Self(digest.finalize().into())
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Held {
+    generation: u64,
+    since: Instant,
+}
+
+/// Records each trust registry is known to hold, because the recorder created
+/// them or the registry answered that they already exist. A known record is
+/// not sent again until `recheck_after` has passed since it was learned, or
+/// the registry is served by another connection than the one that sent it.
+/// A record learned while the registry had no connection before or after the
+/// write is not kept. While one response sends a record, no other response
+/// sends it. Held in memory only, so a restart sends every record once more.
+pub struct KnownRecords {
+    recheck_after: Duration,
+    held: DashMap<RecordKey, Held>,
+    sending: DashSet<RecordKey>,
+}
+
+/// A record one response is sending. Dropped without being learned, after a
+/// failed write or with a cancelled task, it lets the next response send it.
+struct Claim<'a> {
+    sending: Option<&'a DashSet<RecordKey>>,
+    key: RecordKey,
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        if let Some(sending) = self.sending {
+            sending.remove(&self.key);
+        }
+    }
+}
+
+static KNOWN_RECORDS: OnceLock<KnownRecords> = OnceLock::new();
+
+/// Set how long a record the registry holds is not sent again. First call
+/// wins; without one, [`DEFAULT_RECORD_RECHECK_INTERVAL`] applies.
+pub fn init_known_records(recheck_after: Duration) {
+    let _ = KNOWN_RECORDS.set(KnownRecords::new(recheck_after));
+}
+
+fn known_records() -> &'static KnownRecords {
+    KNOWN_RECORDS.get_or_init(|| KnownRecords::new(DEFAULT_RECORD_RECHECK_INTERVAL))
+}
+
+impl KnownRecords {
+    fn new(recheck_after: Duration) -> Self {
+        Self {
+            recheck_after,
+            held: DashMap::new(),
+            sending: DashSet::new(),
+        }
+    }
+
+    fn is_fresh(
+        &self,
+        held: &Held,
+        now: Instant,
+    ) -> bool {
+        now.saturating_duration_since(held.since) < self.recheck_after
+    }
+
+    fn holds(
+        &self,
+        key: &RecordKey,
+        generation: Option<u64>,
+    ) -> bool {
+        let Some(generation) = generation else {
+            return false;
+        };
+        self.held
+            .get(key)
+            .is_some_and(|held| held.generation == generation && self.is_fresh(&held, Instant::now()))
+    }
+
+    /// Claims `key` for one response to send, or `None` while another
+    /// response is sending it. With a zero interval every response sends.
+    fn claim(
+        &self,
+        key: RecordKey,
+    ) -> Option<Claim<'_>> {
+        if self.recheck_after.is_zero() {
+            return Some(Claim { sending: None, key });
+        }
+        self.sending
+            .insert(key)
+            .then_some(Claim {
+                sending: Some(&self.sending),
+                key,
+            })
+    }
+
+    /// Keeps the claimed record as held over connection `generation`, then
+    /// releases the claim.
+    fn learn(
+        &self,
+        claim: Claim<'_>,
+        generation: Option<u64>,
+    ) {
+        self.remember(claim.key, generation);
+    }
+
+    fn remember(
+        &self,
+        key: RecordKey,
+        generation: Option<u64>,
+    ) {
+        let Some(generation) = generation else {
+            return;
+        };
+        if self.recheck_after.is_zero() {
+            return;
+        }
+        if self.held.len() >= KNOWN_RECORDS_CAP && !self.held.contains_key(&key) {
+            let now = Instant::now();
+            self.held
+                .retain(|_, held| self.is_fresh(held, now));
+            if self.held.len() >= KNOWN_RECORDS_CAP {
+                self.held.clear();
+            }
+        }
+        self.held.insert(
+            key,
+            Held {
+                generation,
+                since: Instant::now(),
+            },
+        );
+    }
+}
+
+/// A duplicate is what a registry answers when it already holds the record,
+/// such as the first response after a restart, so it is not a failure.
+/// A registry that declares no code of its own for it says so only in the
+/// refusal's text.
 fn classify_write_error(error: &TrustRegistryError) -> RecordOutcome {
-    if error.is_conflict()
-        || error
-            .to_string()
-            .contains("already exists")
-    {
+    let duplicate = error.is_conflict()
+        || matches!(error, TrustRegistryError::ProblemReport(_, comment) if comment.contains("already exists"));
+    if duplicate {
         return RecordOutcome::AlreadyExisted;
     }
     let reason = match error {
@@ -163,10 +351,15 @@ async fn resolve_entries<'a>(
 }
 
 /// Writes every record of every ready entry, sequentially, and returns one
-/// status per entry in configuration order. Skipped entries pass through;
-/// entries that declare no records are left out.
+/// status per entry in configuration order. A record `known` says the registry
+/// holds, or that another response is sending, is not sent and counts as
+/// already existing. A record sent is learned under the connection that served
+/// the registry before the write, or, when it had none, the one the write
+/// opened. Skipped entries pass through; entries that declare no records are
+/// left out.
 async fn write_entries<W: RecordWriter + ?Sized>(
     writer: &W,
+    known: &KnownRecords,
     resolutions: &[Resolution<'_>],
     agent_did: &str,
     context: Option<&serde_json::Value>,
@@ -184,15 +377,30 @@ async fn write_entries<W: RecordWriter + ?Sized>(
         if records.is_empty() {
             continue;
         }
+        let trust_registry_id = &ready.entry.trust_registry_id;
+        let before = writer
+            .connection_generation(trust_registry_id)
+            .await;
         let (mut created, mut already_existed, mut failed) = (0, 0, 0);
         let mut first_failure = None;
+        let mut learned = Vec::new();
         for record in &records {
+            let key = RecordKey::new(trust_registry_id, record);
+            if known.holds(&key, before) {
+                already_existed += 1;
+                continue;
+            }
+            let Some(claim) = known.claim(key) else {
+                already_existed += 1;
+                continue;
+            };
             match writer
-                .write_record(&ready.entry.trust_registry_id, record)
+                .write_record(trust_registry_id, record)
                 .await
             {
                 RecordOutcome::Created => {
                     created += 1;
+                    learned.push(claim);
                     info!(
                         trust_registry_did = %ready.tr_did,
                         authority = %record.authority_id,
@@ -204,6 +412,7 @@ async fn write_entries<W: RecordWriter + ?Sized>(
                 }
                 RecordOutcome::AlreadyExisted => {
                     already_existed += 1;
+                    learned.push(claim);
                     debug!(
                         trust_registry_did = %ready.tr_did,
                         action = %record.action,
@@ -224,13 +433,20 @@ async fn write_entries<W: RecordWriter + ?Sized>(
                 }
             }
         }
-        statuses.push(EntryStatus::from_counts(
-            &ready.entry.trust_registry_id,
-            created,
-            already_existed,
-            failed,
-            first_failure,
-        ));
+        if !learned.is_empty() {
+            let generation = match before {
+                Some(generation) => Some(generation),
+                None => {
+                    writer
+                        .connection_generation(trust_registry_id)
+                        .await
+                }
+            };
+            for claim in learned {
+                known.learn(claim, generation);
+            }
+        }
+        statuses.push(EntryStatus::from_counts(trust_registry_id, created, already_existed, failed, first_failure));
     }
     statuses
 }
@@ -260,10 +476,10 @@ pub async fn apply_trust_recorder(
     if cfg.entries.is_empty() {
         return Vec::new();
     }
-    info!(
+    debug!(
         entry_count = cfg.entries.len(),
         agent_did = agent_did,
-        "Trust Recorder: writing records for {} entry(ies)",
+        "Trust Recorder: recording {} entry(ies)",
         cfg.entries.len()
     );
 
@@ -271,7 +487,7 @@ pub async fn apply_trust_recorder(
     let resolutions =
         resolve_entries(cfg, resolved_issuer_did, tenant_id, tr_store.as_ref(), authorities.as_deref()).await;
     let context = display_name.map(record_context);
-    let statuses = write_entries(tr_manager.as_ref(), &resolutions, agent_did, context.as_ref()).await;
+    let statuses = write_entries(tr_manager.as_ref(), known_records(), &resolutions, agent_did, context.as_ref()).await;
 
     let targets: Vec<(&TrustRecorderEntry, String, String)> = resolutions
         .iter()
@@ -463,8 +679,9 @@ fn resolve_authority_did(
 /// `authority_did = "{{ surface.issuer_did }}"` write records whose
 /// `authority_id` matches the surface's Issuer at record time.
 ///
-/// Idempotent (`apply_trust_recorder` logs duplicates at `DEBUG`), so it is
-/// safe to fire on every eligible request. Never blocks the response.
+/// Safe to fire on every eligible request: a record the registry is known to
+/// hold is not sent again (see [`KnownRecords`]), and a duplicate is logged at
+/// `DEBUG`. Never blocks the response.
 pub fn spawn_trust_recorder(
     surface: &AgentSurface,
     agent_did: &str,
@@ -961,6 +1178,8 @@ mod tests {
     struct ScriptedWriter {
         outcomes: std::sync::Mutex<std::collections::VecDeque<RecordOutcome>>,
         calls: std::sync::Mutex<Vec<(String, String, String)>>,
+        generation: std::sync::Mutex<Option<u64>>,
+        connects_on_write: std::sync::Mutex<Option<Option<u64>>>,
     }
 
     impl ScriptedWriter {
@@ -968,7 +1187,29 @@ mod tests {
             Self {
                 outcomes: std::sync::Mutex::new(outcomes.into()),
                 calls: std::sync::Mutex::new(Vec::new()),
+                generation: std::sync::Mutex::new(Some(1)),
+                connects_on_write: std::sync::Mutex::new(None),
             }
+        }
+
+        fn connect_during_next_write(
+            &self,
+            generation: Option<u64>,
+        ) {
+            *self
+                .connects_on_write
+                .lock()
+                .unwrap() = Some(generation);
+        }
+
+        fn connect_as(
+            &self,
+            generation: Option<u64>,
+        ) {
+            *self
+                .generation
+                .lock()
+                .unwrap() = generation;
         }
 
         fn calls(&self) -> Vec<(String, String, String)> {
@@ -990,12 +1231,34 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((trust_registry_id.to_string(), record.action.clone(), record.resource.clone()));
+            if let Some(generation) = self
+                .connects_on_write
+                .lock()
+                .unwrap()
+                .take()
+            {
+                self.connect_as(generation);
+            }
             self.outcomes
                 .lock()
                 .unwrap()
                 .pop_front()
                 .unwrap_or(RecordOutcome::Created)
         }
+
+        async fn connection_generation(
+            &self,
+            _trust_registry_id: &str,
+        ) -> Option<u64> {
+            *self
+                .generation
+                .lock()
+                .unwrap()
+        }
+    }
+
+    fn nothing_known() -> KnownRecords {
+        KnownRecords::new(DEFAULT_RECORD_RECHECK_INTERVAL)
     }
 
     fn entry_writing(
@@ -1036,7 +1299,7 @@ mod tests {
         let entry = entry_writing("tr-1", &["a", "b"]);
         let writer = ScriptedWriter::new(vec![RecordOutcome::Created, RecordOutcome::Created]);
 
-        let statuses = write_entries(&writer, &[ready(&entry)], "did:example:agent", None).await;
+        let statuses = write_entries(&writer, &nothing_known(), &[ready(&entry)], "did:example:agent", None).await;
 
         assert_eq!(statuses, vec![EntryStatus::from_counts("tr-1", 2, 0, 0, None)]);
         assert_eq!(
@@ -1050,7 +1313,7 @@ mod tests {
         let entry = entry_writing("tr-1", &["a"]);
         let writer = ScriptedWriter::new(vec![RecordOutcome::AlreadyExisted]);
 
-        let statuses = write_entries(&writer, &[ready(&entry)], "did:example:agent", None).await;
+        let statuses = write_entries(&writer, &nothing_known(), &[ready(&entry)], "did:example:agent", None).await;
 
         assert_eq!(statuses, vec![EntryStatus::from_counts("tr-1", 0, 1, 0, None)]);
         assert_eq!(statuses[0].state, RecorderState::Recorded);
@@ -1065,7 +1328,7 @@ mod tests {
             RecordOutcome::AlreadyExisted,
         ]);
 
-        let statuses = write_entries(&writer, &[ready(&entry)], "did:example:agent", None).await;
+        let statuses = write_entries(&writer, &nothing_known(), &[ready(&entry)], "did:example:agent", None).await;
 
         assert_eq!(statuses.len(), 1);
         assert_eq!(statuses[0].state, RecorderState::Partial);
@@ -1082,7 +1345,7 @@ mod tests {
             failure(RecorderReason::NoResponse, "Timeout"),
         ]);
 
-        let statuses = write_entries(&writer, &[ready(&entry)], "did:example:agent", None).await;
+        let statuses = write_entries(&writer, &nothing_known(), &[ready(&entry)], "did:example:agent", None).await;
 
         assert_eq!(statuses[0].state, RecorderState::Failed);
         assert_eq!(statuses[0].reason, Some(RecorderReason::Rejected));
@@ -1094,7 +1357,7 @@ mod tests {
         let entry = entry_writing("tr-1", &["a"]);
         let writer = ScriptedWriter::new(vec![failure(RecorderReason::Error, "internal host db.corp:5432 refused")]);
 
-        let statuses = write_entries(&writer, &[ready(&entry)], "did:example:agent", None).await;
+        let statuses = write_entries(&writer, &nothing_known(), &[ready(&entry)], "did:example:agent", None).await;
 
         let json = serde_json::to_string(&statuses).unwrap();
         assert!(!json.contains("db.corp"), "status leaked registry error text: {json}");
@@ -1112,7 +1375,7 @@ mod tests {
         ];
         let writer = ScriptedWriter::new(vec![]);
 
-        let statuses = write_entries(&writer, &resolutions, "did:example:agent", None).await;
+        let statuses = write_entries(&writer, &nothing_known(), &resolutions, "did:example:agent", None).await;
 
         let order: Vec<(&str, RecorderState)> = statuses
             .iter()
@@ -1123,6 +1386,346 @@ mod tests {
             vec![("tr-a", RecorderState::Skipped), ("tr-b", RecorderState::Recorded), ("tr-c", RecorderState::Skipped),]
         );
         assert_eq!(writer.calls().len(), 1);
+    }
+
+    fn owned_agent_entry(registry: &str) -> TrustRecorderEntry {
+        let mut entry = base_entry();
+        entry.trust_registry_id = registry.into();
+        entry.include_owned_agent = true;
+        entry
+    }
+
+    async fn reply(
+        writer: &ScriptedWriter,
+        known: &KnownRecords,
+        entry: &TrustRecorderEntry,
+    ) -> Vec<EntryStatus> {
+        write_entries(writer, known, &[ready(entry)], "did:example:agent", None).await
+    }
+
+    #[tokio::test]
+    async fn repeated_replies_do_not_send_a_record_the_registry_already_holds() {
+        let entry = owned_agent_entry("tr-1");
+        let writer = ScriptedWriter::new(vec![RecordOutcome::Created]);
+        let known = nothing_known();
+        reply(&writer, &known, &entry).await;
+
+        let mut statuses = Vec::new();
+        for _ in 0..10 {
+            statuses = reply(&writer, &known, &entry).await;
+        }
+
+        assert_eq!(writer.calls(), vec![("tr-1".into(), "is".into(), "ownedAgent".into())]);
+        assert_eq!(statuses, vec![EntryStatus::from_counts("tr-1", 0, 1, 0, None)]);
+        assert_eq!(statuses[0].state, RecorderState::Recorded);
+    }
+
+    #[tokio::test]
+    async fn a_record_the_registry_says_already_exists_is_not_sent_again() {
+        let entry = owned_agent_entry("tr-1");
+        let writer = ScriptedWriter::new(vec![RecordOutcome::AlreadyExisted]);
+        let known = nothing_known();
+
+        reply(&writer, &known, &entry).await;
+        let statuses = reply(&writer, &known, &entry).await;
+
+        assert_eq!(writer.calls().len(), 1);
+        assert_eq!(statuses, vec![EntryStatus::from_counts("tr-1", 0, 1, 0, None)]);
+    }
+
+    #[tokio::test]
+    async fn a_record_that_failed_is_sent_again_on_the_next_reply() {
+        let entry = owned_agent_entry("tr-1");
+        let writer = ScriptedWriter::new(vec![failure(RecorderReason::NoResponse, "Timeout")]);
+        let known = nothing_known();
+
+        let first = reply(&writer, &known, &entry).await;
+        let second = reply(&writer, &known, &entry).await;
+        let third = reply(&writer, &known, &entry).await;
+
+        assert_eq!(writer.calls().len(), 2);
+        assert_eq!(first[0].state, RecorderState::Failed);
+        assert_eq!(second, vec![EntryStatus::from_counts("tr-1", 1, 0, 0, None)]);
+        assert_eq!(third, vec![EntryStatus::from_counts("tr-1", 0, 1, 0, None)]);
+    }
+
+    #[tokio::test]
+    async fn a_reconnected_registry_is_sent_its_records_once_more() {
+        let entry = owned_agent_entry("tr-1");
+        let writer = ScriptedWriter::new(vec![RecordOutcome::Created, RecordOutcome::AlreadyExisted]);
+        let known = nothing_known();
+        reply(&writer, &known, &entry).await;
+
+        writer.connect_as(Some(2));
+        reply(&writer, &known, &entry).await;
+        reply(&writer, &known, &entry).await;
+
+        assert_eq!(writer.calls().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_record_is_sent_on_every_reply_while_its_registry_has_no_connection() {
+        let entry = owned_agent_entry("tr-1");
+        let writer = ScriptedWriter::new(vec![]);
+        writer.connect_as(None);
+        let known = nothing_known();
+
+        reply(&writer, &known, &entry).await;
+        reply(&writer, &known, &entry).await;
+
+        assert_eq!(writer.calls().len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_known_record_is_sent_again_once_the_recheck_interval_has_passed() {
+        let entry = owned_agent_entry("tr-1");
+        let writer = ScriptedWriter::new(vec![]);
+        let known = KnownRecords::new(Duration::from_secs(60));
+        reply(&writer, &known, &entry).await;
+
+        tokio::time::advance(Duration::from_secs(59)).await;
+        reply(&writer, &known, &entry).await;
+        assert_eq!(writer.calls().len(), 1, "still within the interval");
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        reply(&writer, &known, &entry).await;
+        assert_eq!(writer.calls().len(), 2, "the interval has passed");
+
+        reply(&writer, &known, &entry).await;
+        assert_eq!(writer.calls().len(), 2, "the record sent again is known again");
+    }
+
+    #[tokio::test]
+    async fn a_zero_recheck_interval_sends_every_record_on_every_reply() {
+        let entry = owned_agent_entry("tr-1");
+        let writer = ScriptedWriter::new(vec![]);
+        let known = KnownRecords::new(Duration::ZERO);
+
+        for _ in 0..3 {
+            reply(&writer, &known, &entry).await;
+        }
+
+        assert_eq!(writer.calls().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_record_is_known_only_for_its_own_registry_agent_and_fields() {
+        let writer = ScriptedWriter::new(vec![]);
+        let known = nothing_known();
+        reply(&writer, &known, &owned_agent_entry("tr-1")).await;
+
+        reply(&writer, &known, &owned_agent_entry("tr-1")).await;
+        reply(&writer, &known, &owned_agent_entry("tr-2")).await;
+        write_entries(&writer, &known, &[ready(&owned_agent_entry("tr-1"))], "did:example:other-agent", None).await;
+        reply(&writer, &known, &entry_writing("tr-1", &["paymentAgent"])).await;
+
+        assert_eq!(
+            writer.calls(),
+            vec![
+                ("tr-1".into(), "is".into(), "ownedAgent".into()),
+                ("tr-2".into(), "is".into(), "ownedAgent".into()),
+                ("tr-1".into(), "is".into(), "ownedAgent".into()),
+                ("tr-1".into(), "is".into(), "paymentAgent".into()),
+            ]
+        );
+    }
+
+    fn key_for_agent(agent: usize) -> RecordKey {
+        let entry = owned_agent_entry("tr-1");
+        let records = build_records(&entry, &format!("did:example:agent-{agent}"), "did:example:authority", None);
+        RecordKey::new("tr-1", &records[0])
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_full_memory_forgets_expired_records_before_any_other() {
+        let known = KnownRecords::new(Duration::from_secs(60));
+        known.remember(key_for_agent(0), Some(1));
+        tokio::time::advance(Duration::from_secs(61)).await;
+        for agent in 1..KNOWN_RECORDS_CAP {
+            known.remember(key_for_agent(agent), Some(1));
+        }
+        known.remember(key_for_agent(1), Some(1));
+        assert_eq!(known.held.len(), KNOWN_RECORDS_CAP, "learning a known record again forgets nothing");
+
+        known.remember(key_for_agent(KNOWN_RECORDS_CAP), Some(1));
+
+        assert_eq!(known.held.len(), KNOWN_RECORDS_CAP);
+        assert!(
+            !known
+                .held
+                .contains_key(&key_for_agent(0)),
+            "the expired record is forgotten"
+        );
+        assert!(known.holds(&key_for_agent(1), Some(1)));
+        assert!(known.holds(&key_for_agent(KNOWN_RECORDS_CAP), Some(1)));
+    }
+
+    #[tokio::test]
+    async fn a_full_memory_of_fresh_records_starts_over() {
+        let known = nothing_known();
+        for agent in 0..KNOWN_RECORDS_CAP {
+            known.remember(key_for_agent(agent), Some(1));
+        }
+
+        known.remember(key_for_agent(KNOWN_RECORDS_CAP), Some(1));
+
+        assert_eq!(known.held.len(), 1);
+        assert!(known.holds(&key_for_agent(KNOWN_RECORDS_CAP), Some(1)));
+    }
+
+    #[test]
+    fn record_keys_tell_every_field_and_the_registry_apart() {
+        let record = TrAdminRecordRequest {
+            authority_id: "did:example:authority".into(),
+            entity_id: "did:example:agent".into(),
+            action: "is".into(),
+            resource: "ownedAgent".into(),
+            record_type: "recognition".into(),
+            authorized: true,
+            recognized: true,
+            context: None,
+        };
+        let key = RecordKey::new("tr-1", &record);
+        let mut with_context = record.clone();
+        with_context.context = Some(serde_json::json!({"displayName": "OXYGEN"}));
+        assert_eq!(RecordKey::new("tr-1", &with_context), key, "context does not tell records apart");
+
+        let mut others = vec![RecordKey::new("tr-2", &record)];
+        let changes: [fn(&mut TrAdminRecordRequest); 5] = [
+            |r: &mut TrAdminRecordRequest| r.authority_id.push('x'),
+            |r: &mut TrAdminRecordRequest| r.entity_id.push('x'),
+            |r: &mut TrAdminRecordRequest| r.action.push('x'),
+            |r: &mut TrAdminRecordRequest| r.resource.push('x'),
+            |r: &mut TrAdminRecordRequest| r.record_type.push('x'),
+        ];
+        for change in changes {
+            let mut changed = record.clone();
+            change(&mut changed);
+            others.push(RecordKey::new("tr-1", &changed));
+        }
+        let mut shifted = record.clone();
+        shifted.action = "isowned".into();
+        shifted.resource = "Agent".into();
+        others.push(RecordKey::new("tr-1", &shifted));
+
+        for other in &others {
+            assert_ne!(*other, key);
+        }
+    }
+
+    #[derive(Default)]
+    struct HeldWriter {
+        calls: std::sync::atomic::AtomicUsize,
+        started: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl RecordWriter for HeldWriter {
+        async fn write_record(
+            &self,
+            _trust_registry_id: &str,
+            _record: &TrAdminRecordRequest,
+        ) -> RecordOutcome {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.started.notify_one();
+            self.release.notified().await;
+            RecordOutcome::Created
+        }
+
+        async fn connection_generation(
+            &self,
+            _trust_registry_id: &str,
+        ) -> Option<u64> {
+            Some(1)
+        }
+    }
+
+    async fn within_a_second<F: std::future::Future>(reply: F) -> F::Output {
+        tokio::time::timeout(Duration::from_secs(1), reply)
+            .await
+            .expect("the reply does not wait for a write")
+    }
+
+    #[tokio::test]
+    async fn a_reply_does_not_send_a_record_another_reply_is_sending() {
+        let entry = owned_agent_entry("tr-1");
+        let resolutions = [ready(&entry)];
+        let writer = HeldWriter::default();
+        let known = nothing_known();
+
+        let (first, second) = within_a_second(async {
+            tokio::join!(write_entries(&writer, &known, &resolutions, "did:example:agent", None), async {
+                writer
+                    .started
+                    .notified()
+                    .await;
+                let second = write_entries(&writer, &known, &resolutions, "did:example:agent", None).await;
+                writer.release.notify_one();
+                second
+            })
+        })
+        .await;
+        let third = within_a_second(write_entries(&writer, &known, &resolutions, "did:example:agent", None)).await;
+
+        assert_eq!(
+            writer
+                .calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(first, vec![EntryStatus::from_counts("tr-1", 1, 0, 0, None)]);
+        assert_eq!(second, vec![EntryStatus::from_counts("tr-1", 0, 1, 0, None)]);
+        assert_eq!(third, second);
+    }
+
+    #[tokio::test]
+    async fn a_reply_cancelled_while_sending_lets_the_next_reply_send() {
+        let entry = owned_agent_entry("tr-1");
+        let resolutions = [ready(&entry)];
+        let held = HeldWriter::default();
+        let known = nothing_known();
+        let mut cancelled = Box::pin(write_entries(&held, &known, &resolutions, "did:example:agent", None));
+        tokio::select! {
+            _ = &mut cancelled => panic!("the write is held"),
+            _ = held.started.notified() => {}
+        }
+        drop(cancelled);
+
+        let writer = ScriptedWriter::new(vec![]);
+        let statuses = reply(&writer, &known, &entry).await;
+
+        assert_eq!(writer.calls().len(), 1);
+        assert_eq!(statuses, vec![EntryStatus::from_counts("tr-1", 1, 0, 0, None)]);
+    }
+
+    #[tokio::test]
+    async fn a_record_sent_over_a_new_connection_is_known_on_that_connection() {
+        let entry = owned_agent_entry("tr-1");
+        let writer = ScriptedWriter::new(vec![]);
+        writer.connect_as(None);
+        writer.connect_during_next_write(Some(7));
+        let known = nothing_known();
+
+        reply(&writer, &known, &entry).await;
+        reply(&writer, &known, &entry).await;
+
+        assert_eq!(writer.calls().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_registry_reconnected_during_a_write_is_sent_the_record_again() {
+        let entry = owned_agent_entry("tr-1");
+        let writer = ScriptedWriter::new(vec![RecordOutcome::Created, RecordOutcome::AlreadyExisted]);
+        writer.connect_during_next_write(Some(2));
+        let known = nothing_known();
+
+        reply(&writer, &known, &entry).await;
+        reply(&writer, &known, &entry).await;
+        reply(&writer, &known, &entry).await;
+
+        assert_eq!(writer.calls().len(), 2, "sent once over each connection");
     }
 
     #[test]
@@ -1151,6 +1754,11 @@ mod tests {
                 "Record already exists: k".into()
             )),
             RecordOutcome::AlreadyExisted
+        );
+        assert_eq!(
+            failed_with(TrustRegistryError::ConnectionError("account already exists".into())),
+            RecorderReason::Error,
+            "only a registry's own refusal says a record already exists"
         );
         assert_eq!(failed_with(TrustRegistryError::Timeout("t".into())), RecorderReason::NoResponse);
         assert_eq!(
@@ -1370,7 +1978,8 @@ mod tests {
             let status_store = &status_store;
             async move {
                 let writer = ScriptedWriter::new(vec![outcome]);
-                let statuses = write_entries(&writer, &[ready(entry)], "did:example:agent", None).await;
+                let statuses =
+                    write_entries(&writer, &nothing_known(), &[ready(entry)], "did:example:agent", None).await;
                 status_store
                     .record("surface-1", "did:example:agent", statuses, at, at)
                     .await

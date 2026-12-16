@@ -190,6 +190,17 @@ max_backoff_seconds = 1800
 # Multiplier applied after each failure; <= 1.0 disables growth (default: 2.0).
 backoff_multiplier = 2.0
 
+[trust_registry]
+# Resource string of the Authority-recognises-Issuer query and of issuer
+# registration records (default: "registeredDepartment"; newer registries use
+# "registeredIssuer").
+q3_resource_name = "registeredDepartment"
+# Seconds the Trust Recorder takes a record it wrote, or found already written,
+# to still be in its trust registry before sending it again. A reconnect of that
+# registry or a restart sends it sooner. 0 sends every record on every response
+# (default: 3600 = 1h; at most 86400 = 1 day, a larger value stops startup).
+recorder_recheck_interval_secs = 3600
+
 [a2a]
 # Preferred A2A protocol version for cards the gateway generates.
 # "1.0" is the current spec line; set "0.3" to prefer the legacy line on the

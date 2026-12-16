@@ -551,6 +551,7 @@ mod tests {
             transport: crate::trust_registries::transport::RegistryTransport::ConnectionPoint,
             client: crate::trust_registries::test_builds::offline_client().await,
             response_waiters: Arc::new(Mutex::new(HashMap::new())),
+            generation: crate::trust_registries::communication::next_connection_generation(),
         };
         (connection, Some(Arc::new(store) as Arc<dyn TrustRegistryStore>), dir)
     }

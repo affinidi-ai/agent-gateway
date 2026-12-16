@@ -595,14 +595,16 @@ A Transit Point's own policy that denies answers `403` with the `detail` "Reques
 surface policy", followed by `: <deny_reason>` when the policy sets one, so the managed agent
 learns why it was refused. That reason reaches the caller: never build it from `input`.
 
-A Transit Point with its own `trust_recorder` writes its managed agent's records in the
-background on every request except a discovery read, without waiting, so the agent is
+A Transit Point with its own `trust_recorder` runs in the background on every request except a
+discovery read, without waiting, writing the managed agent's records the registry is not known to
+hold, so the agent is
 recognised once those records exist, which may be after its first call. It writes before the
 Trust Check and policy, so a call policy refuses is recorded too. A record the operator removes
-is written again by the next call through any Transit Point that records the same agent in that
-registry; one made inactive is written again only if the registry accepts the create, and a
-registry that answers with a conflict leaves it inactive. To turn recognition off, remove that
-recorder entry as well. See [Transit Point Trust Recorder](SOURCE_AUTH.md#transit-point-trust-recorder).
+is written again by the first call through any Transit Point that records the same agent in that
+registry once the gateway sends it again: after `[trust_registry] recorder_recheck_interval_secs`
+(default one hour, at most one day), a reconnect or a restart. One made inactive is written again only if the
+registry accepts the create, and a registry that answers with a conflict leaves it inactive. To
+turn recognition off, remove that recorder entry as well. See [Transit Point Trust Recorder](SOURCE_AUTH.md#transit-point-trust-recorder).
 
 Managed-agent elements run on A2A, AP2, MCP and HTTP Transit Points, including `fabric://`
 ones, and not on discovery reads. Each query is a `trust_check` record with `leg`

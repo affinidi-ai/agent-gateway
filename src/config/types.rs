@@ -3494,10 +3494,9 @@ impl Default for DIDCacheBootstrapConfig {
     }
 }
 
-/// Trust Registry runtime tunables.
+/// Trust Registry runtime tunables (`[trust_registry]`).
 ///
-/// Currently exposes a single knob:
-/// [`TrustRegistryRuntimeConfig::q3_resource_name`] — the wire resource string
+/// [`TrustRegistryRuntimeConfig::q3_resource_name`] is the wire resource string
 /// sent on Q3 recognition queries (Authority-recognises-Issuer) and used when
 /// registering / deregistering an Issuer under an Authority. Historically the
 /// value was `"registeredDepartment"`, matching the pre-rename terminology;
@@ -3514,18 +3513,46 @@ pub struct TrustRegistryRuntimeConfig {
     /// `"registeredIssuer"` once your Trust Registry has been updated.
     #[serde(default = "default_q3_resource_name")]
     pub q3_resource_name: String,
+    /// Seconds the Trust Recorder takes a record it wrote, or found already
+    /// written, to still be in its trust registry before sending it again, at
+    /// most [`MAX_RECORDER_RECHECK_INTERVAL_SECS`]. A reconnect of that
+    /// registry or a restart sends it sooner. `0` sends every record on every
+    /// response.
+    #[serde(default = "default_recorder_recheck_interval_secs")]
+    pub recorder_recheck_interval_secs: u64,
+}
+
+/// The longest `[trust_registry] recorder_recheck_interval_secs` may be: one
+/// day, so a record a registry lost is written again within a day.
+pub const MAX_RECORDER_RECHECK_INTERVAL_SECS: u64 = 86_400;
+
+impl TrustRegistryRuntimeConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        let interval = self.recorder_recheck_interval_secs;
+        if interval > MAX_RECORDER_RECHECK_INTERVAL_SECS {
+            return Err(format!(
+                "recorder_recheck_interval_secs must be at most {MAX_RECORDER_RECHECK_INTERVAL_SECS}, got {interval}"
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Default for TrustRegistryRuntimeConfig {
     fn default() -> Self {
         Self {
             q3_resource_name: default_q3_resource_name(),
+            recorder_recheck_interval_secs: default_recorder_recheck_interval_secs(),
         }
     }
 }
 
 fn default_q3_resource_name() -> String {
     crate::trust_registries::q3_resource_config::LEGACY_Q3_RESOURCE_NAME.to_string()
+}
+
+fn default_recorder_recheck_interval_secs() -> u64 {
+    crate::trust_registry_verification::trust_recorder::DEFAULT_RECORD_RECHECK_INTERVAL.as_secs()
 }
 
 // Default value functions
