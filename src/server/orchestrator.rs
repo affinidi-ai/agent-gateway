@@ -2260,11 +2260,6 @@ pub async fn run_axum_proxy(
                 Err(e) => error!("Failed to initialize Trust Recorder status store: {}", e),
             }
         }
-        crate::trust_registry_verification::trust_recorder::init_known_records(std::time::Duration::from_secs(
-            bootstrap_config
-                .trust_registry
-                .recorder_recheck_interval_secs,
-        ));
 
         // STS managed-connection store (RFC 8693 token exchange clients). Stored
         // as a sibling of the other entity dirs under the storage base.

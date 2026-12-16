@@ -6520,8 +6520,8 @@ async fn process_charged_forward_request(
                     // on discovery (agent-card) fetches so a fresh surface
                     // populates its trust registry on the first
                     // `.well-known/agent-card.json` request instead of waiting
-                    // for the first real message. Fire-and-forget; a record the
-                    // registry is known to hold is not sent again (`KnownRecords`).
+                    // for the first real message. Fire-and-forget; idempotent
+                    // — duplicate records log at DEBUG (`apply_trust_recorder`).
                     if let Some(ProtectedAgentIdentity::Managed { did, .. }) = &prepared.identity {
                         crate::trust_registry_verification::spawn_trust_recorder(
                             &surface,
@@ -7761,9 +7761,9 @@ async fn process_charged_forward_request(
                     // TRs on discovery (agent-card) fetches so a fresh
                     // surface populates its trust registry on the first
                     // `.well-known/agent-card.json` request instead of
-                    // waiting for the first real message. Fire-and-forget; a
-                    // record the registry is known to hold is not sent again
-                    // (`KnownRecords`).
+                    // waiting for the first real message. Fire-and-forget;
+                    // idempotent — duplicate records log at DEBUG
+                    // (`apply_trust_recorder`).
                     if let ProtectedAgentIdentity::Managed { did, .. } = &resolved_identity {
                         crate::trust_registry_verification::spawn_trust_recorder(
                             &resolved_surface,
@@ -9672,8 +9672,8 @@ async fn process_forward_response(message: &ReceivedMessage) -> ProcessingResult
 /// Resolve the backend agent identity from an MCP proxy response and delegate
 /// to `spawn_trust_recorder`. Runs on the fabric MCP-proxy response leg, which
 /// short-circuits before the generic recorder seam in
-/// `process_forward_request`. Fire-and-forget; a record the registry is known
-/// to hold is not sent again (`KnownRecords`). No-op when the surface has no
+/// `process_forward_request`. Fire-and-forget; idempotent — duplicate records
+/// log at DEBUG (`apply_trust_recorder`). No-op when the surface has no
 /// recorder entries or the response carries no DID-shaped managed identity.
 async fn spawn_mcp_proxy_trust_recorder(
     surface: &crate::config::agent_surface::AgentSurface,

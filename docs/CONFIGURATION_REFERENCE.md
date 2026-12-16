@@ -121,8 +121,8 @@ results reach policy at `input.trust_check_results.managed_agent`. Elements with
 check the destination. See [`POLICY.md`](POLICY.md#self-recognition-check).
 
 A Transit Point's `trust_recorder` (absent by default) has the shape of
-`access_point.trust_recorder` and runs, in the background on every request except a discovery read, writing the
-records of the managed agent calling out through it that the registry is not known to hold. See
+`access_point.trust_recorder` and writes, in the background on every request except a discovery read, the records of
+the managed agent calling out through it. See
 [`SOURCE_AUTH.md`](SOURCE_AUTH.md#transit-point-trust-recorder).
 
 ## Transit Point listen paths
@@ -327,7 +327,6 @@ The bootstrap file. Startup only; changes need a restart.
 | `[tls]` | Certificate and key paths, upstream verification |
 | `[mcp]` | Default MCP revision, validation, timeouts, SSE and stdio transports. Gateway-originated `2026-07-28` consent needs `[mcp.continuations]`; see [`MCP_METADATA.md`](MCP_METADATA.md#protected-continuations). |
 | `[reconnect_policy]` | Backoff for DIDComm connection points and for the background retry of a trust registry connection |
-| `[trust_registry]` | `q3_resource_name` (default `registeredDepartment`): the resource of the Authority-recognises-Issuer query and of issuer registration records. `recorder_recheck_interval_secs` (default `3600`, at most `86400`; a larger value fails startup): how long the Trust Recorder takes a record it wrote, or found already written, to still be in its trust registry before sending it again; a reconnect of that registry or a restart sends it sooner, and `0` sends every record on every response. See [Trust Recorder](SOURCE_AUTH.md#trust-recorder). |
 | `[oob_connection]` | `pending_expiry_hours` (default 1): how long a pending acceptance whose temporary Connection Point recorded no expiry stays valid. An acceptance records its invitation's expiry (`expires_time`, capped at seven days, or seven days without one), so this applies only to acceptances stored before that |
 | `[a2a]` | Default A2A revision, body size (`max_body_size`, at least 1 byte; `0` fails startup), timeouts, fabric timeouts and envelope lifetime, inbound cache sizing. See [`CONFIGURATION_RELOAD.md`](CONFIGURATION_RELOAD.md). |
 | `[logging]` | Level, JSON output, log directory, and `delegation_events` (default `true`): `false` writes none of the per-call credential delegation events to the log (see [Governance audit forwarding](OBSERVABILITY.md#governance-audit-forwarding)). Log redaction is not read here; see [Log redaction](#log-redaction). |

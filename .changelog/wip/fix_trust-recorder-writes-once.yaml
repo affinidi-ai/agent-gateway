@@ -9,13 +9,10 @@ changes:
         The Trust Recorder sent every record to its trust registry on every
         response, so a registry that already held them refused each one as a
         duplicate and filled its audit log with refused writes. The gateway now
-        remembers the records a registry holds, those it created and those the
-        registry said already exist, and sends one again only after
-        `[trust_registry] recorder_recheck_interval_secs` (default 3600, at
-        most 86400), after that registry is reconnected, or after a restart.
-        Responses that arrive together send a record once between them. A
-        failed write is still retried on the next response, and `0` restores
-        sending every record on every response.
+        remembers for five minutes each record a registry was seen to hold and
+        sends nothing for it in that time. After that it reads the record with
+        a TRQP query and writes only when it is missing (create) or differs
+        (update). A failed write is still tried again on the next response.
   removed: []
   security: []
   breaking: []

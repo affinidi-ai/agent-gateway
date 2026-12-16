@@ -17,7 +17,7 @@ use reqwest::header::{ACCEPT, HeaderMap, HeaderValue};
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 use thiserror::Error;
@@ -201,16 +201,6 @@ pub(crate) struct TrustRegistryConnection {
     /// Shared across clones so the single stream reader can deliver a response
     /// to whichever `send_and_await` call registered that thread.
     pub(crate) response_waiters: ResponseWaiters,
-    /// Distinct for every connection built, so a connection that replaced
-    /// another is told apart from it.
-    pub(crate) generation: u64,
-}
-
-static NEXT_CONNECTION_GENERATION: AtomicU64 = AtomicU64::new(1);
-
-/// The generation of a connection being built: never one an earlier connection had.
-pub(crate) fn next_connection_generation() -> u64 {
-    NEXT_CONNECTION_GENERATION.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Maps an in-flight query's `thid` to the oneshot that its `send_and_await`
@@ -1300,7 +1290,6 @@ impl TrustRegistryListenerManager {
                 transport: RegistryTransport::ConnectionPoint,
                 client,
                 response_waiters: Arc::new(Mutex::new(HashMap::new())),
-                generation: next_connection_generation(),
             };
             let extras = SetupExtras {
                 mediator_url: Some("https://mediator.example".to_string()),
@@ -1433,7 +1422,6 @@ impl TrustRegistryListenerManager {
             transport: RegistryTransport::ConnectionPoint,
             client,
             response_waiters: Arc::new(Mutex::new(HashMap::new())),
-            generation: next_connection_generation(),
         };
 
         info!("🔗 Trust registry '{}' connection established — awaiting registry-side approval", trust_registry_id);
@@ -1493,7 +1481,6 @@ impl TrustRegistryListenerManager {
                 transport: RegistryTransport::AdminDid(signer),
                 client,
                 response_waiters: Arc::new(Mutex::new(HashMap::new())),
-                generation: next_connection_generation(),
             };
             let extras = SetupExtras {
                 mediator_url: None,
@@ -1592,7 +1579,6 @@ impl TrustRegistryListenerManager {
             transport: RegistryTransport::AdminDid(signer),
             client,
             response_waiters: Arc::new(Mutex::new(HashMap::new())),
-            generation: next_connection_generation(),
         };
         Ok((
             connection,
@@ -1662,7 +1648,6 @@ impl TrustRegistryListenerManager {
             transport,
             client,
             response_waiters: Arc::new(Mutex::new(HashMap::new())),
-            generation: next_connection_generation(),
         };
 
         #[cfg(test)]
@@ -2106,20 +2091,6 @@ impl TrustRegistryListenerManager {
             .len()
     }
 
-    /// The generation of the connection that now serves the stored registry
-    /// `trust_registry_id`, or `None` while it has none. It changes whenever
-    /// the registry is reconnected.
-    pub async fn connection_generation(
-        &self,
-        trust_registry_id: &str,
-    ) -> Option<u64> {
-        self.connections
-            .read()
-            .await
-            .get(trust_registry_id)
-            .map(|connection| connection.generation)
-    }
-
     // =========================================================================
     // TRQP Query Methods
     // =========================================================================
@@ -2185,6 +2156,19 @@ impl TrustRegistryListenerManager {
     ) -> Result<TrAdminRecordResponse, TrustRegistryError> {
         let response = self
             .send_with_reconnect(registry, &RegistryOperation::CreateRecord(record), self.default_timeout)
+            .await?;
+
+        parse_registry_response(response)
+    }
+
+    /// Replace the record a trust registry holds under `record`'s key
+    pub async fn update_record(
+        &self,
+        registry: RegistryAddress<'_>,
+        record: &TrAdminRecordRequest,
+    ) -> Result<TrAdminRecordResponse, TrustRegistryError> {
+        let response = self
+            .send_with_reconnect(registry, &RegistryOperation::UpdateRecord(record), self.default_timeout)
             .await?;
 
         parse_registry_response(response)
@@ -2881,7 +2865,6 @@ impl TrustRegistryListenerManager {
                     transport: RegistryTransport::ConnectionPoint,
                     client,
                     response_waiters: Arc::new(Mutex::new(HashMap::new())),
-                    generation: next_connection_generation(),
                 })
                 .map_err(TrustRegistryError::ConnectionError);
         }
@@ -2948,7 +2931,6 @@ impl TrustRegistryListenerManager {
             transport: RegistryTransport::ConnectionPoint,
             client,
             response_waiters: Arc::new(Mutex::new(HashMap::new())),
-            generation: next_connection_generation(),
         })
     }
 
@@ -4272,7 +4254,6 @@ mod tests {
             transport: RegistryTransport::ConnectionPoint,
             client: super::super::test_builds::offline_client().await,
             response_waiters: empty_waiters(),
-            generation: next_connection_generation(),
         }
     }
 
@@ -4342,55 +4323,6 @@ mod tests {
             mgr.active_connection_count()
                 .await,
             1
-        );
-    }
-
-    #[tokio::test]
-    async fn a_reconnected_registry_reports_another_connection_generation() {
-        let mgr = test_manager();
-        assert_eq!(
-            mgr.connection_generation("tr-1")
-                .await,
-            None
-        );
-
-        let first = test_connection("tr-1").await;
-        mgr.install_connection(first.clone())
-            .await
-            .expect("an Active node installs");
-        let other = connection_to("tr-2", "did:example:other-registry").await;
-        mgr.install_connection(other.clone())
-            .await
-            .expect("an Active node installs");
-        assert_eq!(
-            mgr.connection_generation("tr-1")
-                .await,
-            Some(first.generation)
-        );
-
-        let second = test_connection("tr-1").await;
-        mgr.install_connection(second.clone())
-            .await
-            .expect("an Active node installs");
-        assert_ne!(second.generation, first.generation);
-        assert_eq!(
-            mgr.connection_generation("tr-1")
-                .await,
-            Some(second.generation)
-        );
-        assert_eq!(
-            mgr.connection_generation("tr-2")
-                .await,
-            Some(other.generation),
-            "reconnecting one registry leaves the others' generations alone"
-        );
-
-        mgr.remove_connection("tr-1")
-            .await;
-        assert_eq!(
-            mgr.connection_generation("tr-1")
-                .await,
-            None
         );
     }
 

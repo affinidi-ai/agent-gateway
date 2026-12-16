@@ -2924,21 +2924,12 @@ The only writer of agent-in-trust-registry records
 on the response leg and on discovery, and is idempotent. The surface's Trust Recorder
 (`access_point.trust_recorder`) records only the Managed Agent's response DID.
 
-The recorder sends a record only while it does not know the trust registry holds it, so
-repeated responses do not fill the registry's audit log with refused duplicate writes. A record
-it created, or that the registry answered already exists, is not sent again for
-`[trust_registry] recorder_recheck_interval_secs` (default one hour, at most one day). It is
-sent again once that interval has passed, once the registry's connection has been replaced (a
-reconnect), and after a restart, since the gateway keeps what it learned in memory only, for up
-to 10,000 records, forgetting expired ones first. While one response sends a record, other
-responses do not send it. A record whose write failed is sent again on the next response.
-Saving the surface again does not send a known record sooner; after a registry was reset or
-restored, reconnect it to have its records written again at once. `0` sends every record on
-every response.
-
-A record not sent counts as already existing in the [recorder status](#recorder-status), which
-therefore still says Recorded for a record removed from the registry since the gateway last
-learned it was there. The status is for display only; Trust Checks ask the registry itself.
+The recorder writes a record only when its trust registry does not hold it. The gateway
+remembers in memory, for five minutes, each record a registry was seen to hold, by the SHA-256
+of the registry and every field of the record, and sends nothing for it in that time. After
+that the next response asks the registry with a TRQP query: a record held as the recorder would
+write it is remembered again, one under the same key with another flag, type or context is
+updated, and a missing one is created. A failed write is tried again on the next response.
 
 ### Transit Point Trust Recorder
 
@@ -2946,16 +2937,13 @@ A Transit Point's own `trust_recorder` has the same entries, cap and save rules 
 surface's. It fires on every request through the Transit Point except a discovery read, in
 the background (the surface's recorder fires on discovery reads too): it writes its entries' records
 for the DID the Transit Point calls out under (its own managed identity, or the surface's it
-injects), never waits for them and never refuses the request. It sends only the records it does
-not know the registry holds (see [Trust Recorder](#trust-recorder)). A request
+injects), never waits for them and never refuses the request. Writes are idempotent. A request
 with no managed agent DID writes nothing. Because the request does not wait, the Transit
 Point's Trust Check can ask about the agent before its first records exist, so a policy that
 requires recognition can refuse the agent's first call. It writes before the Trust Check and
 policy, so a call policy refuses is recorded too. A record the operator removes is written
-again by the first call through any Transit Point that records the same agent in that registry
-once the gateway sends it again: after the re-check interval, a reconnect or a restart (see
-[Trust Recorder](#trust-recorder)). One made inactive is written again only if the registry
-accepts the create, and a registry that answers with a conflict leaves it inactive. To turn
+again, and one made inactive is updated, by a call through any Transit Point that records the
+same agent in that registry, within five minutes of the gateway last seeing the record. To turn
 recognition off, remove that recorder entry as well. The recorder writes whatever the trust registry lets this gateway write, so the
 registry, not the gateway, decides which records an operator's recorder can create; see
 [_Self recognition check_](POLICY.md#self-recognition-check) for what recognition does and does

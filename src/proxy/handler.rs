@@ -10123,8 +10123,8 @@ async fn proxy_charged_request(
         }
 
         // Trust Recorder — writes TrAdmin records to configured TRs on the
-        // response leg for HTTP-managed agents. Fire-and-forget; a record the
-        // registry is known to hold is not sent again (`KnownRecords`).
+        // response leg for HTTP-managed agents. Fire-and-forget; idempotent —
+        // duplicate records log at DEBUG (`apply_trust_recorder`).
         if let ProtectedAgentIdentity::Managed { did, .. } = &resolved_identity {
             crate::trust_registry_verification::spawn_trust_recorder(
                 &state.surface,
@@ -17595,8 +17595,8 @@ async fn handle_mcp_proxy_request_inner(
             // Trust Recorder — writes TrAdmin records to configured TRs on the
             // MCP-proxy response leg. This path short-circuits before the
             // generic recorder seam in `proxy_handler_with_mcp_runtime`, so run it here.
-            // Fire-and-forget; a record the registry is known to hold is not
-            // sent again (`KnownRecords`).
+            // Fire-and-forget; idempotent — duplicate records log at DEBUG
+            // (`apply_trust_recorder`).
             if state
                 .surface
                 .trust_recorder()

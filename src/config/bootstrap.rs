@@ -338,10 +338,6 @@ impl BootstrapConfig {
             .validate()
             .map_err(|e| anyhow::anyhow!("Invalid [audit] config: {e}"))?;
 
-        self.trust_registry
-            .validate()
-            .map_err(|e| anyhow::anyhow!("Invalid [trust_registry] config: {e}"))?;
-
         // Install the operator-configured advertised version now that it is known
         // to be supported, so the cards the gateway generates reflect it.
         crate::a2a::version::init_advertised_version(&self.a2a.default_version);
@@ -693,74 +689,6 @@ mod migration_tests {
                 format!("session_max_lifetime_minutes must be between 1 and 1440, got {minutes}")
             );
         }
-    }
-
-    fn bootstrap_with_trust_registry(section: &str) -> BootstrapConfig {
-        toml::from_str(&format!(
-            r#"
-channel_config_source = "local"
-backup_encryption_key = "env://UNUSED_BACKUP_KEY"
-
-[tls]
-cert_path = "cert.pem"
-key_path = "key.pem"
-
-[trust_registry]
-{section}
-"#
-        ))
-        .expect("bootstrap config parses")
-    }
-
-    #[test]
-    fn the_trust_recorder_recheck_interval_defaults_to_an_hour_and_is_read_from_trust_registry() {
-        let defaults = bootstrap_with_trust_registry("");
-        assert_eq!(
-            defaults
-                .trust_registry
-                .recorder_recheck_interval_secs,
-            3600
-        );
-
-        let configured = bootstrap_with_trust_registry("recorder_recheck_interval_secs = 0");
-        assert_eq!(
-            configured
-                .trust_registry
-                .recorder_recheck_interval_secs,
-            0
-        );
-        assert_eq!(
-            configured
-                .trust_registry
-                .q3_resource_name,
-            "registeredDepartment",
-            "setting one key of the section keeps the other's default"
-        );
-    }
-
-    #[test]
-    fn a_trust_recorder_recheck_interval_longer_than_a_day_stops_startup() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut config = bootstrap_with_source(directory.path(), "local");
-        for secs in [0, 86_400] {
-            config
-                .trust_registry
-                .recorder_recheck_interval_secs = secs;
-            config
-                .validate()
-                .unwrap_or_else(|error| panic!("{secs} is accepted: {error:#}"));
-        }
-
-        config
-            .trust_registry
-            .recorder_recheck_interval_secs = 86_401;
-        let error = config
-            .validate()
-            .expect_err("a longer interval stops startup");
-        assert_eq!(
-            error.to_string(),
-            "Invalid [trust_registry] config: recorder_recheck_interval_secs must be at most 86400, got 86401"
-        );
     }
 
     #[test]
