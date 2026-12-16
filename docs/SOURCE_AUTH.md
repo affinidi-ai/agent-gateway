@@ -689,14 +689,13 @@ answers of one tenant's surfaces, or of one surface without a tenant, hold at mo
 so no single tenant or surface can hold every slot of its pool. A surface with `allowed_dids`
 refuses an unlisted DID's answer with `401` `did_not_allowed` before it resolves anything, as its
 challenge endpoint does, so answers for DIDs anyone chooses cannot hold up sign-ins on surfaces
-that only listed DIDs reach. An answer takes its DID's pending challenge before it waits for a
-slot, so while it waits, another answer for that DID gets `401` `challenge_mismatch` at once, as
-does an answer with no pending challenge. Each pool admits at most 32 answers at once, resolving or
-waiting, and at most 8 of one tenant or surface without a tenant; past that an answer gets `503`
-`resolver_busy` at once. An answer that waits more than 2 seconds for a slot gets `503` too. A `503`
-gives the challenge back, so the same signed answer can be sent again, and so does an answer whose
-request ends while it waits, such as when its client disconnects. An answer admitted to resolution
-uses its challenge up, whatever the outcome, even when its request ends before the check does. A resolution that gives no DID Document within 10
+that only listed DIDs reach. An answer is checked against its challenge token
+before it waits for a slot, so an answer that names no challenge issued for its DID on this surface
+gets `401` `challenge_mismatch` without resolving anything. Each pool admits at most 32 answers at
+once, resolving or waiting, and at most 8 of one tenant or surface without a tenant; past that an
+answer gets `503` `resolver_busy` at once. An answer that waits more than 2 seconds for a slot gets
+`503` too. A refusal before the answer is verified, such as a `503`, leaves its challenge usable, so
+the same signed answer can be sent again; only a verified answer uses its challenge up. A resolution that gives no DID Document within 10
 seconds fails the answer. A DID whose document failed to resolve is
 refused for 60 seconds without another fetch, and the refusal leaves the challenge in place too.
 Each pool keeps its own memory of failures, so a failure caused through a surface that accepts any

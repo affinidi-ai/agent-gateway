@@ -16,7 +16,7 @@ use tracing::{debug, info, warn};
 
 use super::challenge::{self, ChallengeRefusal};
 use super::sessions::DidAuthSessionStore;
-use super::verify::{DidAuthVerifyError, claimed_challenge, verify_challenge_response};
+use super::verify::{DidAuthVerifyError, ResolutionAdmission, SlotOwner, claimed_challenge, did_allowed};
 use crate::observability::loggable;
 use crate::source_auth::models::DidAuthAuthConfig;
 
@@ -31,6 +31,9 @@ pub struct DidAuthHandlerState {
     /// The variant serving the request, `None` for the base surface: a
     /// session minted here authenticates only at this view.
     pub variant_id: Option<String>,
+    /// The surface's tenant, `None` for a surface without one. The answers of a tenant's
+    /// surfaces share one quota of resolution slots ([`SlotOwner`]).
+    pub tenant_id: Option<String>,
 }
 
 /// Request body for challenge endpoint
@@ -149,16 +152,7 @@ pub async fn challenge_handler(
             .into_response();
     }
 
-    if !state
-        .config
-        .allowed_dids
-        .is_empty()
-        && !state
-            .config
-            .allowed_dids
-            .iter()
-            .any(|d| d.trim() == req.did)
-    {
+    if !did_allowed(&state.config, &req.did) {
         warn!(did = %req.did, "DID not in allow-list");
         crate::metrics::backends::prometheus::track_didauth_authenticate(&state.surface_id, "did_not_allowed", None);
         return (
@@ -214,6 +208,11 @@ pub async fn authenticate_handler(
     info!(surface = %state.surface_id, did = %req.did, "DID Auth authentication requested");
     let start = std::time::Instant::now();
 
+    if !did_allowed(&state.config, &req.did) {
+        let err = DidAuthVerifyError::DidNotAllowed { did: req.did.clone() };
+        return verification_refused(&state, &req.did, &err, None);
+    }
+
     let view = crate::didauth::sessions::SessionView {
         surface_id: &state.surface_id,
         variant_id: state.variant_id.as_deref(),
@@ -257,9 +256,15 @@ pub async fn authenticate_handler(
         }
     };
 
+    let owner = SlotOwner::of(&state.surface_id, state.tenant_id.as_deref());
+    let admission = match ResolutionAdmission::admit(&req.did, &state.config, &owner).await {
+        Ok(admission) => admission,
+        Err(err) => return verification_refused(&state, &req.did, &err, None),
+    };
     let resolver = crate::gateways::did_cache::shared_resolver();
-    let verify_result =
-        verify_challenge_response(&req.did, &req.challenge_response, &claimed, &state.config, resolver).await;
+    let verify_result = admission
+        .verify_challenge_response(&req.did, &req.challenge_response, &claimed, &state.config, resolver)
+        .await;
 
     let duration = start.elapsed().as_secs_f64();
 
@@ -312,31 +317,42 @@ pub async fn authenticate_handler(
             )
                 .into_response()
         }
-        Err(err) => {
-            warn!(
-                surface = %state.surface_id,
-                did = %req.did,
-                code = %err.code(),
-                error = %err,
-                "DID Auth verification failed"
-            );
-            let status = verify_status(&err);
-            crate::metrics::backends::prometheus::track_didauth_authenticate(
-                &state.surface_id,
-                err.code(),
-                Some(duration),
-            );
-            (
-                status,
-                Json(ErrorResponse {
-                    error: "DID Auth verification failed".to_string(),
-                    details: Some(err.to_string()),
-                    code: Some(err.code().to_string()),
-                }),
-            )
-                .into_response()
-        }
+        Err(err) => verification_refused(&state, &req.did, &err, Some(duration)),
     }
+}
+
+/// The answer to a DID Auth answer refused with `err`: logged with the full error, counted under
+/// [`DidAuthVerifyError::metric_label`], and told to the caller with
+/// [`DidAuthVerifyError::caller_detail`]. `duration` is `None` for a refusal before any
+/// verification work, which the duration histogram does not record.
+fn verification_refused(
+    state: &DidAuthHandlerState,
+    did: &str,
+    err: &DidAuthVerifyError,
+    duration: Option<f64>,
+) -> Response {
+    if matches!(err, DidAuthVerifyError::ResolverBusy) {
+        // The busy refusal exists for floods, so it is not logged at WARN once per request.
+        debug!(surface = %state.surface_id, code = %err.code(), "DID Auth answer refused: resolver busy");
+    } else {
+        warn!(
+            surface = %state.surface_id,
+            did = %did,
+            code = %err.code(),
+            error = %err,
+            "DID Auth verification failed"
+        );
+    }
+    crate::metrics::backends::prometheus::track_didauth_authenticate(&state.surface_id, err.metric_label(), duration);
+    (
+        verify_status(err),
+        Json(ErrorResponse {
+            error: "DID Auth verification failed".to_string(),
+            details: Some(err.caller_detail()),
+            code: Some(err.code().to_string()),
+        }),
+    )
+        .into_response()
 }
 
 fn verify_status(err: &DidAuthVerifyError) -> StatusCode {
@@ -351,7 +367,9 @@ fn verify_status(err: &DidAuthVerifyError) -> StatusCode {
         | DidAuthVerifyError::Expired
         | DidAuthVerifyError::IatOutOfRange
         | DidAuthVerifyError::BadSignature => StatusCode::UNAUTHORIZED,
+        DidAuthVerifyError::ResolverBusy => StatusCode::SERVICE_UNAVAILABLE,
         DidAuthVerifyError::ResolverError { .. }
+        | DidAuthVerifyError::ResolverRecentlyFailed { .. }
         | DidAuthVerifyError::VerificationMethodNotFound { .. }
         | DidAuthVerifyError::UnsupportedVerificationMethod { .. } => StatusCode::BAD_GATEWAY,
     }
@@ -435,6 +453,7 @@ mod tests {
             }),
             surface_id: "surface-1".to_string(),
             variant_id: None,
+            tenant_id: None,
         };
         let challenge = challenge::issue(
             &did,
@@ -483,6 +502,7 @@ mod tests {
             }),
             surface_id: surface.to_string(),
             variant_id: None,
+            tenant_id: None,
         }
     }
 
@@ -627,5 +647,104 @@ mod tests {
         let state = handler_state("surface-1");
         let did = format!("did:example:{}", "a".repeat(MAX_DID_BYTES));
         assert_eq!(authenticate_status(&state, &did, "a.b.c".to_string()).await, StatusCode::BAD_REQUEST);
+    }
+
+    async fn response_json(response: Response) -> serde_json::Value {
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_answer_refused_before_its_did_is_resolved_keeps_its_challenge() {
+        crate::gateways::did_cache::init_shared_resolver()
+            .await
+            .unwrap();
+        let key = SigningKey::from_bytes(&[71u8; 32]);
+        let did = did_key(&key);
+        let state = handler_state("surface-1");
+        let challenge = challenge_for(&state, &did).await;
+        crate::didauth::verify::remember_failed_resolution(&did, &state.config);
+        let request = AuthenticateRequest {
+            challenge_response: signed_challenge(&key, &did, &challenge),
+            did: did.clone(),
+            channel: None,
+        };
+
+        let response = authenticate_handler(State(state.clone()), Json(request)).await;
+
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let body = response_json(response).await;
+        assert_eq!(body["code"], "resolver_error");
+        assert_eq!(body["details"], format!("DID Document resolution failed for {did}"));
+        assert_eq!(
+            state
+                .session_store
+                .answered_challenge_count(),
+            0,
+            "a refused answer used its challenge up"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_listed_surface_refuses_an_unlisted_did_before_resolving_it() {
+        let did = "did:web:unlisted.invalid".to_string();
+        let mut state = handler_state("listed-surface");
+        state.config = Arc::new(DidAuthAuthConfig {
+            allowed_dids: vec!["did:example:listed".to_string()],
+            ..(*state.config).clone()
+        });
+        let request = AuthenticateRequest {
+            challenge_response: "a.b.c".to_string(),
+            did,
+            channel: None,
+        };
+
+        let response = authenticate_handler(State(state), Json(request)).await;
+
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(response_json(response).await["code"], "did_not_allowed");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_resolver_refuses_an_answer_and_leaves_its_challenge_for_the_same_answer() {
+        crate::gateways::did_cache::init_shared_resolver()
+            .await
+            .unwrap();
+        let key = SigningKey::from_bytes(&[83u8; 32]);
+        let did = did_key(&key);
+        let state = handler_state("surface-with-every-slot-held");
+        let held =
+            crate::didauth::verify::hold_every_slot_of_share(&SlotOwner::of(&state.surface_id, None), &state.config)
+                .await;
+        let challenge = challenge_for(&state, &did).await;
+        let answer = || AuthenticateRequest {
+            challenge_response: signed_challenge(&key, &did, &challenge),
+            did: did.clone(),
+            channel: None,
+        };
+
+        let busy = authenticate_handler(State(state.clone()), Json(answer())).await;
+
+        assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response_json(busy).await["code"], "resolver_busy");
+        drop(held);
+        let retried = authenticate_handler(State(state.clone()), Json(answer())).await;
+        assert_eq!(retried.status(), StatusCode::OK);
+        let replayed = authenticate_handler(State(state), Json(answer())).await;
+        assert_eq!(replayed.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(response_json(replayed).await["code"], "challenge_mismatch");
+    }
+
+    #[test]
+    fn a_busy_resolver_is_503_and_a_remembered_failure_502() {
+        assert_eq!(verify_status(&DidAuthVerifyError::ResolverBusy), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            verify_status(&DidAuthVerifyError::ResolverRecentlyFailed {
+                did: "did:web:gone.example".to_string()
+            }),
+            StatusCode::BAD_GATEWAY
+        );
     }
 }
