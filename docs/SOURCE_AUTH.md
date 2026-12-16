@@ -1811,7 +1811,9 @@ than 2 minutes ahead of the gateway's clock, before any signature is checked. A 
 A presentation may take at most 256 KiB written as JSON, and carry at most 16 credentials, each
 with at most 4 proofs and 8 `credentialStatus` entries. One that is larger or carries more is
 refused before any of its credentials is resolved or verified, like a bad signature. The gateway's
-own presentations take 1 to 13 KB.
+own presentations take 1 to 13 KB. The gateway passes on the credentials of an identity binding
+presentation after its own credential, in the presentation it signs for the request it forwards or
+the answer, so an identity binding presentation of more than 15 credentials gives no binding.
 
 Before it canonicalises a presentation or credential signed in an RDF-canonicalised format
 (`eddsa-rdfc-2022` and the other `ssi` formats; not the JCS ones), the gateway runs the same

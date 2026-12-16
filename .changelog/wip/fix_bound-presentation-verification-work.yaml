@@ -76,4 +76,11 @@ changes:
         counted against the one budget before any DID is resolved or signature
         checked, and each first-degree hash is charged too, so a large value
         on a blank node no other node resembles counts against the budget.
+    - timestamp: '2026-12-16T16:20:00Z'
+      title: Refuse an identity binding presentation of more than 15 credentials
+      description: >-
+        The gateway passes on the credentials of an identity binding
+        presentation after its own, so a binding of 16 credentials made it sign
+        a presentation of 17, which a verifier refuses. An identity binding
+        presentation of more than 15 credentials now gives no binding.
   breaking: []

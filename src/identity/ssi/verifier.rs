@@ -815,7 +815,7 @@ fn check_presentation_size(presentation: &Value) -> Result<()> {
 }
 
 /// The most credentials a presentation may carry.
-const MAX_PRESENTATION_CREDENTIALS: usize = 16;
+pub(crate) const MAX_PRESENTATION_CREDENTIALS: usize = 16;
 /// The most proofs a credential may carry, as many as a presentation may.
 const MAX_CREDENTIAL_PROOFS: usize = super::vp_replay::MAX_PRESENTATION_PROOFS;
 /// The most `credentialStatus` entries a credential may carry.

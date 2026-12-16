@@ -1,0 +1,21 @@
+Feature: Credentials an identity binding presentation passes on
+  The gateway passes on the credentials of a caller's identity binding presentation in the
+  identity presentation it signs for the answer, after its own credential. A presentation may carry
+  at most 16 credentials, so a binding presentation of more than 15 is not passed on and gives no
+  binding.
+
+  Background:
+    Given an A2A surface targeting managed agent "bravo"
+    And the surface has managed identity enabled
+    And managed agent "bravo" response contains the agent-identity extension
+    And the caller's DID document lists its key for assertions and authentication
+
+  Scenario: The credentials of a binding presentation of 15 are passed on in the answer
+    When the caller sends a request with an identity binding presentation of 15 credentials it issued itself
+    Then the response status is 200
+    And the identity presentation in the response carries 16 credentials
+
+  Scenario: The credentials of a binding presentation of 16 are not passed on
+    When the caller sends a request with an identity binding presentation of 16 credentials it issued itself
+    Then the response status is 200
+    And the identity presentation in the response carries 1 credential

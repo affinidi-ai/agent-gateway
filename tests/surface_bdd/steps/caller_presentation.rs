@@ -11,6 +11,7 @@ use crate::steps::when::send_json_request_and_record;
 use crate::world::{RequestPolicyFixture, SurfaceWorld};
 
 const AGENT_IDENTITY_CREDENTIAL_URI: &str = "https://fabric.affinidi.io/extensions/agent-identity-credential/v1";
+const AGENT_IDENTITY_BINDING_URI: &str = "https://fabric.affinidi.io/extensions/agent-identity-binding/v1";
 const MCP_AGENT_IDENTITY_CREDENTIAL_KEY: &str = "io.affinidi.fabric/agent-identity-credential";
 
 fn presentation_signer(world: &SurfaceWorld) -> &PresentationSigner {
@@ -651,6 +652,50 @@ async fn caller_sends_presentation_of_own_credentials(
         .present_own_credentials_addressed_to(count, &receiver)
         .await;
     send_presentation(world, presentation, vec![]).await;
+}
+
+#[when(expr = "the caller sends a request with an identity binding presentation of {int} credentials it issued itself")]
+async fn caller_sends_binding_presentation_of_own_credentials(
+    world: &mut SurfaceWorld,
+    count: usize,
+) {
+    let receiver = access_point_origin(world).await;
+    let presentation = presentation_signer(world)
+        .present_own_credentials_addressed_to(count, &receiver)
+        .await;
+    let message = json!({
+        "jsonrpc": "2.0",
+        "id": "bdd-binding-presentation",
+        "method": "message/send",
+        "params": {
+            "message": {
+                "role": "user",
+                "messageId": format!("bdd-message-{}", uuid::Uuid::new_v4()),
+                "parts": [{ "kind": "text", "text": "hello" }],
+                "extensions": [AGENT_IDENTITY_BINDING_URI, AGENT_IDENTITY_CREDENTIAL_URI],
+                "metadata": {
+                    AGENT_IDENTITY_BINDING_URI: { "verifiablePresentation": presentation.to_string() }
+                }
+            }
+        }
+    });
+    send_json_request_and_record(world, message, vec![]).await;
+}
+
+#[then(expr = "the identity presentation in the response carries {int} credential(s)")]
+fn response_presentation_carries_credentials(
+    world: &mut SurfaceWorld,
+    count: usize,
+) {
+    let body = crate::steps::then::get_response_body_value(world);
+    let credential = &body["result"]["metadata"][AGENT_IDENTITY_CREDENTIAL_URI];
+    let presentation = crate::steps::then::decode_json_or_jwt(&credential["verifiablePresentation"]);
+    let carried = match &presentation["verifiableCredential"] {
+        Value::Array(credentials) => credentials.len(),
+        Value::Null => 0,
+        _ => 1,
+    };
+    assert_eq!(carried, count, "the identity presentation in the response: {presentation}");
 }
 
 #[when("the caller sends a request with a presentation of a credential it issued itself whose proof has expired")]

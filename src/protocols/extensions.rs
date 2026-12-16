@@ -1420,6 +1420,21 @@ pub async fn identity_binding_from_verified(
         ..
     } = verified;
 
+    // The gateway passes these credentials on in a presentation of its own, after its own
+    // credential, which must stay within what a verifier accepts.
+    let max_passed_on = crate::identity::ssi::verifier::MAX_PRESENTATION_CREDENTIALS - 1;
+    if inbound_credentials.len() > max_passed_on {
+        warn!(
+            channel = channel_name,
+            credentials = inbound_credentials.len(),
+            "Identity binding VP carries more credentials than the gateway can pass on"
+        );
+        return Err(format!(
+            "Identity binding VP carries more than {max_passed_on} credentials, the most the gateway passes on with its own"
+        )
+        .into());
+    }
+
     if claimed_did.is_some_and(|did| did != agent_did) {
         return Err("MCP identity extension DID does not match the verified presentation holder"
             .to_string()
@@ -2600,6 +2615,69 @@ mod tests {
         let selector =
             Arc::new(crate::identity::IdentitySelector::new(&json!({ "type": "object" }), Arc::new(issuer)).unwrap());
         (selector, dir)
+    }
+
+    /// A verified binding presentation of `alpha` carrying `count` credentials.
+    fn verified_binding_with_credentials(count: usize) -> crate::identity::vc_issuer::VerifiedAgentPresentation {
+        crate::identity::vc_issuer::VerifiedAgentPresentation {
+            holder_did: "did:example:alpha".to_string(),
+            subject_id: Some("did:example:alpha".to_string()),
+            issuer_did: Some("did:example:issuer".to_string()),
+            identity_fields: std::collections::HashMap::new(),
+            raw_credentials: vec![json!({ "type": ["VerifiableCredential"] }); count],
+            domains: Vec::new(),
+            presented: crate::identity::ssi::vp_replay::Presented::new("did:example:alpha", Vec::new()),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_binding_keeps_credentials_the_gateway_can_pass_on_with_its_own() {
+        let (issuer, _dir) = crate::identity::test_helpers::test_vc_issuer().await;
+        let binding = identity_binding_from_verified(
+            verified_binding_with_credentials(15),
+            None,
+            &issuer,
+            "test",
+            None,
+            &ExpectedReceivers::Unchecked,
+            FLOW_ACCESS_POINT,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("15 credentials fit with the gateway's own: {}", error.detail))
+        .expect("a binding");
+
+        assert_eq!(
+            binding
+                .inbound_credentials
+                .len(),
+            15
+        );
+    }
+
+    #[tokio::test]
+    async fn a_binding_with_more_credentials_than_the_gateway_can_pass_on_is_refused() {
+        let (issuer, _dir) = crate::identity::test_helpers::test_vc_issuer().await;
+        let Err(error) = identity_binding_from_verified(
+            verified_binding_with_credentials(16),
+            None,
+            &issuer,
+            "test",
+            None,
+            &ExpectedReceivers::Unchecked,
+            FLOW_ACCESS_POINT,
+        )
+        .await
+        else {
+            panic!("16 credentials and the gateway's own would be 17");
+        };
+
+        assert!(
+            error
+                .detail
+                .contains("more than 15 credentials"),
+            "{}",
+            error.detail
+        );
     }
 
     #[tokio::test]
