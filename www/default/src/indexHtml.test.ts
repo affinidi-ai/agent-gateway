@@ -6,26 +6,37 @@ const page = readFileSync(join(root, 'public', 'index.html'), 'utf8');
 
 const OTHER_ORIGIN = /^(?:[a-z][a-z0-9+.-]*:)?\/\//i;
 
+/** `text` with its character references decoded, as a browser reads an attribute value. */
+function decoded(text: string): string {
+  const textarea = document.createElement('textarea');
+  textarea.innerHTML = text;
+  return textarea.value;
+}
+
 /**
  * The URLs in `html` that name another origin: an `href`, `src` or `srcset` value, quoted or
- * not, in any case and with spaces around `=`, or a CSS `url()` or `@import`.
+ * not, in any case and with spaces around `=`, or a CSS `url()` or `@import`. Character
+ * references are decoded first, as the browser does, so `https&#58;//` counts too.
  */
 function otherOriginReferences(html: string): string[] {
   const urls: string[] = [];
   const attribute = /\b(href|src|srcset)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/gi;
   for (const [, name, double, single, bare] of Array.from(html.matchAll(attribute))) {
-    const value = (double ?? single ?? bare).trim();
+    const value = decoded(double ?? single ?? bare).trim();
     if (name.toLowerCase() === 'srcset') {
       urls.push(...value.split(',').map(candidate => candidate.trim().split(/\s+/)[0]));
     } else {
       urls.push(value);
     }
   }
+  // A style attribute is decoded too, so look in both forms; a <style> element is not.
   const css = /(?:url\(\s*["']?|@import\s+["'])([^"')\s]+)/gi;
-  for (const [, url] of Array.from(html.matchAll(css))) {
-    urls.push(url);
+  for (const text of [html, decoded(html)]) {
+    for (const [, url] of Array.from(text.matchAll(css))) {
+      urls.push(url);
+    }
   }
-  return urls.filter(url => OTHER_ORIGIN.test(url));
+  return Array.from(new Set(urls)).filter(url => OTHER_ORIGIN.test(url));
 }
 
 /** Every source file under `dir`, with its path. */
@@ -52,6 +63,11 @@ describe('the dashboard page', () => {
     '<style>@import url(https://cdn.example/a.css);</style>',
     '<style>@import "//cdn.example/a.css";</style>',
     '<div style="background: url(\'https://cdn.example/a.png\')"></div>',
+    // Browsers decode character references in attribute values before they resolve the URL.
+    '<script src="https&#58;//cdn.example/a.js"></script>',
+    '<link href="&#x2F;&#x2F;cdn.example/a.css">',
+    '<img src="https&colon;//cdn.example/a.png">',
+    '<div style="background: url(&quot;https://cdn.example/a.png&quot;)"></div>',
   ])('finds the other origin in %s', html => {
     expect(otherOriginReferences(html)).toHaveLength(1);
   });
