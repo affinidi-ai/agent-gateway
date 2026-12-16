@@ -292,6 +292,13 @@ fn canonicalise(
             .hash_to_blank_nodes
             .clear();
         for blank_node in &not_labelled {
+            budget.spend(
+                budget
+                    .first_degree_cost
+                    .get(blank_node)
+                    .copied()
+                    .unwrap_or(0),
+            )?;
             let hash = hash_first_degree_quads(&mut state, blank_node);
             state
                 .hash_to_blank_nodes

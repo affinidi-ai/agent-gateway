@@ -58,4 +58,13 @@ changes:
         the work of verifying it. Such a presentation is now refused as
         misaddressed even when its signature does not verify, where it used to
         continue without a caller identity.
+    - timestamp: '2026-12-16T16:10:00Z'
+      title: Count every graph's canonicalisation before checking any signature
+      description: >-
+        The work of canonicalising a credential was counted only after the
+        presentation's own proof, and any credential before it, had been
+        verified. Every graph of a presentation and its credentials is now
+        counted against the one budget before any DID is resolved or signature
+        checked, and each first-degree hash is charged too, so a large value
+        on a blank node no other node resembles counts against the budget.
   breaking: []

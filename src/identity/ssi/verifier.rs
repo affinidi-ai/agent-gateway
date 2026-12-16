@@ -475,8 +475,7 @@ fn without_proof(document: &Value) -> Value {
 }
 
 /// Check every proof on `document` against `expected_controller`, and verify
-/// any `eddsa-jcs-2022` or `mldsa87-jcs-2024` proofs. Returns whether the
-/// document carried one.
+/// any `eddsa-jcs-2022` or `mldsa87-jcs-2024` proofs.
 ///
 /// This is the **only** place the binding decision is made, for every
 /// cryptosuite. That the proof's `verificationMethod` must be a method of the
@@ -491,10 +490,10 @@ fn without_proof(document: &Value) -> Value {
 ///   the legacy suites and whose JSON-LD loader carries this gateway's own
 ///   contexts.
 ///
-/// Returning `true` tells the caller to **skip** the `ssi` pass: `ssi` cannot
-/// parse the JCS suite and would reject the document for the wrong reason. The
-/// signature has already been checked here, and the bindings for every proof
-/// on the document were checked above regardless.
+/// A document [`carries_jcs_proofs`] skips the `ssi` pass: `ssi` cannot parse
+/// the JCS suite and would reject the document for the wrong reason. Its
+/// signature is checked here, and the bindings for every proof on the document
+/// are checked here regardless.
 ///
 /// A document that mixes a JCS suite with any other suite is refused:
 /// skipping the `ssi` pass would leave its other proofs with only their binding
@@ -506,18 +505,10 @@ async fn check_bindings_and_jcs_proofs(
     allowed: &[ProofPurpose],
     what: &str,
     did_cache: &Arc<DIDCacheClient>,
-) -> Result<bool> {
+) -> Result<()> {
+    let any_jcs = carries_jcs_proofs(document, what)?;
     let proofs = proofs_of(document, what)?;
     let unsigned = without_proof(document);
-    let is_jcs = |proof: &Value| super::di_jcs::JcsSuite::of(proof).is_some();
-    let jcs_proofs = proofs
-        .iter()
-        .filter(|proof| is_jcs(proof))
-        .count();
-    if jcs_proofs > 0 && jcs_proofs != proofs.len() {
-        anyhow::bail!("{what} mixes {JCS_CRYPTOSUITES} proofs with other cryptosuites");
-    }
-    let mut any_jcs = false;
 
     for proof in &proofs {
         let controller = proof_controller(proof).with_context(|| format!("{} proof binding failed", what))?;
@@ -534,8 +525,7 @@ async fn check_bindings_and_jcs_proofs(
             );
         }
 
-        if is_jcs(proof) {
-            any_jcs = true;
+        if any_jcs {
             ensure_jcs_proof_purpose(proof, allowed, role, what)?;
             super::di_jcs::verify_jcs_proof(&unsigned, proof, did_cache.clone())
                 .await
@@ -543,7 +533,24 @@ async fn check_bindings_and_jcs_proofs(
         }
     }
 
-    Ok(any_jcs)
+    Ok(())
+}
+
+/// Whether `document`'s proofs are of a JCS suite, which `ssi` does not verify, refusing a document
+/// that mixes a JCS suite with any other suite.
+fn carries_jcs_proofs(
+    document: &Value,
+    what: &str,
+) -> Result<bool> {
+    let proofs = proofs_of(document, what)?;
+    let jcs_proofs = proofs
+        .iter()
+        .filter(|proof| super::di_jcs::JcsSuite::of(proof).is_some())
+        .count();
+    if jcs_proofs > 0 && jcs_proofs != proofs.len() {
+        anyhow::bail!("{what} mixes {JCS_CRYPTOSUITES} proofs with other cryptosuites");
+    }
+    Ok(jcs_proofs > 0)
 }
 
 /// Refuses, and counts, a JCS proof that declares a purpose outside `allowed`; that
@@ -1110,22 +1117,11 @@ impl LocalVerifier {
         let params = VerificationParameters::from_resolver(vm_resolver).with_json_ld_loader(env.json_ld_loader);
         let mut canonicalisation_budget = CANONICALISATION_BUDGET;
 
-        // The VP's bindings are checked on raw JSON, and a JCS holder proof is
-        // verified there too. Only when it carries none is the `ssi` pass run —
-        // and the typed parse that pass needs is deferred until then, because
-        // `ssi` cannot deserialize a JCS proof and would fail on the shape
-        // rather than on the signature.
-        let vp_has_jcs = check_bindings_and_jcs_proofs(
-            presentation,
-            &holder_did,
-            "holder",
-            VP_PROOF_PURPOSES,
-            "VP",
-            &self.did_cache,
-        )
-        .await?;
-
-        if !vp_has_jcs {
+        // Every graph `ssi` will canonicalise, the presentation's and each credential's, is
+        // checked against one budget before any DID is resolved or signature checked.
+        let vp_for_ssi = if carries_jcs_proofs(presentation, "VP")? {
+            None
+        } else {
             // Credentials are parsed as raw values, not as `AnyDataIntegrity`.
             // During the migration a presentation legitimately mixes suites —
             // VTA-signed JCS credentials inside a gateway-signed RDFC
@@ -1145,18 +1141,45 @@ impl LocalVerifier {
                 vcs.len()
             );
             ensure_canonicalisation_is_bounded(&vp, &params, "VP", &mut canonicalisation_budget).await?;
+            Some(vp)
+        };
+        let mut vcs_for_ssi = Vec::with_capacity(vcs.len());
+        for (i, vc_json) in vcs.iter().enumerate() {
+            let what = format!("VC[{i}]");
+            if carries_jcs_proofs(vc_json, &what)? {
+                vcs_for_ssi.push(None);
+                continue;
+            }
+            let vc: AnyDataIntegrity<JsonCredential> = serde_json::from_value((*vc_json).clone())
+                .with_context(|| format!("{} is not a Data Integrity credential", what))?;
+            ensure_canonicalisation_is_bounded(&vc, &params, &what, &mut canonicalisation_budget).await?;
+            vcs_for_ssi.push(Some(vc));
+        }
+
+        // The VP's bindings are checked on raw JSON, and a JCS holder proof is
+        // verified there too. Only when it carries none is the `ssi` pass run,
+        // on the presentation typed above, because `ssi` cannot deserialize a
+        // JCS proof and would fail on the shape rather than on the signature.
+        check_bindings_and_jcs_proofs(presentation, &holder_did, "holder", VP_PROOF_PURPOSES, "VP", &self.did_cache)
+            .await?;
+
+        if let Some(vp) = &vp_for_ssi {
             ensure_verified(vp.verify(&params).await, "VP")?;
             ensure_proof_purpose(&vp.proofs, VP_PROOF_PURPOSES, &params.resolver, &cached, refreshed, "VP", "vp")
                 .await?;
         }
 
         let mut credentials = Vec::with_capacity(vcs.len());
-        for (i, vc_json) in vcs.iter().enumerate() {
+        for ((i, vc_json), vc_for_ssi) in vcs
+            .iter()
+            .enumerate()
+            .zip(&vcs_for_ssi)
+        {
             let what = format!("VC[{}]", i);
             let vc_result =
                 verify_vc_fields(vc_json, &holder_did).with_context(|| format!("{} validation failed", what))?;
 
-            let vc_has_jcs = check_bindings_and_jcs_proofs(
+            check_bindings_and_jcs_proofs(
                 vc_json,
                 &vc_result.issuer_did,
                 "issuer",
@@ -1166,10 +1189,7 @@ impl LocalVerifier {
             )
             .await?;
 
-            if !vc_has_jcs {
-                let vc: AnyDataIntegrity<JsonCredential> = serde_json::from_value((*vc_json).clone())
-                    .with_context(|| format!("{} is not a Data Integrity credential", what))?;
-                ensure_canonicalisation_is_bounded(&vc, &params, &what, &mut canonicalisation_budget).await?;
+            if let Some(vc) = vc_for_ssi {
                 ensure_verified(vc.verify(&params).await, &what)?;
                 ensure_proof_purpose(&vc.proofs, VC_PROOF_PURPOSES, &params.resolver, &cached, refreshed, &what, "vc")
                     .await?;
@@ -2744,6 +2764,21 @@ mod tests {
         assert!(refusal.contains("more work to canonicalise than the gateway allows"), "{refusal}");
     }
 
+    #[tokio::test]
+    async fn canonicalisation_bound_counts_hashing_a_large_node_that_stands_alone() {
+        let (mut vp, _) = mint_vp().await;
+        vp["https://vocab.example/node"] = json!({ "https://vocab.example/text": "a".repeat(200_000) });
+        assert_eq!(bound_refusal(&vp).await, None, "one proof hashes the node once");
+        let proof = first_proof_mut(&mut vp).clone();
+        vp["proof"] = json!([proof.clone(), proof.clone(), proof.clone(), proof]);
+
+        let refusal = bound_refusal(&vp)
+            .await
+            .expect("four proofs hash 200 KB four times, more than the budget allows");
+
+        assert!(refusal.contains("more work to canonicalise than the gateway allows"), "{refusal}");
+    }
+
     /// A delegation credential the gateway issues for `provider` with `scopes`, unsigned.
     async fn delegation_credential(
         provider: &str,
@@ -3049,6 +3084,33 @@ mod tests {
         verify(&f, &vp)
             .await
             .expect("JCS needs no JSON-LD expansion, so the custom context is irrelevant");
+    }
+
+    #[tokio::test]
+    async fn refuses_a_credential_too_costly_to_canonicalise_before_checking_a_jcs_holder_proof() {
+        let f = fixture().await;
+        let (holder_key, holder_did, holder_vm) = did_key_identity();
+        let (signed, _) = mint_vp().await;
+        let mut credential = match &signed["verifiableCredential"] {
+            Value::Array(credentials) => credentials[0].clone(),
+            credential => credential.clone(),
+        };
+        credential["https://vocab.example/nodes"] = indistinguishable_blank_nodes(8);
+        let unsigned_vp = json!({
+            "@context": ["https://www.w3.org/ns/credentials/v2"],
+            "type": ["VerifiablePresentation"],
+            "holder": holder_did,
+            "verifiableCredential": [credential],
+            "id": "urn:uuid:7a7a0000-0000-4000-8000-000000000003",
+        });
+        let mut vp = sign_jcs(unsigned_vp, &holder_key, &holder_did, &holder_vm, "authentication").await;
+        vp["proof"]["proofValue"] = json!("z1111111111111111111111111111111111111111111111111111111111111111");
+
+        let Err(refusal) = verify(&f, &vp).await else {
+            panic!("a credential too costly to canonicalise is refused");
+        };
+
+        assert!(refusal.contains("VC[0] would take more work to canonicalise than the gateway allows"), "{refusal}");
     }
 
     /// The gateway's own invariant — a proof key must belong to the issuer —
