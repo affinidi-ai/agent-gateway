@@ -599,10 +599,9 @@ A Transit Point with its own `trust_recorder` writes its managed agent's records
 background on every request except a discovery read, without waiting, so the agent is
 recognised once those records exist, which may be after its first call. It writes before the
 Trust Check and policy, so a call policy refuses is recorded too. A record the operator removes
-is written again by the next call through any Transit Point that records the same agent in that
-registry; one made inactive is written again only if the registry accepts the create, and a
-registry that answers with a conflict leaves it inactive. To turn recognition off, remove that
-recorder entry as well. See [Transit Point Trust Recorder](SOURCE_AUTH.md#transit-point-trust-recorder).
+is written again, and one made inactive is updated, by a call through any Transit Point that
+records the same agent in that registry, within five minutes of the gateway last seeing the
+record. To turn recognition off, remove that recorder entry as well. See [Transit Point Trust Recorder](SOURCE_AUTH.md#transit-point-trust-recorder).
 
 Managed-agent elements run on A2A, AP2, MCP and HTTP Transit Points, including `fabric://`
 ones, and not on discovery reads. Each query is a `trust_check` record with `leg`

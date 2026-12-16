@@ -2924,6 +2924,13 @@ The only writer of agent-in-trust-registry records
 on the response leg and on discovery, and is idempotent. The surface's Trust Recorder
 (`access_point.trust_recorder`) records only the Managed Agent's response DID.
 
+The recorder writes a record only when its trust registry does not hold it. The gateway
+remembers in memory, for five minutes, each record a registry was seen to hold, by the SHA-256
+of the registry and every field of the record, and sends nothing for it in that time. After
+that the next response asks the registry with a TRQP query: a record held as the recorder would
+write it is remembered again, one under the same key with another flag, type or context is
+updated, and a missing one is created. A failed write is tried again on the next response.
+
 ### Transit Point Trust Recorder
 
 A Transit Point's own `trust_recorder` has the same entries, cap and save rules as the
@@ -2935,10 +2942,9 @@ with no managed agent DID writes nothing. Because the request does not wait, the
 Point's Trust Check can ask about the agent before its first records exist, so a policy that
 requires recognition can refuse the agent's first call. It writes before the Trust Check and
 policy, so a call policy refuses is recorded too. A record the operator removes is written
-again by the next call through any Transit Point that records the same agent in that registry;
-one made inactive is written again only if the registry accepts the create, and a registry that
-answers with a conflict leaves it inactive. To turn recognition off, remove that recorder entry
-as well. The recorder writes whatever the trust registry lets this gateway write, so the
+again, and one made inactive is updated, by a call through any Transit Point that records the
+same agent in that registry, within five minutes of the gateway last seeing the record. To turn
+recognition off, remove that recorder entry as well. The recorder writes whatever the trust registry lets this gateway write, so the
 registry, not the gateway, decides which records an operator's recorder can create; see
 [_Self recognition check_](POLICY.md#self-recognition-check) for what recognition does and does
 not prove. In the Surface Builder it is the Trust Recorder on the Managed Agent → Transit Point
