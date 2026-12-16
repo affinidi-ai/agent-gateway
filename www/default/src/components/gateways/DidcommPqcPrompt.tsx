@@ -15,7 +15,7 @@ interface DidcommPqcPromptProps {
 
 interface ConnectionPointUpgrade {
   connection_point_id: string;
-  outcome?: 'unchanged' | 'upgraded' | null;
+  outcome?: 'unchanged' | 'upgraded' | 'unsupported' | null;
   error?: string | null;
   restart_error?: string | null;
   publish_error?: string | null;
@@ -74,6 +74,7 @@ export const DidcommPqcPrompt: React.FC<DidcommPqcPromptProps> = ({
         return;
       }
       const failed = body.connection_points.filter(cp => cp.error);
+      const skipped = body.connection_points.filter(cp => cp.outcome === 'unsupported');
       const notRestarted = body.connection_points.filter(cp => cp.restart_error);
       const notPublished = body.connection_points.filter(cp => cp.publish_error);
       const graceUnrecorded = body.connection_points.filter(cp => cp.grace_error);
@@ -84,7 +85,7 @@ export const DidcommPqcPrompt: React.FC<DidcommPqcPromptProps> = ({
             ...failed.map(cp => `${cp.connection_point_id}: ${cp.error}`),
             ...notPublished.map(
               cp =>
-                `${cp.connection_point_id}: the DID log has the ML-KEM keys, but not every copy peers read was updated (${cp.publish_error}). Publish the new DID version by hand.`
+                `${cp.connection_point_id}: the DID log has the ML-KEM keys, but not every copy peers read was updated (${cp.publish_error}). Send the update again (POST /v1/gateways/${gateway.id}/didcomm/ml-kem) to republish them.`
             ),
             ...graceUnrecorded.map(
               cp =>
@@ -97,12 +98,13 @@ export const DidcommPqcPrompt: React.FC<DidcommPqcPromptProps> = ({
           ].join('; ')
         );
       } else {
-        showToast(
-          'success',
-          body.peer_cache_seconds
-            ? `DIDComm keys updated. Peers see them once their caches refresh, within ${formatPeerWait(body.peer_cache_seconds)}.`
-            : 'DIDComm keys updated. Peers see them once their caches refresh.'
-        );
+        const updated = body.peer_cache_seconds
+          ? `DIDComm keys updated. Peers see them once their caches refresh, within ${formatPeerWait(body.peer_cache_seconds)}.`
+          : 'DIDComm keys updated. Peers see them once their caches refresh.';
+        const note = skipped.length
+          ? ` Skipped ${skipped.map(cp => cp.connection_point_id).join(', ')}: ML-KEM is not yet supported for did:peer and did:key connection points.`
+          : '';
+        showToast('success', updated + note);
       }
       setConfirming(false);
       await onUpgraded();

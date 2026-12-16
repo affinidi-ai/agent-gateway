@@ -631,7 +631,8 @@ follow-up (grace start, only if none is recorded, DID cache drop, listener resta
 update runs to its end even when the client disconnects. A did:webvh whose new log version
 was appended but whose did:web form or DID log storage could not be updated is reported in
 `publish_error`: the outcome is still `upgraded`, and peers reading the did:web form or the log
-storage see classical keys until they are refreshed. Sending the request again republishes those
+storage see classical keys until they are refreshed. Sending the update again (the same
+`POST /v1/gateways/{id}/didcomm/ml-kem`) republishes those
 copies from the log (the did:web form when it does not publish ML-KEM-1024, the log storage when it
 holds fewer entries than the log) and answers `unchanged` with a `publish_error` while one still
 cannot be written. If the downgrade grace start could not be saved, `grace_error` says so: peers
@@ -646,8 +647,8 @@ reads each point's `error`.
 
 ML-KEM is not yet supported for did:peer and did:key connection points; connecting with a
 did:webvh domain is the way to get it today. A gateway with only those answers `422`. On a gateway
-with other connection points they are listed in the result with an `error` saying so, and do not
-make the request fail.
+with other connection points they are listed in the result with the outcome `unsupported` and no
+`error`, and do not make the request fail; the dashboard shows a note for them, not an error.
 
 `GET /v1/gateways` and `GET /v1/gateways/{id}` carry `didcomm_key_agreement` on a remote
 gateway with connection points: `classical` while any of them can still move,

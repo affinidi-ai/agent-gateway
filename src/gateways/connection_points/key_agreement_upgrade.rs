@@ -48,6 +48,8 @@ pub enum Upgrade {
     /// The document already published an ML-KEM-1024 key.
     Unchanged,
     Upgraded,
+    /// A `did:peer` or `did:key` connection point, for which ML-KEM is not yet supported.
+    Unsupported,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -180,7 +182,7 @@ pub struct ConnectionPointUpgrade {
     pub restart_error: Option<String>,
     /// Why the new DID version did not reach every place peers read it after an upgrade: the
     /// DID log is updated, but the did:web form or the DID log storage is not, so it stays
-    /// classical there until it is published by hand.
+    /// classical there until the update is sent again.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub publish_error: Option<String>,
     /// Why the start of the downgrade grace was not recorded after an upgrade: peers whose caches
@@ -231,6 +233,7 @@ fn needs_follow_up(
     match outcome {
         Upgrade::Upgraded => true,
         Upgrade::Unchanged => listener_has_ml_kem == Some(false),
+        Upgrade::Unsupported => false,
     }
 }
 
@@ -246,12 +249,14 @@ fn failure_message(error: &UpgradeError) -> String {
 /// for each one upgraded, or already upgraded but with a listener that holds no ML-KEM keys,
 /// starts its DIDComm downgrade grace (once), drops its DID from this gateway's resolver cache
 /// and restarts its listener so it loads the keys. Returns one result per connection point, those
-/// that cannot carry ML-KEM keys with an `error`; `None` when none can.
+/// that cannot carry ML-KEM keys as `unsupported`; `None` when none can. `envelopes` records the
+/// grace starts.
 pub async fn upgrade_connection_points(
     connection_points: &[GatewayConnectionPoint],
     storage_path: &Path,
     log_storage: Option<&std::sync::Arc<dyn crate::storage::DidLogStorage>>,
     listener_manager: Option<&super::ws_listener::ConnectionPointListenerManager>,
+    envelopes: Option<&crate::gateways::peer_envelope::PeerEnvelopeStore>,
 ) -> Option<Vec<ConnectionPointUpgrade>> {
     if connection_points
         .iter()
@@ -267,9 +272,9 @@ pub async fn upgrade_connection_points(
         if cannot_carry_ml_kem(point) {
             results.push(ConnectionPointUpgrade {
                 connection_point_id: point.id.clone(),
-                error: Some(failure_message(&UpgradeError::NeedsWebvhDomain(did.clone()))),
+                error: None,
                 did,
-                outcome: None,
+                outcome: Some(Upgrade::Unsupported),
                 restart_error: None,
                 publish_error: None,
                 grace_error: None,
@@ -283,22 +288,26 @@ pub async fn upgrade_connection_points(
         };
         let mut restart_error = None;
         let mut grace_error = None;
-        let listener_has_ml_kem = match listener_manager {
-            Some(manager) => manager
-                .get_listener(&point.id)
-                .await
-                .map(|listener| {
-                    listener
-                        .client
-                        .ml_kem_identity()
-                        .is_some()
-                }),
+        let listener = match listener_manager {
+            Some(manager) => {
+                manager
+                    .get_listener(&point.id)
+                    .await
+            }
             None => None,
         };
+        let listener_has_ml_kem = listener
+            .as_ref()
+            .map(|listener| {
+                listener
+                    .client
+                    .ml_kem_identity()
+                    .is_some()
+            });
         if let Ok(outcome) = &result
             && needs_follow_up(*outcome, listener_has_ml_kem)
         {
-            if let Some(store) = crate::gateways::peer_envelope::global()
+            if let Some(store) = envelopes
                 && (*outcome == Upgrade::Upgraded || !store.has_keys_added(&did))
                 && let Err(e) = store
                     .ml_kem_keys_added(&did, chrono::Utc::now())
@@ -311,9 +320,9 @@ pub async fn upgrade_connection_points(
                 resolver.remove(&did).await;
             }
             if let Some(manager) = listener_manager
-                && listener_has_ml_kem.is_some()
+                && let Some(listener) = &listener
                 && let Err(e) = manager
-                    .restart_listener(&point.id, LISTENER_RESTART_TIMEOUT)
+                    .restart_listener_if_current(&point.id, &listener.instance_id, LISTENER_RESTART_TIMEOUT)
                     .await
             {
                 tracing::warn!("Connection point {} uses its ML-KEM keys after its next restart: {e}", point.id);
@@ -742,7 +751,7 @@ mod tests {
         assert_eq!(posture(&point, storage.path()).await, KeyAgreementPosture::NeedsWebvhDomain);
         assert!(matches!(add_ml_kem_keys(&point, storage.path(), None).await, Err(UpgradeError::NeedsWebvhDomain(_))));
         assert!(
-            upgrade_connection_points(std::slice::from_ref(&point), storage.path(), None, None)
+            upgrade_connection_points(std::slice::from_ref(&point), storage.path(), None, None, None)
                 .await
                 .is_none()
         );
@@ -755,7 +764,7 @@ mod tests {
         let peer = connection_point("peer-1", "did:peer:2.peer", ConnectionPointDidMethod::Peer);
         let broken = connection_point("broken-1", "did:web:example.com:broken", ConnectionPointDidMethod::Web);
 
-        let results = upgrade_connection_points(&[web.clone(), peer, broken], storage.path(), None, None)
+        let results = upgrade_connection_points(&[web.clone(), peer, broken], storage.path(), None, None, None)
             .await
             .unwrap();
 
@@ -763,15 +772,8 @@ mod tests {
         assert_eq!(results[0].connection_point_id, web.id);
         assert_eq!(results[0].outcome, Some(Upgrade::Upgraded));
         assert_eq!(results[1].connection_point_id, "peer-1");
-        assert!(results[1].outcome.is_none());
-        assert_eq!(results[1].error, Some(UpgradeError::NeedsWebvhDomain("did:peer:2.peer".to_string()).to_string()));
-        assert!(
-            results[1]
-                .error
-                .as_deref()
-                .unwrap()
-                .contains("ML-KEM is not yet supported")
-        );
+        assert_eq!(results[1].outcome, Some(Upgrade::Unsupported));
+        assert!(results[1].error.is_none());
         assert_eq!(results[2].connection_point_id, "broken-1");
         assert!(results[2].outcome.is_none());
         assert_eq!(results[2].error.as_deref(), Some("the ML-KEM keys could not be added"));
@@ -825,6 +827,7 @@ mod tests {
         assert!(needs_follow_up(Upgrade::Unchanged, Some(false)));
         assert!(!needs_follow_up(Upgrade::Unchanged, Some(true)));
         assert!(!needs_follow_up(Upgrade::Unchanged, None));
+        assert!(!needs_follow_up(Upgrade::Unsupported, Some(false)));
     }
 
     #[tokio::test]
@@ -847,9 +850,10 @@ mod tests {
             .register_test_listener(test_listener("running").await)
             .await;
 
-        let results = upgrade_connection_points(std::slice::from_ref(&point), storage.path(), None, Some(&manager))
-            .await
-            .unwrap();
+        let results =
+            upgrade_connection_points(std::slice::from_ref(&point), storage.path(), None, Some(&manager), None)
+                .await
+                .unwrap();
 
         assert_eq!(results[0].outcome, Some(Upgrade::Upgraded));
         assert!(results[0].error.is_none());
@@ -859,6 +863,84 @@ mod tests {
                 .as_deref(),
             Some("the listener did not restart")
         );
+    }
+
+    async fn grace_store(dir: &Path) -> crate::gateways::peer_envelope::PeerEnvelopeStore {
+        crate::gateways::peer_envelope::PeerEnvelopeStore::new(dir.to_path_buf(), false)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_retry_keeps_the_downgrade_grace_start_of_the_first_update() {
+        use crate::gateways::test_helpers::{test_listener, test_listener_manager};
+
+        let storage = tempfile::tempdir().unwrap();
+        let (did, _, _) = generate_connection_point_identity_web(
+            "cp-1",
+            "example.com",
+            storage.path(),
+            "https://mediator.example.com",
+        )
+        .await
+        .unwrap();
+        let point = connection_point("cp-1", &did, ConnectionPointDidMethod::Web);
+        let grace_dir = tempfile::tempdir().unwrap();
+        let store = grace_store(grace_dir.path()).await;
+
+        let first = upgrade_connection_points(std::slice::from_ref(&point), storage.path(), None, None, Some(&store))
+            .await
+            .unwrap();
+        assert_eq!(first[0].outcome, Some(Upgrade::Upgraded));
+        assert!(first[0].grace_error.is_none());
+        let started = store
+            .keys_added_at(&did)
+            .expect("the grace start is recorded");
+
+        let root = tempfile::tempdir().unwrap();
+        let (manager, _issuer_dir) = test_listener_manager(root.path()).await;
+        manager
+            .register_test_listener(test_listener("running").await)
+            .await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let retry =
+            upgrade_connection_points(std::slice::from_ref(&point), storage.path(), None, Some(&manager), Some(&store))
+                .await
+                .unwrap();
+
+        assert_eq!(retry[0].outcome, Some(Upgrade::Unchanged));
+        assert!(retry[0].grace_error.is_none());
+        assert_eq!(store.keys_added_at(&did), Some(started));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_downgrade_grace_start_that_cannot_be_saved_is_reported_with_the_upgrade() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let storage = tempfile::tempdir().unwrap();
+        let point = web_connection_point(storage.path()).await;
+        let grace_dir = tempfile::tempdir().unwrap();
+        let store = grace_store(grace_dir.path()).await;
+        let records = grace_dir
+            .path()
+            .join("ml_kem_keys_added");
+        std::fs::set_permissions(&records, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let results =
+            upgrade_connection_points(std::slice::from_ref(&point), storage.path(), None, None, Some(&store)).await;
+
+        std::fs::set_permissions(&records, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let results = results.unwrap();
+        assert_eq!(results[0].outcome, Some(Upgrade::Upgraded));
+        assert!(results[0].error.is_none());
+        assert_eq!(
+            results[0]
+                .grace_error
+                .as_deref(),
+            Some("the downgrade grace start was not recorded")
+        );
+        assert!(!store.has_keys_added(&point.connection_point_did));
     }
 
     #[test]
@@ -962,7 +1044,7 @@ mod tests {
             .await
             .unwrap();
 
-        let results = upgrade_connection_points(std::slice::from_ref(&point), storage.path(), None, None)
+        let results = upgrade_connection_points(std::slice::from_ref(&point), storage.path(), None, None, None)
             .await
             .unwrap();
 
@@ -1009,7 +1091,7 @@ mod tests {
         tokio::fs::create_dir(&did_json)
             .await
             .unwrap();
-        let first = upgrade_connection_points(std::slice::from_ref(&point), storage.path(), None, None)
+        let first = upgrade_connection_points(std::slice::from_ref(&point), storage.path(), None, None, None)
             .await
             .unwrap();
         assert_eq!(first[0].outcome, Some(Upgrade::Upgraded));
@@ -1020,7 +1102,7 @@ mod tests {
             Some("the did:web form was not refreshed")
         );
 
-        let still_blocked = upgrade_connection_points(std::slice::from_ref(&point), storage.path(), None, None)
+        let still_blocked = upgrade_connection_points(std::slice::from_ref(&point), storage.path(), None, None, None)
             .await
             .unwrap();
         assert_eq!(still_blocked[0].outcome, Some(Upgrade::Unchanged));
@@ -1034,7 +1116,7 @@ mod tests {
         tokio::fs::remove_dir(&did_json)
             .await
             .unwrap();
-        let retry = upgrade_connection_points(std::slice::from_ref(&point), storage.path(), None, None)
+        let retry = upgrade_connection_points(std::slice::from_ref(&point), storage.path(), None, None, None)
             .await
             .unwrap();
 

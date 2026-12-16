@@ -285,11 +285,42 @@ describe('DidcommPqcPrompt', () => {
       expect(toast).toHaveBeenCalledWith(
         'error',
         expect.stringMatching(
-          /cp-1: .*not every copy.*\(the did:web form was not refreshed\)\. Publish the new DID version by hand/
+          /cp-1: .*not every copy.*\(the did:web form was not refreshed\)\. Send the update again \(POST \/v1\/gateways\/[^/]+\/didcomm\/ml-kem\) to republish them/
         )
       )
     );
     expect(toast).not.toHaveBeenCalledWith('success', expect.anything());
+  });
+
+  it('shows success, with a note, when a did:peer point was skipped beside an upgraded one', async () => {
+    mockFetch.mockReturnValue(
+      answer(200, {
+        connection_points: [
+          { connection_point_id: 'cp-1', outcome: 'upgraded' },
+          { connection_point_id: 'cp-2', outcome: 'unsupported' },
+        ],
+      })
+    );
+    render(
+      <DidcommPqcPrompt
+        gateway={{ id: 'gw-1', didcomm_key_agreement: 'classical' }}
+        canEdit
+        onUpgraded={jest.fn()}
+      />
+    );
+
+    await userEvent.click(screen.getByTestId('gateway-didcomm-pqc-gw-1'));
+    await userEvent.click(screen.getByTestId('gateway-didcomm-pqc-confirm-gw-1'));
+
+    await waitFor(() =>
+      expect(toast).toHaveBeenCalledWith(
+        'success',
+        expect.stringMatching(
+          /DIDComm keys updated\..* Skipped cp-2: ML-KEM is not yet supported for did:peer and did:key connection points\./
+        )
+      )
+    );
+    expect(toast).not.toHaveBeenCalledWith('error', expect.anything());
   });
 
   it('shows the refusal and keeps the confirmation open', async () => {

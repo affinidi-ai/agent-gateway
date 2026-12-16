@@ -4337,11 +4337,13 @@ pub async fn add_gateway_ml_kem_keys<S: GatewayStore>(
     );
 
     let results = tokio::spawn(async move {
+        let envelopes = crate::gateways::peer_envelope::global();
         crate::gateways::connection_points::key_agreement_upgrade::upgrade_connection_points(
             &connection_points,
             &storage_path,
             log_storage.as_ref(),
             listener_manager.as_deref(),
+            envelopes.as_deref(),
         )
         .await
     })

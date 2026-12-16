@@ -3908,8 +3908,10 @@ The **Remote** tab of a remote gateway starts with the **Issuer DIDs** card
   (the shared `PqcRotatePrompt`, `gateway-didcomm-pqc-<id>`), which opens an inline confirmation
   naming the peer cache delays, a day or longer for a gateway that caches DID documents longer (`-confirm-text-`, `-confirm-`, `-cancel-<id>`) and posts to
   `POST /v1/gateways/{id}/didcomm/ml-kem`; per-connection-point `error`s, `restart_error`s,
-  `publish_error`s (a did:webvh log updated but its did:web form or log storage not) and
-  `grace_error`s, each a short fixed message, are toasted, then the list reloads. A `409` or
+  `publish_error`s (a did:webvh log updated but its did:web form or log storage not; the toast says
+  to send the update again) and `grace_error`s, each a short fixed message, are toasted, then the
+  list reloads. A point with the outcome `unsupported` (did:peer or did:key) is no failure: the
+  success toast gets a note naming the skipped points. A `409` or
   `500` answer carries the same body, so its per-point errors are toasted too. The success toast
   says how long peers may take to see the keys, from the returned `peer_cache_seconds` (hours, or
   days from 48 hours). `needs_webvh_domain` shows a warning line instead

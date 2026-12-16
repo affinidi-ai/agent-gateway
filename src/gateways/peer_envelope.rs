@@ -338,13 +338,22 @@ impl PeerEnvelopeStore {
             .await
     }
 
+    /// When `did` started publishing ML-KEM keys, if recorded.
+    pub fn keys_added_at(
+        &self,
+        did: &str,
+    ) -> Option<DateTime<Utc>> {
+        self.keys_added
+            .get_cached(&keys_added_id(did))
+            .map(|added| added.added_at)
+    }
+
     /// Whether `did`'s start of publishing ML-KEM keys is recorded.
     pub fn has_keys_added(
         &self,
         did: &str,
     ) -> bool {
-        self.keys_added
-            .get_cached(&keys_added_id(did))
+        self.keys_added_at(did)
             .is_some()
     }
 
