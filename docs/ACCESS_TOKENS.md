@@ -242,7 +242,7 @@ already `"off"`; it may choose any other level. See
 | `/v1/policy-assignments` | Yes | No |
 | JWT verification strategies, Secrets, Certificates, Credential Providers, STS clients, Mediators, Authorities, Issuers, Trust Registries, Surface Templates | Yes | No, `403` on update and delete, issuer trust-registry registration retry, and trust registry reconnect and access check |
 | API keys of a global Agent Surface | List and read | No, `403` on create, revoke, rotate, and delete |
-| Appliance-wide Gateway records (peer gateways) | Yes | No, `403` on update, exposure, policy, delete, issuer, and `POST /v1/gateways/{id}/approve` |
+| Appliance-wide Gateway records (peer gateways) | Yes | No, `403` on update, exposure, policy, delete, issuer, `POST /v1/gateways/{id}/approve`, and `POST /v1/gateways/{id}/didcomm/ml-kem` |
 | Integrations, their endpoints and event sets (`/v1/integrations`) | No, `403` | No, `403`; integrations describe the whole appliance, so a tenant or resource-scoped PAT can neither read nor change them, and none can be given a tenant owner |
 | Connection Points of an appliance-wide Gateway | List, read, metrics and messages | No, `403` on create, update, delete, exposed surfaces, use, reconnect, and marking or deleting messages. Connection Points are created only on the appliance's own Gateway, which is appliance-wide, so a tenant PAT cannot create Connection Points |
 
