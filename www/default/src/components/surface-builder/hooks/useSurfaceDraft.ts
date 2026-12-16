@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { AgentSurface } from '../../../api';
 import { setNavGuard } from '../../../utils/navGuard';
 import {
+  changesDraft,
   deleteDraft as removeStoredDraft,
   readDraft,
   savedSurfaceFingerprint,
@@ -55,7 +56,10 @@ export interface UseSurfaceDraftResult {
   changedSinceStart: boolean;
   /** Fingerprint of the saved surface the kept draft started on; null without one. */
   startedOn: () => string | null;
-  /** False when the changes are not kept (refused by the browser, or `holdBack`), so leaving loses them. */
+  /**
+   * False when the changes are not kept (refused by the browser, `holdBack`, or the draft
+   * replaced by another tab), so leaving loses them.
+   */
   kept: boolean;
   /** True while a draft of the surface is kept in this browser. */
   hasDraft: boolean;
@@ -77,6 +81,10 @@ export interface UseSurfaceDraftResult {
  *
  * When the browser refuses the draft, or while `holdBack` is set, `kept` is false: closing the tab
  * asks first, and a sidebar link goes to `onLeaveUnkept`, as the changes are kept nowhere else.
+ *
+ * Tabs of one browser share the draft of a surface. When another tab writes or deletes it, this
+ * tab's changes are no longer what it holds, so `kept` is false until this tab's next change is
+ * kept, and this tab no longer deletes the draft when its own changes are undone.
  */
 export function useSurfaceDraft(options: UseSurfaceDraftOptions): UseSurfaceDraftResult {
   const { owner, surfaceId, saved, loading, busy, signature } = options;
@@ -106,6 +114,12 @@ export function useSurfaceDraft(options: UseSurfaceDraftOptions): UseSurfaceDraf
   } | null>(null);
   const [writeFailed, setWriteFailed] = useState(false);
   const [storedFor, setStoredFor] = useState<string | null>(null);
+  const replacedRef = useRef(false);
+  const [replaced, setReplacedState] = useState(false);
+  const setReplaced = useCallback((value: boolean) => {
+    replacedRef.current = value;
+    setReplacedState(value);
+  }, []);
 
   const forget = useCallback(() => {
     keptSignatureRef.current = null;
@@ -113,7 +127,8 @@ export function useSurfaceDraft(options: UseSurfaceDraftOptions): UseSurfaceDraf
     setRestoredFrom(null);
     setWriteFailed(false);
     setStoredFor(null);
-  }, []);
+    setReplaced(false);
+  }, [setReplaced]);
 
   // Once per surface, when a new one opens or after a saved one first loads: put back its draft.
   useEffect(() => {
@@ -163,7 +178,7 @@ export function useSurfaceDraft(options: UseSurfaceDraftOptions): UseSurfaceDraf
     }
     const stored = keptSignatureRef.current !== null;
     if (!current.hasChanges() && !(isNew && stored)) {
-      if (stored && owner !== null) removeStoredDraft(owner, surfaceId);
+      if (stored && owner !== null && !replacedRef.current) removeStoredDraft(owner, surfaceId);
       forget();
       return;
     }
@@ -182,13 +197,28 @@ export function useSurfaceDraft(options: UseSurfaceDraftOptions): UseSurfaceDraf
       keptAt: new Date().toISOString(),
     });
     // A refused write leaves the earlier draft stored, so it is still removed once clean.
-    if (written) keptSignatureRef.current = signature;
+    if (written) {
+      keptSignatureRef.current = signature;
+      setReplaced(false);
+    }
     setWriteFailed(!written);
     setStoredFor(written ? surfaceId : null);
     if (written) current.onKept?.();
-  }, [isNew, owner, surfaceId, signature, loading, busy, settled, holdBack, forget]);
+  }, [isNew, owner, surfaceId, signature, loading, busy, settled, holdBack, forget, setReplaced]);
 
-  const kept = owner !== null && !writeFailed && !holdBack;
+  // Another tab wrote or deleted this surface's draft. This tab does not write again until its
+  // next change: two tabs answering each other's writes would never stop.
+  useEffect(() => {
+    if (owner === null || !surfaceId) return;
+    const handler = (event: StorageEvent) => {
+      if (activeForRef.current !== surfaceId || !changesDraft(event, owner, surfaceId)) return;
+      setReplaced(true);
+    };
+    window.addEventListener('storage', handler);
+    return () => window.removeEventListener('storage', handler);
+  }, [owner, surfaceId, setReplaced]);
+
+  const kept = owner !== null && !writeFailed && !holdBack && !replaced;
 
   // Changes kept nowhere: closing the tab asks first, as before drafts, and a sidebar link asks
   // the page.

@@ -155,6 +155,12 @@ const isDirty = () => {
   return ev.defaultPrevented;
 };
 
+/** What the browser sends this tab when another tab writes `key`, or deletes it (`null`). */
+const fromAnotherTab = (key: string, newValue: string | null) =>
+  act(() => {
+    window.dispatchEvent(new StorageEvent('storage', { key, newValue, storageArea: localStorage }));
+  });
+
 const renderPage = () =>
   render(
     <MemoryRouter initialEntries={['/surfaces/new?protocol=a2a']}>
@@ -755,6 +761,64 @@ describe('AddSurfacePage drafts', () => {
 
     expect(screen.queryByLabelText('Description')).toBeNull();
     expect(listDrafts('user-2')).toEqual([]);
+  });
+
+  it("starts a new surface, with the picker, from the draft address of a saved surface, and leaves that surface's draft alone", async () => {
+    const savedDraft: SurfaceDraft = {
+      surfaceId: '22222222-2222-4222-8222-222222222222',
+      name: 'created since',
+      snapshot: JSON.stringify({
+        payload: { access_point: { protocol: 'a2a', route: '/agents/saved' } },
+      }),
+      savedFingerprint: 'fingerprint-of-the-saved-surface',
+      changeCount: 1,
+      keptAt: '2026-12-15T09:00:00.000Z',
+    };
+    writeDraft('user-1', savedDraft);
+
+    renderDraftPage(`/surfaces/new?draft=${savedDraft.surfaceId}`);
+    await act(() => new Promise<void>(resolve => setTimeout(resolve, 0)));
+
+    expect(screen.queryByLabelText('Description')).toBeNull();
+    expect(listDrafts('user-1')).toEqual([savedDraft]);
+  });
+
+  it('keeps a new surface as a draft when the routing request brings no route', async () => {
+    routingConfig.mockResolvedValue(null);
+    renderDraftPage();
+    await routeSeeded();
+    await act(() => new Promise<void>(resolve => setTimeout(resolve, 0)));
+    expect(listDrafts('user-1')).toEqual([]);
+
+    editDescription();
+
+    await waitFor(() => expect(listDrafts('user-1')).toHaveLength(1));
+    expect(onlyDraft().savedFingerprint).toBeNull();
+  });
+
+  it('asks before leaving once another tab writes the draft, until its next change is kept', async () => {
+    renderDraftPage();
+    await routeSeeded();
+    editDescription();
+    expect(await screen.findByTestId('surface-editor-kept')).toBeInTheDocument();
+    const key = localStorage.key(0)!;
+
+    fromAnotherTab(`${key}0`, '{}');
+    expect(screen.getByTestId('surface-editor-kept')).toBeInTheDocument();
+    expect(isDirty()).toBe(false);
+
+    fromAnotherTab(key, localStorage.getItem(key));
+
+    expect(screen.queryByTestId('surface-editor-kept')).toBeNull();
+    expect(isDirty()).toBe(true);
+    fireEvent.click(screen.getByTestId('add-surface-back-button'));
+    fireEvent.click(await screen.findByTestId('add-surface-discard-confirm-cancel'));
+    expect(screen.queryByTestId('surfaces-list')).toBeNull();
+
+    fireEvent.change(screen.getByLabelText('Description'), { target: { value: 'edited again' } });
+
+    expect(await screen.findByTestId('surface-editor-kept')).toBeInTheDocument();
+    expect(isDirty()).toBe(false);
   });
 
   describe('editor header', () => {

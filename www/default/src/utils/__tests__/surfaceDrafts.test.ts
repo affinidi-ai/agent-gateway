@@ -1,5 +1,6 @@
 import type { AgentSurface } from '../../api';
 import {
+  changesDraft,
   configTextOf,
   deleteAllDrafts,
   deleteDraft,
@@ -227,5 +228,32 @@ describe('savedSurfaceFingerprint', () => {
     const reordered = { ...surface, tags: ['b', 'a'] } as unknown as AgentSurface;
 
     expect(savedSurfaceFingerprint(reordered)).not.toBe(savedSurfaceFingerprint(tagged));
+  });
+});
+
+describe('changesDraft', () => {
+  const event = (key: string | null, storageArea: Storage | null = localStorage) =>
+    new StorageEvent('storage', { key, storageArea });
+
+  beforeEach(() => writeDraft('user-1', draft()));
+
+  it('is true for the draft of that user and surface, or the whole storage cleared', () => {
+    expect(changesDraft(event(onlyKey()), 'user-1', 'billing')).toBe(true);
+    expect(changesDraft(event(null), 'user-1', 'billing')).toBe(true);
+  });
+
+  it('is false for the draft of another surface or another user', () => {
+    const key = onlyKey();
+
+    expect(changesDraft(event(key), 'user-1', 'payments')).toBe(false);
+    expect(changesDraft(event(key), 'user-2', 'billing')).toBe(false);
+  });
+
+  it('is false for a change to session storage, or to no storage', () => {
+    const key = onlyKey();
+
+    expect(changesDraft(event(key, sessionStorage), 'user-1', 'billing')).toBe(false);
+    expect(changesDraft(event(null, sessionStorage), 'user-1', 'billing')).toBe(false);
+    expect(changesDraft(event(key, null), 'user-1', 'billing')).toBe(false);
   });
 });

@@ -181,6 +181,16 @@ export function deleteDraft(user: string, surfaceId: string): void {
   removeKey(draftKey(user, surfaceId));
 }
 
+/**
+ * Whether a `storage` event, which the browser sends to the other tabs of this origin when one
+ * changes `localStorage`, wrote or removed the draft `user` keeps for `surfaceId`, or cleared
+ * the whole storage. Only the key is read: the event's values are not trusted.
+ */
+export function changesDraft(event: StorageEvent, user: string, surfaceId: string): boolean {
+  if (event.storageArea === null || event.storageArea !== storage()) return false;
+  return event.key === null || event.key === draftKey(user, surfaceId);
+}
+
 /** Every draft `user` keeps, the most recently kept first. */
 export function listDrafts(user: string): SurfaceDraft[] {
   return userKeys(user)

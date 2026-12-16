@@ -1110,6 +1110,13 @@ version until the draft is saved.
   apart in the dashboard only; it is not a security boundary. A draft holds the editor state as
   the saved surface would: a field that picks a secret holds its id, and a value typed into a
   field that takes a literal (a Metadata Injection value) is kept as typed.
+- **Tabs.** Tabs of one browser share a surface's draft. The editor listens for the `storage`
+  events the browser sends the other tabs (`changesDraft`, which reads only the key): once
+  another tab writes or deletes the draft, or clears the storage, this tab's changes count as not
+  kept, so the header drops "Kept in this browser only" and leaving asks as below, until its next
+  change is kept. That write replaces the stored draft, and the other tab learns of it the same
+  way. The edits of two tabs are not merged, and a tab whose changes are undone does not delete a
+  draft another tab wrote. No message says why; its wording waits for the designer.
 - **Saved surfaces.** `useSurfaceDraft` (`hooks/useSurfaceDraft.ts`) drives `/surfaces/<id>`:
   - After the surface loads and the page captures its baseline, a draft kept for it is put back
     and shown in `surface-draft-banner`: "You have unsaved changes from [date, time]. They
@@ -1141,8 +1148,9 @@ version until the draft is saved.
     no button is a plain "Discard". The question's text waits for the designer's wording.
   - Back (`surface-back-button`) leaves without a question and keeps the draft. The page shows no
     "Leave site?" dialog and no Undo toast, unless the changes are not kept: the browser refuses
-    the draft, nobody is signed in with an id, or a credential setting waits for a secret or
-    provider (`holdBack` above). Then closing the tab asks first, and Back, a sidebar link or the
+    the draft, nobody is signed in with an id, a credential setting waits for a secret or
+    provider (`holdBack` above), or another tab wrote or deleted the draft since (**Tabs**
+    above). Then closing the tab asks first, and Back, a sidebar link or the
     logo with changes asks the same Discard question (`surface-draft-discard-confirm`, anchored to
     the control pressed), leaving for where it was going only on **Discard changes**, as the
     changes are kept nowhere else. The sidebar asks through `utils/navGuard.ts`, which tells the
@@ -1153,12 +1161,16 @@ version until the draft is saved.
 - **New surfaces.** `/surfaces/new` uses the same hook with `isNew`:
   - The first change, node positions and sizes aside (`withoutNodePositions`), starts a draft
     with no saved fingerprint under the page's random surface id, and the address becomes
-    `/surfaces/new?draft=<id>` (replacing `?protocol=`), so a reload continues it.
+    `/surfaces/new?draft=<id>` (replacing `?protocol=`), so a reload continues it. The page
+    captures what it compares against once the Access Point holds its default route, or once the
+    routing request settles without one, so changes are kept when routing defaults are
+    unavailable too.
   - Opening `/surfaces/new?draft=<id>` continues the signed-in user's draft with that id: the
     protocol picker is skipped, the Access Point is not seeded over it, the typed name comes back
     (a generated one keeps following the protocol), and **Save and apply** creates the surface
-    under that id. An id that is not a UUID, or not this user's draft, starts a new surface with
-    the picker.
+    under that id. An id that is not a UUID, not this user's draft, or a saved surface's draft
+    (the address of a surface created since) starts a new surface with the picker and leaves that
+    draft alone.
   - The draft keeps every change until the surface is created, which deletes it, even when the
     changes are undone. A failed create keeps it. Back leaves without a question or Undo toast;
     while the changes are not kept (the cases above), Back, a sidebar link or the logo asks the

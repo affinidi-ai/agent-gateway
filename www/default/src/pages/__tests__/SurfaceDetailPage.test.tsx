@@ -1355,6 +1355,82 @@ describe('SurfaceDetailPage drafts', () => {
     expect(screen.queryByTestId('surface-draft-discard-confirm')).toBeNull();
   });
 
+  describe('another tab of this browser', () => {
+    /** What the browser sends this tab when another tab writes `key`, or deletes it (`null`). */
+    const fromAnotherTab = (key: string, newValue: string | null) =>
+      act(() => {
+        window.dispatchEvent(
+          new StorageEvent('storage', { key, newValue, storageArea: localStorage })
+        );
+      });
+
+    it('asks before the tab closes and before a sidebar link once another tab deletes the draft', async () => {
+      renderDraftPage();
+      await editAndKeep();
+      const key = localStorage.key(0)!;
+      localStorage.removeItem(key);
+
+      fromAnotherTab(key, null);
+
+      expect(leavePrompted()).toBe(true);
+      expect(screen.queryByTestId('surface-editor-kept')).toBeNull();
+      let allowed = true;
+      act(() => {
+        allowed = runNavGuard({ to: '/secrets', anchor: document.body });
+      });
+      expect(allowed).toBe(false);
+    });
+
+    it('asks once another tab clears the browser storage', async () => {
+      renderDraftPage();
+      await editAndKeep();
+
+      fromAnotherTab(null as unknown as string, null);
+
+      expect(leavePrompted()).toBe(true);
+    });
+
+    it('keeps asking nothing when another tab changes the draft of another surface', async () => {
+      renderDraftPage();
+      await editAndKeep();
+
+      fromAnotherTab(`${localStorage.key(0)!}0`, '{}');
+
+      expect(leavePrompted()).toBe(false);
+      expect(screen.getByTestId('surface-editor-kept')).toBeInTheDocument();
+    });
+
+    it('leaves the draft another tab wrote when its own changes are undone', async () => {
+      renderDraftPage();
+      await editAndKeep();
+      const theirs = { ...readDraft('user-1', 's1')!, keptAt: '2026-12-16T09:00:00.000Z' };
+      writeDraft('user-1', theirs);
+      const key = localStorage.key(0)!;
+      fromAnotherTab(key, localStorage.getItem(key));
+
+      fireEvent.click(screen.getByText('Undo Public access'));
+      await act(() => new Promise<void>(resolve => setTimeout(resolve, 0)));
+
+      expect(readDraft('user-1', 's1')).toEqual(theirs);
+      expect(leavePrompted()).toBe(false);
+    });
+
+    it('keeps its changes again with its next change, and no longer asks', async () => {
+      renderDraftPage();
+      await editAndKeep();
+      const key = localStorage.key(0)!;
+      localStorage.removeItem(key);
+      fromAnotherTab(key, null);
+      expect(leavePrompted()).toBe(true);
+
+      fireEvent.click(screen.getByText('Edit the description'));
+
+      await waitFor(() => expect(readDraft('user-1', 's1')).not.toBeNull());
+      expect(leavePrompted()).toBe(false);
+      expect(screen.getByTestId('surface-editor-kept')).toBeInTheDocument();
+    });
+  });
+
   describe('saved or deleted since editing started', () => {
     const savedMeanwhile = { ...surface, target: { endpoint: 'https://teammate.example' } };
     const serve = (saved: AgentSurface) =>

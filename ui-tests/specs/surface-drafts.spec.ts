@@ -7,7 +7,8 @@
  * count and "Kept in this browser only", the change mark, the return banner after a reload,
  * Back, Discard, Save and apply, a refused save, a surface saved or deleted by someone else
  * meanwhile, a new surface continued after a reload, the Surfaces list's Status column and
- * never-saved rows, the Sign Out warning, and what changes while the browser refuses the draft.
+ * never-saved rows, the Sign Out warning, a second tab that deletes the draft, and what changes
+ * while the browser refuses the draft.
  *
  * The saved surface, the Surfaces list and the sign-out request are mocked with `page.route`, so
  * nothing is written to the gateway. Drafts are read from the page's localStorage.
@@ -435,6 +436,31 @@ test.describe('Surface drafts: closing the tab', () => {
 
         expect((await dialog).type()).toBe('beforeunload');
         await (await dialog).accept();
+    });
+});
+
+test.describe('Surface drafts: two tabs on one surface', () => {
+    test('a tab whose draft another tab deleted no longer says it is kept, and asks before it closes', async ({
+        page,
+    }) => {
+        await mockSurfaceApi(page);
+        await editAndKeep(page);
+        const other = await page.context().newPage();
+        await mockSurfaceApi(other);
+        await openSurface(other);
+        await expect(other.getByTestId('surface-draft-banner')).toBeVisible();
+
+        await expectPublicAccess(other, false);
+        await other.getByTestId('access-point-public-switch').check();
+
+        await expect.poll(() => draftKeys(page)).toEqual([]);
+        await expect(page.getByTestId('surface-editor-kept')).toHaveCount(0);
+        await expect(page.getByTestId('surface-editor-change-count')).toHaveText('1 unsaved change');
+        const dialog = page.waitForEvent('dialog');
+        await page.close({runBeforeUnload: true});
+        expect((await dialog).type()).toBe('beforeunload');
+        await (await dialog).accept();
+        await other.close();
     });
 });
 

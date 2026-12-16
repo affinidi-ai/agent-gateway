@@ -41,6 +41,7 @@ import { hydrateSurfaceCanvas } from '../components/surface-builder/nodesFromSur
 import {
   fetchRoutingConfig,
   buildDefaultAccessPointConfig,
+  type RoutingConfig,
 } from '../components/surface-builder/elements/access-point/defaults';
 import { useSurfaceTemplates } from '../components/surface-builder/templates/useSurfaceTemplates';
 import { autoApplyFullSurfaceTemplate } from '../components/surface-builder/templates/applyFullTemplate';
@@ -95,10 +96,13 @@ const AddSurfacePage: React.FC = () => {
   const [searchParams, setSearchParams] = useSearchParams();
   const draftOwner = useDraftOwner();
   // `/surfaces/new?draft=<id>` continues the never-saved surface kept under that id, when it is
-  // the signed-in user's: the picker is skipped and the Access Point is not seeded over it.
+  // the signed-in user's: the picker is skipped and the Access Point is not seeded over it. A
+  // saved surface's draft under that id (the address of a surface created since) is left alone,
+  // and the page starts a new surface.
   const [resumedDraft] = useState(() => {
     const id = searchParams.get('draft');
-    return draftOwner !== null && id && DRAFT_ID.test(id) ? readDraft(draftOwner, id) : null;
+    const found = draftOwner !== null && id && DRAFT_ID.test(id) ? readDraft(draftOwner, id) : null;
+    return found?.savedFingerprint === null ? found : null;
   });
 
   const initialProtocol: Protocol = (() => {
@@ -224,11 +228,12 @@ const AddSurfacePage: React.FC = () => {
   // AP shows Incomplete on first canvas visit even though the panel
   // would have auto-filled the same values on its first render.
   const apSeededRef = React.useRef(resumedDraft !== null);
+  const [routingSettled, setRoutingSettled] = useState(false);
   useEffect(() => {
     if (apSeededRef.current) return;
     let alive = true;
-    fetchRoutingConfig().then(routing => {
-      if (!alive || !routing || apSeededRef.current) return;
+    const seed = (routing: RoutingConfig | null) => {
+      if (!routing || apSeededRef.current) return;
       apSeededRef.current = true;
       const apNode = builder.state.nodes.find(n => n.id === 'access-point');
       if (!apNode) return;
@@ -237,6 +242,11 @@ const AddSurfacePage: React.FC = () => {
         ...apNode.config,
         ...buildDefaultAccessPointConfig(routing),
       });
+    };
+    fetchRoutingConfig().then(routing => {
+      if (!alive) return;
+      seed(routing);
+      setRoutingSettled(true);
     });
     return () => {
       alive = false;
@@ -584,13 +594,15 @@ const AddSurfacePage: React.FC = () => {
   // Capture the baseline once the Access Point has been seeded with its
   // default route. Without waiting for the seed, the async fetch would
   // mutate the AP node *after* baseline capture and the user would see
-  // an unsaved-changes prompt without ever touching the form.
+  // an unsaved-changes prompt without ever touching the form. A routing
+  // request that brings no route still settles the baseline, or no edit
+  // would count as a change and none would be kept.
   useEffect(() => {
     if (baselineRef.current !== null) return;
     const apNode = builder.state.nodes.find(n => n.id === 'access-point');
-    if (!apNode?.config?.route) return;
+    if (!apNode?.config?.route && !routingSettled) return;
     baselineRef.current = currentSignature;
-  }, [builder.state.nodes, currentSignature]);
+  }, [builder.state.nodes, currentSignature, routingSettled]);
 
   const currentSignatureRef = useRef(currentSignature);
   currentSignatureRef.current = currentSignature;
