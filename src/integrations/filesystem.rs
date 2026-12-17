@@ -352,10 +352,13 @@ mod tests {
             .await
             .unwrap(),
         );
+        let mut deleted_admin = user("deleted-admin", UserRole::Administrator, UserStatus::Approved);
+        deleted_admin.deleted_at = Some(chrono::Utc::now());
         for user in [
             user("admin-1", UserRole::Administrator, UserStatus::Approved),
             user("admin-2", UserRole::Administrator, UserStatus::Approved),
             user("pending-admin", UserRole::Administrator, UserStatus::New),
+            deleted_admin,
             user("operator", UserRole::User, UserStatus::Approved),
         ] {
             users
@@ -382,7 +385,8 @@ mod tests {
             .await
             .unwrap();
 
-        for (user_id, expected) in [("admin-1", 1), ("admin-2", 1), ("pending-admin", 0), ("operator", 0), ("admin", 0)]
+        for (user_id, expected) in
+            [("admin-1", 1), ("admin-2", 1), ("pending-admin", 0), ("deleted-admin", 0), ("operator", 0), ("admin", 0)]
         {
             let seen = store
                 .list_for_user(user_id, false)

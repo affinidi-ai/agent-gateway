@@ -1590,7 +1590,8 @@ impl ReferenceAuthorizer<'_> {
             .get(id)
             .await
             .ok_or_else(|| inaccessible("Policy definition"))?;
-        self.ensure(resource.tenant_id.as_deref(), ResourceKind::PolicyDefinitions, &resource.id, "Policy definition")
+        self.ensure(resource.tenant_id.as_deref(), ResourceKind::PolicyDefinitions, &resource.id, "Policy definition")?;
+        refuse_over_limit_policy(&resource)
     }
 
     async fn secret(
@@ -3192,6 +3193,19 @@ fn endpoint_id<'a>(
         .filter(|id| !id.is_empty())
 }
 
+/// A definition the Rego guard refuses (stored before the guard existed) cannot be referenced: the
+/// surface's policy would fail to load and the surface would deny every request.
+fn refuse_over_limit_policy(
+    definition: &crate::policies::policy_definitions::PolicyDefinition
+) -> Result<(), SurfaceApiError> {
+    crate::policies::policy_definitions::check_rego_complexity(&definition.policy).map_err(|reason| {
+        SurfaceApiError::BadRequest(format!(
+            "Policy definition {} is refused: {reason}; shorten or simplify it before using it on a surface",
+            definition.id
+        ))
+    })
+}
+
 pub(super) fn inaccessible(label: &str) -> SurfaceApiError {
     SurfaceApiError::BadRequest(format!("{label} reference is not accessible"))
 }
@@ -3220,6 +3234,27 @@ pub(super) fn internal(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_policy_over_the_rego_limits_cannot_be_referenced_by_a_surface() {
+        let definition = |rego: String| -> crate::policies::policy_definitions::PolicyDefinition {
+            serde_json::from_value(serde_json::json!({
+                "id": "p1", "name": "p1", "description": "", "policy_type": "agent_surface",
+                "policy": rego, "enabled": true, "created_at": ""
+            }))
+            .unwrap()
+        };
+        let oversize = definition(format!(
+            "package surface.policy\n# {}",
+            "x".repeat(crate::policies::policy_definitions::MAX_REGO_BYTES)
+        ));
+        let Err(SurfaceApiError::BadRequest(message)) = refuse_over_limit_policy(&oversize) else {
+            panic!("an oversize definition must be refused with a 400");
+        };
+        assert!(message.contains("p1") && message.contains("too large"), "{message}");
+        assert!(refuse_over_limit_policy(&definition("package surface.policy\ndefault allow := true".into())).is_ok());
+    }
+
     use crate::config::agent_surface_variants::{
         AccessPointOverrides, SurfaceOverrides, SurfaceVariant, TargetOverrides, TransitOverrides,
     };

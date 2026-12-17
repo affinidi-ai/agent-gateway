@@ -689,14 +689,13 @@ answers of one tenant's surfaces, or of one surface without a tenant, hold at mo
 so no single tenant or surface can hold every slot of its pool. A surface with `allowed_dids`
 refuses an unlisted DID's answer with `401` `did_not_allowed` before it resolves anything, as its
 challenge endpoint does, so answers for DIDs anyone chooses cannot hold up sign-ins on surfaces
-that only listed DIDs reach. An answer takes its DID's pending challenge before it waits for a
-slot, so while it waits, another answer for that DID gets `401` `challenge_mismatch` at once, as
-does an answer with no pending challenge. Each pool admits at most 32 answers at once, resolving or
-waiting, and at most 8 of one tenant or surface without a tenant; past that an answer gets `503`
-`resolver_busy` at once. An answer that waits more than 2 seconds for a slot gets `503` too. A `503`
-gives the challenge back, so the same signed answer can be sent again, and so does an answer whose
-request ends while it waits, such as when its client disconnects. An answer admitted to resolution
-uses its challenge up, whatever the outcome, even when its request ends before the check does. A resolution that gives no DID Document within 10
+that only listed DIDs reach. An answer is checked against its challenge token
+before it waits for a slot, so an answer that names no challenge issued for its DID on this surface
+gets `401` `challenge_mismatch` without resolving anything. Each pool admits at most 32 answers at
+once, resolving or waiting, and at most 8 of one tenant or surface without a tenant; past that an
+answer gets `503` `resolver_busy` at once. An answer that waits more than 2 seconds for a slot gets
+`503` too. A refusal before the answer is verified, such as a `503`, leaves its challenge usable, so
+the same signed answer can be sent again; only a verified answer uses its challenge up. A resolution that gives no DID Document within 10
 seconds fails the answer. A DID whose document failed to resolve is
 refused for 60 seconds without another fetch, and the refusal leaves the challenge in place too.
 Each pool keeps its own memory of failures, so a failure caused through a surface that accepts any
@@ -714,6 +713,21 @@ surfaces of at least 4 tenants or surfaces without a tenant, can keep sign-ins o
 surface at `503` for as long as it does. Set `allowed_dids` on a surface whose sign-ins must stay
 available. The slots for surfaces with `allowed_dids` can be held the same way only through
 answers for slow listed DIDs of at least 4 tenants or surfaces without a tenant.
+
+A challenge is a token the gateway signs with a random key that lives as long as the process, so
+a restart invalidates every challenge in flight (a client asks again) and an answer captured
+before one cannot be replayed after it. Sessions and challenges belong to one instance: DID Auth
+does not support several active instances behind one address. It names the DID, the surface and variant, its expiry and a
+nonce, so the gateway stores nothing when it issues one: any number of challenges for one DID are
+valid at once, and a request for a challenge cannot push out another caller's. The answer's JWS
+names the challenge it answers; the gateway checks that token, that it was issued for this DID on
+this surface and variant and has not expired, verifies the signature, and only then records the
+nonce as answered. A request with a bad signature uses nothing up, so a third party who knows a DID
+cannot burn that DID's sign-in, and a second answer to the same challenge is refused. An answer
+that names no challenge is refused before the gateway resolves the DID, which costs a network
+fetch for some DID methods. A DID is at most 2048 bytes. The per-client-IP limit on challenge
+requests and on answers (each counted on its own) is the optional
+[`didauth_throttle`](CONFIGURATION_REFERENCE.md).
 
 `IAT_SKEW_SECONDS` is 120 ([`verify.rs`](../src/didauth/verify.rs)). A JWS is rejected
 when its `iat` is more than 120 seconds in the future. The backdating allowance is
@@ -2767,6 +2781,30 @@ The two derivation paths hash differently.
 | `from_mtls`, `from_api_key`, `from_jwt_claim` | `HMAC-SHA256(pepper, canonical(fields))` ([`credential_identity.rs`](../src/identity/credential_identity.rs)). A stored certificate's fields are `credential_type` `mtls` and its `certificate_id`; a Transit Point caller's client certificate's are `credential_type` `mtls_caller`, the trusted CA's `trust_anchor_fingerprint`, the Transit Point's `identity_binding` type (with `identity_binding_oid` for `subject_rdn`) and the bound `principal` |
 | `static` | None. The configured DID is used as given. |
 
+A payload identity is only a claim, so it must not resolve to another tenant's agent. On a surface
+owned by a tenant, every payload identity (the Managed Agent's, an external caller's and an
+identity read from an upstream response) is stored under
+`SHA-256("tenant-caller|" + tenant + "|" + payload hash)`. The same fields sent to another tenant's
+surface, or to an appliance-global one, are a different identity, and never take that agent's DID
+or its gateway-signed presentation. Surfaces of one tenant share the identity, and a surface with no
+tenant keeps the bare payload hash, which is what lets an Entra header-metadata caller and an A2A
+Proxy resolve to one DID. This covers every place a payload names an identity: a caller's, an
+upstream response's, the identity extension a Transit Point sends outbound, and the Entra identity
+of an A2A Proxy. A record a surface already holds under the bare payload hash keeps being used by a
+tenant surface only when it was created in the same role (or before roles were recorded), the
+surface already uses it in that role, and every other surface that uses it belongs to the same
+tenant; a record also used by a surface of another tenant or of the appliance, or one the gateway
+cannot check, is not kept, so the surface gets a new identity scoped to its tenant. An upstream
+answering a tenant surface over Fabric can name a DID of its own in the identity extension only
+when that surface already uses the DID as its managed agent, whichever role created its record, and no
+surface of another tenant or of the appliance does; any other DID is ignored and the response carries no agent presentation. A tenant surface that keeps a record under
+the bare payload hash is recorded as its owner (`tenant_id` on the identity record), and the tenant
+stays the owner after the surface is deleted. An appliance-global surface does not take a record a
+tenant owns, or one a tenant's surface would keep, unless it already uses the record in that role:
+it gets a record under `SHA-256("appliance-caller|" + payload hash)` instead, and keeps it. Within one tenant, or among
+appliance-global surfaces, a caller can still claim another caller's fields: a payload identity
+proves nothing about who sent it, which is why it is marked `Unverified`.
+
 ![Payload identity derivation: request payload, extract the x-identity fields, sort and canonicalise, SHA-256 hash, look up in the identity store, then return the existing DID or mint a new one](assets/diagrams/payload-identity-derivation.png)
 
 The pepper keeps a credential-derived hash non-invertible, so emitting it through policy
@@ -2886,6 +2924,13 @@ The only writer of agent-in-trust-registry records
 on the response leg and on discovery, and is idempotent. The surface's Trust Recorder
 (`access_point.trust_recorder`) records only the Managed Agent's response DID.
 
+The recorder writes a record only when its trust registry does not hold it. The gateway
+remembers in memory, for five minutes, each record a registry was seen to hold, by the SHA-256
+of the registry and every field of the record, and sends nothing for it in that time. After
+that the next response asks the registry with a TRQP query: a record held as the recorder would
+write it is remembered again, one under the same key with another flag, type or context is
+updated, and a missing one is created. A failed write is tried again on the next response.
+
 ### Transit Point Trust Recorder
 
 A Transit Point's own `trust_recorder` has the same entries, cap and save rules as the
@@ -2897,10 +2942,9 @@ with no managed agent DID writes nothing. Because the request does not wait, the
 Point's Trust Check can ask about the agent before its first records exist, so a policy that
 requires recognition can refuse the agent's first call. It writes before the Trust Check and
 policy, so a call policy refuses is recorded too. A record the operator removes is written
-again by the next call through any Transit Point that records the same agent in that registry;
-one made inactive is written again only if the registry accepts the create, and a registry that
-answers with a conflict leaves it inactive. To turn recognition off, remove that recorder entry
-as well. The recorder writes whatever the trust registry lets this gateway write, so the
+again, and one made inactive is updated, by a call through any Transit Point that records the
+same agent in that registry, within five minutes of the gateway last seeing the record. To turn
+recognition off, remove that recorder entry as well. The recorder writes whatever the trust registry lets this gateway write, so the
 registry, not the gateway, decides which records an operator's recorder can create; see
 [_Self recognition check_](POLICY.md#self-recognition-check) for what recognition does and does
 not prove. In the Surface Builder it is the Trust Recorder on the Managed Agent → Transit Point

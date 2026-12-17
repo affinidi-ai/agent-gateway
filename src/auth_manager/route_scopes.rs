@@ -148,6 +148,7 @@ pub(crate) const ROUTE_SCOPES: &[RouteScope] = &[
     ("GET", "/v1/gateways/{id}/policy", &[GatewaysView]),
     ("PUT", "/v1/gateways/{id}/policy", &[GatewaysEdit]),
     ("POST", "/v1/gateways/{id}/ping", &[GatewaysEdit]),
+    ("POST", "/v1/gateways/{id}/didcomm/ml-kem", &[GatewaysEdit]),
     ("POST", "/v1/gateways/{id}/issuer", &[GatewaysEdit]),
     ("DELETE", "/v1/gateways/{id}/issuer", &[GatewaysEdit]),
     ("POST", "/v1/gateways/{id}/trusted-issuers", &[GatewaysEdit]),

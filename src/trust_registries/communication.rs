@@ -2161,6 +2161,19 @@ impl TrustRegistryListenerManager {
         parse_registry_response(response)
     }
 
+    /// Replace the record a trust registry holds under `record`'s key
+    pub async fn update_record(
+        &self,
+        registry: RegistryAddress<'_>,
+        record: &TrAdminRecordRequest,
+    ) -> Result<TrAdminRecordResponse, TrustRegistryError> {
+        let response = self
+            .send_with_reconnect(registry, &RegistryOperation::UpdateRecord(record), self.default_timeout)
+            .await?;
+
+        parse_registry_response(response)
+    }
+
     /// Delete multiple records from a trust registry sequentially.
     /// Fails fast on the first error.
     pub async fn delete_records(

@@ -7,6 +7,7 @@
 //!
 //! Clients must then include the session token in subsequent requests (via HTTP header or protocol field)
 
+pub mod challenge;
 pub mod handlers;
 pub mod sessions;
 pub mod verify;

@@ -6,7 +6,8 @@
 //! stripped `accept`, a misconfigured peer, or an attacker relaying classical traffic. It is
 //! alerted on and, with `did.refuse_didcomm_downgrade`, refused. The record is sticky: only a new
 //! peer or receiving DID starts a new one. A classical message to an identity without ML-KEM
-//! keys is never a downgrade and is not recorded.
+//! keys is never a downgrade and is not recorded. Nor is one during the grace after an identity
+//! starts publishing ML-KEM keys, while peers may still encrypt to its cached classical document.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -172,6 +173,25 @@ fn capped(
         .map_or(did, |(end, _)| &did[..end])
 }
 
+/// When one of the gateway's identities started publishing ML-KEM keys.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MlKemKeysAdded {
+    /// SHA-256 of [`Self::did`].
+    pub id: String,
+    pub did: String,
+    pub added_at: DateTime<Utc>,
+}
+
+impl StorableEntity for MlKemKeysAdded {
+    fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+fn keys_added_id(did: &str) -> String {
+    hex::encode(Sha256::digest(did.as_bytes()))
+}
+
 /// The DID of a key id: the part before any fragment.
 fn did_of(kid: &str) -> &str {
     kid.split_once('#')
@@ -182,6 +202,9 @@ fn did_of(kid: &str) -> &str {
 pub struct PeerEnvelopeStore {
     // Read from the cache only: a miss, as for every classical-only peer, must not rescan disk.
     storage: CachedFilesystemStorage<PeerEnvelope>,
+    keys_added: CachedFilesystemStorage<MlKemKeysAdded>,
+    // How long after an identity adds ML-KEM keys its peers' classical messages are expected.
+    grace: chrono::Duration,
     refuse_downgrade: bool,
     max_records: usize,
     records: AtomicUsize,
@@ -203,6 +226,7 @@ impl PeerEnvelopeStore {
         refuse_downgrade: bool,
         max_records: usize,
     ) -> Result<Self> {
+        let keys_added = cached_filesystem_storage(storage_dir.join("ml_kem_keys_added"), "ml_kem_keys_added").await?;
         let storage = cached_filesystem_storage(storage_dir, "peer_envelope").await?;
         let records = storage
             .list_all()
@@ -210,6 +234,8 @@ impl PeerEnvelopeStore {
             .len();
         Ok(Self {
             storage,
+            keys_added,
+            grace: chrono::Duration::seconds(crate::gateways::did_cache::peer_did_cache_secs(0)),
             refuse_downgrade,
             max_records,
             records: AtomicUsize::new(records),
@@ -231,6 +257,9 @@ impl PeerEnvelopeStore {
         } else {
             Envelope::Classical
         };
+        if !post_quantum && self.in_grace(recipient_did, Utc::now()) {
+            return Ok(Observation::Unchanged);
+        }
         let id = record_id(peer_did, recipient_did);
         let unchanged = |previous: Option<&PeerEnvelope>| {
             PeerEnvelope::apply(previous, peer_did, recipient_did, envelope, self.refuse_downgrade, Utc::now()).1
@@ -256,29 +285,30 @@ impl PeerEnvelopeStore {
         let Some(record) = record.filter(|_| observation != Observation::Unchanged) else {
             return Ok(observation);
         };
-        if previous.is_none() {
-            if self
+        if previous.is_none()
+            && self
                 .records
                 .load(Ordering::Relaxed)
                 >= self.max_records
+        {
+            if !self
+                .warned_full
+                .swap(true, Ordering::Relaxed)
             {
-                if !self
-                    .warned_full
-                    .swap(true, Ordering::Relaxed)
-                {
-                    warn!(
-                        max = self.max_records,
-                        "The DIDComm peer envelope store is full; new peers are not checked for downgrades"
-                    );
-                }
-                return Ok(Observation::Unchanged);
+                warn!(
+                    max = self.max_records,
+                    "The DIDComm peer envelope store is full; new peers are not checked for downgrades"
+                );
             }
-            self.records
-                .fetch_add(1, Ordering::Relaxed);
+            return Ok(Observation::Unchanged);
         }
         self.storage
             .save(&record)
             .await?;
+        if previous.is_none() {
+            self.records
+                .fetch_add(1, Ordering::Relaxed);
+        }
         Ok(observation)
     }
 
@@ -290,6 +320,61 @@ impl PeerEnvelopeStore {
     ) -> Option<PeerEnvelope> {
         self.storage
             .get_cached(&record_id(did_of(peer_did), did_of(recipient_did)))
+    }
+
+    /// Records that `did` started publishing ML-KEM keys at `added_at`: until its peers' DID
+    /// caches expire, their classical messages to it are not downgrades.
+    pub async fn ml_kem_keys_added(
+        &self,
+        did: &str,
+        added_at: DateTime<Utc>,
+    ) -> Result<()> {
+        self.keys_added
+            .save(&MlKemKeysAdded {
+                id: keys_added_id(did),
+                did: did.to_string(),
+                added_at,
+            })
+            .await
+    }
+
+    /// When `did` started publishing ML-KEM keys, if recorded.
+    pub fn keys_added_at(
+        &self,
+        did: &str,
+    ) -> Option<DateTime<Utc>> {
+        self.keys_added
+            .get_cached(&keys_added_id(did))
+            .map(|added| added.added_at)
+    }
+
+    /// Whether `did`'s start of publishing ML-KEM keys is recorded.
+    pub fn has_keys_added(
+        &self,
+        did: &str,
+    ) -> bool {
+        self.keys_added_at(did)
+            .is_some()
+    }
+
+    /// Lets a peer's classical messages through for `seconds` after an ML-KEM update; see
+    /// [`crate::gateways::did_cache::peer_did_cache_secs`].
+    pub fn with_peer_cache_seconds(
+        mut self,
+        seconds: i64,
+    ) -> Self {
+        self.grace = chrono::Duration::seconds(seconds);
+        self
+    }
+
+    fn in_grace(
+        &self,
+        recipient_did: &str,
+        now: DateTime<Utc>,
+    ) -> bool {
+        self.keys_added
+            .get_cached(&keys_added_id(recipient_did))
+            .is_some_and(|added| now < added.added_at + self.grace)
     }
 
     pub fn refuses_downgrade(&self) -> bool {
@@ -712,6 +797,55 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_save_does_not_use_up_a_place_in_the_store() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = PeerEnvelopeStore::with_capacity(tmp.path().to_path_buf(), false, 1)
+            .await
+            .unwrap();
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        let failed = store
+            .observe(PEER, US, true)
+            .await;
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(failed.is_err());
+        assert_eq!(
+            store
+                .observe(PEER, US, true)
+                .await
+                .unwrap(),
+            Observation::Recorded
+        );
+        assert_eq!(
+            store
+                .get(PEER, US)
+                .unwrap()
+                .last_envelope,
+            Envelope::PostQuantum
+        );
+    }
+
+    #[tokio::test]
+    async fn the_start_of_publishing_ml_kem_keys_is_known_once_recorded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = PeerEnvelopeStore::new(tmp.path().to_path_buf(), false)
+            .await
+            .unwrap();
+        assert!(!store.has_keys_added(US));
+
+        store
+            .ml_kem_keys_added(US, Utc::now())
+            .await
+            .unwrap();
+
+        assert!(store.has_keys_added(US));
+        assert!(!store.has_keys_added("did:web:other.example.com"));
+    }
+
     #[tokio::test]
     async fn a_known_post_quantum_sender_is_checked_without_a_store() {
         let message = metadata(PEER, US, true);
@@ -746,6 +880,60 @@ mod tests {
                 .last_envelope,
             Envelope::PostQuantum
         );
+    }
+
+    #[tokio::test]
+    async fn classical_messages_are_not_downgrades_while_peers_may_cache_the_classical_document() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = PeerEnvelopeStore::new(tmp.path().to_path_buf(), true)
+            .await
+            .unwrap();
+        store
+            .ml_kem_keys_added(US, Utc::now())
+            .await
+            .unwrap();
+        store
+            .observe(PEER, US, true)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            store
+                .observe(PEER, US, false)
+                .await
+                .unwrap(),
+            Observation::Unchanged,
+            "a peer whose caches disagree is not downgrading"
+        );
+        assert_eq!(
+            store
+                .get(PEER, US)
+                .unwrap()
+                .downgrades,
+            0
+        );
+        assert_eq!(
+            store
+                .observe(PEER, "did:web:other.example.com", false)
+                .await
+                .unwrap(),
+            Observation::Unchanged
+        );
+
+        let day = crate::gateways::did_cache::peer_did_cache_secs(0);
+        assert!(!store.in_grace(US, Utc::now() + chrono::Duration::seconds(day)));
+        let two_days = crate::gateways::did_cache::peer_did_cache_secs(2 * day);
+        let reopened = PeerEnvelopeStore::new(tmp.path().to_path_buf(), true)
+            .await
+            .unwrap()
+            .with_peer_cache_seconds(two_days);
+        assert!(reopened.in_grace(US, Utc::now()), "the grace survives a restart");
+        assert!(
+            reopened.in_grace(US, Utc::now() + chrono::Duration::seconds(day)),
+            "a longer configured DID cache lengthens the grace"
+        );
+        assert!(!reopened.in_grace(US, Utc::now() + chrono::Duration::seconds(two_days)));
+        assert!(!reopened.in_grace("did:web:other.example.com", Utc::now()));
     }
 
     #[tokio::test]

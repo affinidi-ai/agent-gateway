@@ -1351,7 +1351,7 @@ impl ConnectionPointListenerManager {
             .await
     }
 
-    async fn restart_listener(
+    pub(crate) async fn restart_listener(
         &self,
         connection_point_id: &str,
         timeout: std::time::Duration,
