@@ -26,18 +26,24 @@ request reached over Fabric, and an Access Point or surface policy refusing a si
 request on any path send their deny reason to the caller, so it must not include `input` data the
 caller should not see. A gateway policy's `deny_reason` never reaches a caller, on the
 direct path or over Fabric; it is recorded in the audit only. When a surface or Transit Point
-policy refuses a request without a `deny_reason` of its own and a Trust Check of that request got
-no answer from its trust registry (`TRUST_REGISTRY_UNREACHABLE`, `QUERY_FAILED` or
+policy refuses a request without a `deny_reason` of its own and a Trust Check about the caller
+got no answer from its trust registry (`TRUST_REGISTRY_UNREACHABLE`, `QUERY_FAILED` or
 `QUERY_TIMEOUT`), the caller is told "trust registry could not be reached (`<code>`)", with the
-code only and never the check's detail, in the place the policy's `deny_reason` would take. On
-the direct and MCP proxy paths, on the sending gateway of a `fabric://` Target when its surface
-policy refuses after the Target's Trust Check (a Legacy SSE message there keeps the plain `403`),
-and on the receiving gateway of a request that arrived over Fabric, a single MCP JSON-RPC request
+code only and never the check's detail, in the place the policy's `deny_reason` would take. Only
+a caller-leg check, or a Transit Point's managed-agent check, counts: a target-leg check concerns
+the operator's own trust registry, not the caller, so its outage is never named to a caller. The
+reason is best effort: the gateway cannot tell which rule refused, so it names an unanswered
+check even when the policy refused for another rule. A policy that refuses for other reasons
+should give its own `deny_reason`, which always wins. On the direct and MCP proxy paths, and on
+the receiving gateway of a request that arrived over Fabric, a single MCP JSON-RPC request
 gets it after "Agent trust policy
 denied the request: " in its MCP error (a `tools/call` on a Legacy SSE session in the tool
 policy error), and any other request in the `403` message after "Agent trust policy denied the
 request: "; on the outbound path it follows "Request blocked by surface policy: ". A policy's
-own `deny_reason` still wins. A gateway policy may also define
+own `deny_reason` still wins. MCP tool gating is not a policy refusal and never gives this
+reason: a `tools/call` it blocks is answered "Tool is not available" whatever its Trust Checks
+returned, so a caller cannot tell a gated tool from a missing one (see
+[`MCP_TOOL_GATING.md`](MCP_TOOL_GATING.md)). A gateway policy may also define
 `data.gateway.policy.caller_deny`, evaluated once the caller's identity is resolved; see
 [Gateway caller rule](#gateway-caller-rule).
 

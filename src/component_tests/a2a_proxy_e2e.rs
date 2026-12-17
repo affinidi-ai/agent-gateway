@@ -682,10 +682,7 @@ async fn a2a_proxy_target_trust_check_uses_synthesized_agent_card_before_dispatc
         .await
         .expect("policy denial body");
     assert_eq!(body["error"], "Forbidden");
-    assert_eq!(
-        body["message"],
-        "Agent trust policy denied the request: trust registry could not be reached (TRUST_REGISTRY_UNREACHABLE)"
-    );
+    assert_eq!(body["message"], "Agent trust policy denied the request");
     assert_eq!(
         fake_direct_line
             .request_count

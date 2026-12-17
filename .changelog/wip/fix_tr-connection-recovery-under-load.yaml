@@ -79,9 +79,11 @@ changes:
         trust policy denied the request", or a generic tool refusal, with nothing pointing at the
         trust registry. When the policy gives no deny reason of its own, the caller is now told
         "trust registry could not be reached" with the trust check's code, never its detail, on
-        the direct, MCP proxy and outbound paths, by the sending gateway of a fabric:// Target
-        after its Target's Trust Check, and by the receiving gateway of a request that arrived
-        over Fabric. A policy's own deny reason still wins.
+        the direct, MCP proxy and outbound paths, and by the receiving gateway of a request that
+        arrived over Fabric. Only a check about the caller counts (a caller-leg check, or a
+        Transit Point's managed-agent check); a target-leg check concerns the operator's own
+        registry and is never named. A policy's own deny reason still wins. MCP tool gating keeps its own answer,
+        "Tool is not available", so a gated tool is never told apart from a missing one.
     - timestamp: '2026-12-16T10:00:00Z'
       title: Forget why a trust registry failed once it is connected again
       description: >-

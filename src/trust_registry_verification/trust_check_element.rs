@@ -476,10 +476,12 @@ const UNANSWERED_CODES: [&str; 3] = [
 
 /// The reason a caller is told when a policy refuses it without a reason of its
 /// own (none, or [`crate::policies::opa::DEFAULT_DENY_REASON`]) and a Trust
-/// Check of the request got no answer from its trust registry: "trust registry
-/// could not be reached (`<code>`)". Only the code is given, never the
-/// check's detail. `None` when the policy gave a reason or every check was
-/// answered.
+/// Check about the caller got no answer from its trust registry: "trust
+/// registry could not be reached (`<code>`)". Only caller-leg and managed-agent
+/// checks count, never a target-leg one, which concerns the operator's own
+/// registry rather than the caller. Only the code is given, never the check's
+/// detail. `None` when the policy gave a reason or no such check went
+/// unanswered.
 pub fn unreachable_registry_reason(
     policy_reason: Option<&str>,
     results: Option<&TrustCheckResultsContext>,
@@ -493,7 +495,6 @@ pub fn unreachable_registry_reason(
     results
         .caller
         .iter()
-        .chain(&results.target)
         .chain(&results.managed_agent)
         .filter_map(|result| result.error.as_ref())
         .find(|error| UNANSWERED_CODES.contains(&error.code.as_str()))
@@ -1120,20 +1121,22 @@ mod unreachable_registry_reason_tests {
     }
 
     #[test]
-    fn a_target_or_managed_agent_check_without_an_answer_counts_too() {
+    fn a_target_check_without_an_answer_is_never_named() {
         let target = TrustCheckResultsContext {
             target: vec![result(Some(("QUERY_TIMEOUT", "slow")))],
             ..Default::default()
         };
+
+        assert_eq!(unreachable_registry_reason(None, Some(&target)), None);
+    }
+
+    #[test]
+    fn a_managed_agent_check_without_an_answer_counts_too() {
         let managed_agent = TrustCheckResultsContext {
             managed_agent: vec![result(Some(("QUERY_FAILED", "send")))],
             ..Default::default()
         };
 
-        assert_eq!(
-            unreachable_registry_reason(None, Some(&target)),
-            Some("trust registry could not be reached (QUERY_TIMEOUT)".to_string())
-        );
         assert_eq!(
             unreachable_registry_reason(None, Some(&managed_agent)),
             Some("trust registry could not be reached (QUERY_FAILED)".to_string())
