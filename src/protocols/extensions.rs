@@ -1728,11 +1728,7 @@ pub fn should_forward_request_header(name: &str) -> bool {
 /// the caller's fault and is worth retrying, and `422` for everything else, as
 /// before, a payload the identity schema refuses among them.
 fn identity_failure(error: &anyhow::Error) -> (StatusCode, &'static str) {
-    if error.chain().any(|cause| {
-        cause
-            .downcast_ref::<crate::vta::VtaError>()
-            .is_some()
-    }) {
+    if crate::vta::error::is_trust_agent_failure(error) {
         return (StatusCode::SERVICE_UNAVAILABLE, crate::a2a::errors::ERR_IDENTITY_DID_FAILED);
     }
     (StatusCode::UNPROCESSABLE_ENTITY, crate::a2a::errors::ERR_IDENTITY_VALIDATION_FAILED)

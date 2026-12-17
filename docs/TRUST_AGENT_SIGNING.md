@@ -113,12 +113,14 @@ the gateway's key is never substituted. A caller whose identity needs that crede
 `503` (`identity_did_failed`), which is worth retrying; a payload the identity schema refuses is
 still `422`.
 
-A request is never sent without the presentation its surface puts in it. When the trust agent
-cannot be used for it (unreachable, a grant without `sign-jws` and `sign-document`, a context with
-no DID, a connection that is revoked, disabled or gone, or a used-up signing quota):
+On an Access Point and on Fabric send, a request is never sent without the presentation its
+surface puts in it. A Transit Point's own caller identity follows
+[Transit Point identity from its caller](SOURCE_AUTH.md#transit-point-identity-from-its-caller). When
+the trust agent cannot be used (unreachable, a grant without `sign-jws` and `sign-document`, a
+context with no DID, a connection that is revoked, disabled or gone, or a used-up signing quota):
 
-- a caller whose DID the gateway derives (from its API key, client certificate, a static
-  credential or a JWT claim) and cannot issue is refused before policy with `503` and the body
+- a caller whose DID the gateway derives (from its API key, client certificate or a JWT claim)
+  and cannot issue is refused before policy with `503` and the body
   `Caller identity could not be resolved`, recorded as `request_rejected` with reason
   `caller_identity_unresolved`;
 - a request whose presentation for the Target, or for the peer gateway of a `fabric://` Target,
@@ -132,7 +134,7 @@ No `vp_injected` record is written for a request that was not sent. A presentati
 signs only for the audit trail (`inject_vp` off and no Workload Binding) refuses nothing: the
 request is sent and its delegation records go out without a presentation. Neither does a caller
 DID the gateway holds no key for and no trust agent signs for, such as a `static` one: no
-presentation can be made for it, so the request is sent without one, as before. A request with
+presentation can be made for it, so the request is sent without one. A request with
 no place for a presentation, such as an A2A `tasks/get` with no message, is sent as it is, and no
 `vp_injected` record says a presentation went with it. The identity credential
 the gateway puts in an A2A response or stream is left out when it cannot be signed and the response
@@ -316,7 +318,8 @@ after five consecutive failures. A sign-in the trust agent refuses (`4xx`) is th
 call that needs a session for the next 5 seconds, so one request does not sign in again for each
 key it reads; a new control key signs in at once. A signing quota (`sign_quota_max` per `sign_quota_window_secs`,
 600 per minute by default) bounds what a looping or compromised caller can mint, and fails
-closed. The calls are counted in the [trust agent metrics](OBSERVABILITY.md#trust-agent-metrics).
+closed. A request's identity presentation is signed after policy and before any payment, so a
+request whose payment is then refused has still used the signatures it took. The calls are counted in the [trust agent metrics](OBSERVABILITY.md#trust-agent-metrics).
 
 ## Credential contexts
 

@@ -5698,7 +5698,9 @@ async fn proxy_charged_request(
             connection_guard
                 .decrement()
                 .await;
-            return Err(from_jwt_claim_without_claims());
+            let response = from_jwt_claim_without_claims();
+            record_caller_identity_refusal(&response, &audit_facts);
+            return Err(response);
         };
         match crate::identity::credential_identity::global_resolver()
             .resolve_verified_caller(inbound_identity, caller, None, None)
@@ -5726,10 +5728,12 @@ async fn proxy_charged_request(
                     connection_guard
                         .decrement()
                         .await;
-                    return Err(create_error_response(
+                    let response = create_error_response(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "from_jwt_claim requires a configured VC issuer",
-                    ));
+                    );
+                    record_caller_identity_refusal(&response, &audit_facts);
+                    return Err(response);
                 };
                 match issuer
                     .issue_or_get_caller_credential(
@@ -5817,10 +5821,12 @@ async fn proxy_charged_request(
                 connection_guard
                     .decrement()
                     .await;
-                return Err(create_error_response(
+                let response = create_error_response(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     &format!("from_jwt_claim could not derive identity: {e}"),
-                ));
+                );
+                record_caller_identity_refusal(&response, &audit_facts);
+                return Err(response);
             }
         }
     }
@@ -11386,9 +11392,10 @@ async fn handle_onboarding_request(
 ///
 /// Returns `Ok(None)` for other modes and on public/discovery paths, where
 /// source auth, Trust Check and surface OPA are bypassed (mirroring the
-/// `from_jwt_claim` resolution). A credential that cannot be derived is a
-/// `502` error response, except a `from_api_key` slot with no `api_key_id`,
-/// which is a fixed `500` counted as `api_key_id_missing`.
+/// `from_jwt_claim` resolution). A DID that cannot be issued refuses the
+/// request, `503` when the trust agent cannot be used and `502` otherwise; a
+/// credential that cannot be derived is a `502`, except a `from_api_key` slot
+/// with no `api_key_id`, which is a fixed `500` counted as `api_key_id_missing`.
 async fn resolve_configured_caller_identity(
     state: &ProxyState,
     method: &str,
@@ -11572,7 +11579,7 @@ pub(crate) const CALLER_IDENTITY_UNRESOLVED: &str = "Caller identity could not b
 /// issued: `503` when the trust agent that issues it could not be used, which is
 /// worth retrying, and `502` for any other issuer failure.
 fn did_issuance_failure_status(error: &anyhow::Error) -> StatusCode {
-    if names_a_trust_agent_failure(error) {
+    if crate::vta::error::is_trust_agent_failure(error) {
         StatusCode::SERVICE_UNAVAILABLE
     } else {
         StatusCode::BAD_GATEWAY
@@ -11589,14 +11596,6 @@ fn names_no_holder_key(error: &anyhow::Error) -> bool {
     })
 }
 
-/// Whether a trust agent failure is among the causes of `error`.
-fn names_a_trust_agent_failure(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        cause
-            .downcast_ref::<crate::vta::VtaError>()
-            .is_some()
-    })
-}
 const CALLER_IDENTITY_NEEDS_API_KEY: &str = "Caller identity requires API key authentication";
 
 /// Whether the configured caller identity runs on this request. It fills in
@@ -12022,7 +12021,9 @@ fn from_jwt_claim_without_claims() -> Response {
 /// identified by its key id and reports `source_auth`; a plain API Key by its
 /// `secret_id`, shared by every value in the secret, and reports `unverified`.
 /// A caller-attributable auth failure resolves no identity, leaving the
-/// decision to policy, as does a VC issuer that is missing or fails. A caller
+/// decision to policy, as does a missing VC issuer; a VC issuer that fails to
+/// issue the DID refuses the request, `503` when the trust agent cannot be used
+/// and `502` otherwise. A caller
 /// verified by another method never gets here (see
 /// [`crate::config::agent_surface::AgentSurface::inbound_identity_reads`]); no
 /// verified API key, or an unusable one, refuses the request with a fixed body.
@@ -12710,7 +12711,17 @@ async fn handle_fabric_request_inner(
             connection_guard
                 .decrement()
                 .await;
-            return Err(from_jwt_claim_without_claims());
+            let response = from_jwt_claim_without_claims();
+            record_caller_identity_refusal(
+                &response,
+                &crate::audit::request_events::RequestFacts {
+                    surface_id: config_id,
+                    channel_name,
+                    trace_id: Some(&trace_id),
+                    via_fabric: false,
+                },
+            );
+            return Err(response);
         };
         match crate::identity::credential_identity::global_resolver()
             .resolve_verified_caller(inbound_identity, caller, None, None)
@@ -12738,10 +12749,20 @@ async fn handle_fabric_request_inner(
                     connection_guard
                         .decrement()
                         .await;
-                    return Err(create_error_response(
+                    let response = create_error_response(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "from_jwt_claim requires a configured VC issuer",
-                    ));
+                    );
+                    record_caller_identity_refusal(
+                        &response,
+                        &crate::audit::request_events::RequestFacts {
+                            surface_id: config_id,
+                            channel_name,
+                            trace_id: Some(&trace_id),
+                            via_fabric: false,
+                        },
+                    );
+                    return Err(response);
                 };
                 match issuer
                     .issue_or_get_caller_credential(
@@ -12837,10 +12858,20 @@ async fn handle_fabric_request_inner(
                 connection_guard
                     .decrement()
                     .await;
-                return Err(create_error_response(
+                let response = create_error_response(
                     StatusCode::UNPROCESSABLE_ENTITY,
                     &format!("from_jwt_claim could not derive identity: {e}"),
-                ));
+                );
+                record_caller_identity_refusal(
+                    &response,
+                    &crate::audit::request_events::RequestFacts {
+                        surface_id: config_id,
+                        channel_name,
+                        trace_id: Some(&trace_id),
+                        via_fabric: false,
+                    },
+                );
+                return Err(response);
             }
         }
     }
@@ -18831,7 +18862,7 @@ pub(crate) fn refuse_without_target_presentation(
 /// `503` when a trust agent could not be used for the presentation, `500` for
 /// any other failure.
 fn target_presentation_failure_status(error: &anyhow::Error) -> StatusCode {
-    if names_a_trust_agent_failure(error) {
+    if crate::vta::error::is_trust_agent_failure(error) {
         StatusCode::SERVICE_UNAVAILABLE
     } else {
         StatusCode::INTERNAL_SERVER_ERROR
@@ -31537,7 +31568,9 @@ mod fabric_send_tests {
             &self,
             _payload: crate::identity::ssi::vp_issuer::VpIssuerPayload<'a>,
         ) -> anyhow::Result<serde_json::Value> {
-            Err(crate::vta::VtaError::Transport("connection refused".to_string()).into())
+            let error = crate::vta::VtaError::Transport("connection refused".to_string());
+            let context = format!("attaching a holder proof through the VTA: {error}");
+            Err(anyhow::Error::new(error).context(context))
         }
     }
 

@@ -2157,7 +2157,7 @@ Per-key caller identity therefore needs an API Key Provider.
   connection that is revoked, disabled or gone, or a used-up signing quota), which is worth
   retrying, and `502` for any other issuer failure. The VP Audit Log records a
   `request_rejected` at the `admission` stage with reason `caller_identity_unresolved`. The same
-  holds for the inbound `from_mtls`, `static` and `from_jwt_claim` identities.
+  holds for the inbound `from_mtls` and `from_jwt_claim` identities.
 - Fabric receive does not use this mode; the request body sets the caller there (see
   [`FABRIC.md`](FABRIC.md)).
 
@@ -2439,8 +2439,8 @@ was created in. A key used as both a Managed Agent (protected slot or Transit Po
 surfaces, resolves to that same DID in both roles, and a save that uses one key in both roles
 is accepted. A record with no role takes the role of the next request that uses it. When only
 the role cannot be recorded, the request still resolves the record's DID. A store that cannot
-write the record fails a Managed Agent's request; a caller then resolves no identity and policy
-decides (see the request-time refusals below).
+write the record fails a Managed Agent's request, and a caller's request too: it is refused with
+`502` (see [`from_api_key` on the inbound slot](#from_api_key-on-the-inbound-slot)).
 
 #### One key in both roles
 

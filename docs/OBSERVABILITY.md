@@ -1027,10 +1027,12 @@ Reasons are fixed codes; no record carries a credential, token or validator mess
     `mcp_admission` (MCP transport rules: Origin, header size, mirrored method or protocol
     headers, HTTP method, per-request capabilities, `_meta`), `extension_rejected` (request
     extension rules, and an inbound identity that is missing or invalid),
-    `caller_identity_unresolved` (the caller's configured identity, from its API key, client
-    certificate, a static credential or a JWT claim, could not be resolved: `503` when its trust
-    agent cannot be used, `502` for another issuer failure, `500` for a misconfigured surface;
-    on the direct path and on Fabric send),
+    `caller_identity_unresolved` (the caller's configured identity, or on a surface with no
+    inbound identity the managed agent's own, could not be resolved: a DID from an API key, a
+    client certificate or a JWT claim that could not be issued, `503` when its trust agent cannot
+    be used and `502` for another issuer failure; a token without the claim a `from_jwt_claim`
+    identity reads, `422`; or a misconfigured surface, `500`; on the direct path and on Fabric
+    send),
     `consent_identity_required` (credential delegation for an anonymous caller, and on Fabric
     receive for a request whose caller the receiving surface did not verify),
     `access_point_not_ready` (a closed Access Point without source authentication, logged with

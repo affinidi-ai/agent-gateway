@@ -174,7 +174,10 @@ impl crate::vta::vp_issuer::VtaClients for RegistryVtaClients {
         registry
             .client(connection_id)
             .await
-            .map_err(|e| anyhow!("reaching trust agent `{connection_id}`: {}", e.log_detail()))
+            .map_err(|e| {
+                let context = format!("reaching trust agent `{connection_id}`: {}", e.log_detail());
+                anyhow::Error::new(e).context(context)
+            })
     }
 }
 
