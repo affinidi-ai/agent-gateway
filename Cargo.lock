@@ -655,6 +655,7 @@ dependencies = [
  "affinidi-did-authentication",
  "affinidi-did-common 0.6.6",
  "affinidi-did-resolver-cache-sdk",
+ "affinidi-encoding",
  "affinidi-messaging-didcomm",
  "affinidi-messaging-sdk",
  "affinidi-secrets-resolver 0.7.5",

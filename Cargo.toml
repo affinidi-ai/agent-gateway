@@ -282,6 +282,8 @@ rustls-pki-types = "1"
 [dev-dependencies]
 # Builds the exact authentication error a mediator returns for a DID it does not admit.
 affinidi-did-authentication = "0.7.0"
+# Spells an ML-DSA-87 did:key the way the did:key spec requires (`did:key:u…#vm`).
+affinidi-encoding = "0.2.4"
 tempfile = "3.24.0"
 ts-rs = "11.0"
 cucumber = { version = "0.23", features = ["macros"] }
