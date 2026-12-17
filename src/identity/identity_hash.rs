@@ -2,8 +2,9 @@
 //!
 //! This module provides canonical hash computation for agent identities.
 //! Every identity hashed here gets the same hash from the same fields, whichever path produced
-//! it, so those fields name one identity across all of them. `POST /v1/identity/issue` hashes its fields with `filesystem::calculate_identity_hash`
-//! instead, and a transit token identity's hash also covers its surface's tenant.
+//! it, so those fields name one identity across all of them. `POST /v1/identity/issue` hashes
+//! its fields with `filesystem::calculate_identity_hash` instead, and a transit token identity's
+//! hash also covers its surface's tenant.
 
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
