@@ -37,11 +37,10 @@ async fn gateway_is_connected_to_a_trust_registry(
     await_status(world, gw, "connected").await;
 }
 
-#[when(expr = "the trust registry reports {string} to gateway {int}")]
+#[when(expr = "the trust registry reports {string} to the gateway")]
 async fn the_trust_registry_reports(
     world: &mut G2gWorld,
     code: String,
-    _gw: usize,
 ) {
     world
         .trust_registry_stub
@@ -52,6 +51,9 @@ async fn the_trust_registry_reports(
         .expect("the report is sent through the mediator");
 }
 
+/// The stand-in answers after any report it sent, over the same mediator
+/// queue, and the gateway reads its messages in order: an answer shows that
+/// an earlier report reached the gateway and was handled.
 #[then(expr = "gateway {int} still gets answers from the trust registry")]
 async fn gateway_still_gets_answers(
     world: &mut G2gWorld,
@@ -81,57 +83,92 @@ async fn gateway_shows_the_trust_registry_as(
     await_status(world, gw, &status).await;
 }
 
-/// The operator's evidence that the mediator, not the registry, is failing
-/// trust checks: the gateway's mediator limit counter for this registry.
-#[then(expr = "gateway {int} counts the mediator limiting the trust registry as {string}")]
-async fn gateway_counts_the_mediator_limit(
+/// A limit the registry sends itself is the registry's, not the mediator's.
+#[then(expr = "gateway {int} does not count the mediator limiting the trust registry as {string}")]
+async fn gateway_does_not_count_the_mediator_limit(
     world: &mut G2gWorld,
     gw: usize,
     reason: String,
 ) {
-    let id = registry_id(world).to_string();
-    let deadline = Instant::now() + SETTLE;
-    loop {
-        let exposition = world
-            .harness()
-            .gw(gw)
-            .admin
-            .prometheus_metrics()
-            .await
-            .expect("the gateway's metrics are scraped");
-        let counted = exposition
-            .lines()
-            .filter(|line| line.starts_with("agent_gateway_trust_registry_mediator_limited_total{"))
-            .filter(|line| line.contains(&format!("trust_registry_id=\"{id}\"")))
-            .filter(|line| line.contains(&format!("reason=\"{reason}\"")))
-            .filter_map(|line| {
-                line.rsplit(' ')
-                    .next()?
-                    .parse::<f64>()
-                    .ok()
-            })
-            .sum::<f64>();
-        if counted >= 1.0 {
-            return;
-        }
-        assert!(Instant::now() < deadline, "no mediator limit counted for the trust registry as {reason}");
+    assert_eq!(
+        mediator_limits_counted(world, gw, &reason).await,
+        0.0,
+        "a limit the trust registry sent was counted as the mediator's"
+    );
+}
+
+async fn mediator_limits_counted(
+    world: &G2gWorld,
+    gw: usize,
+    reason: &str,
+) -> f64 {
+    let id = registry_id(world);
+    world
+        .harness()
+        .gw(gw)
+        .admin
+        .prometheus_metrics()
+        .await
+        .expect("the gateway's metrics are scraped")
+        .lines()
+        .filter(|line| line.starts_with("agent_gateway_trust_registry_mediator_limited_total{"))
+        .filter(|line| line.contains(&format!("trust_registry_id=\"{id}\"")))
+        .filter(|line| line.contains(&format!("reason=\"{reason}\"")))
+        .filter_map(|line| {
+            line.rsplit(' ')
+                .next()?
+                .parse::<f64>()
+                .ok()
+        })
+        .sum::<f64>()
+}
+
+/// What changes the status reaches the gateway at no set time, so the
+/// registry must stay in it for a while rather than merely be in it once.
+#[then(regex = r"^gateway (\d+) keeps the trust registry (connected|failed)$")]
+async fn gateway_keeps_the_trust_registry(
+    world: &mut G2gWorld,
+    gw: usize,
+    status: String,
+) {
+    let until = Instant::now() + HOLD;
+    while Instant::now() < until {
+        assert_eq!(status_of(world, gw).await, status, "the trust registry did not stay {status}");
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }
 
-/// The report reaches the gateway at no set time, so the registry must stay
-/// connected for a while rather than merely be connected once.
-#[then(expr = "gateway {int} keeps the trust registry connected")]
-async fn gateway_keeps_the_trust_registry_connected(
+/// The gateway restarts holding the registry as Failed, as a mediator outage
+/// (a temporary reason) or a rejection left it.
+#[when(regex = r"^gateway (\d+) restarts with the trust registry failed (for a temporary reason|by a rejection)$")]
+async fn gateway_restarts_with_the_trust_registry_failed(
     world: &mut G2gWorld,
     gw: usize,
+    why: String,
 ) {
-    let until = Instant::now() + HOLD;
-    while Instant::now() < until {
-        let status = status_of(world, gw).await;
-        assert_eq!(status, "connected", "the trust registry did not stay connected");
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
+    let id = registry_id(world).to_string();
+    let failure_kind = if why == "by a rejection" {
+        "rejected"
+    } else {
+        "temporary"
+    };
+    world
+        .harness_mut()
+        .restart_gateway_after_storage_edit(gw, |base_dir| {
+            use anyhow::Context as _;
+            let path = base_dir
+                .join("_storage/trust_registries")
+                .join(format!("{id}.json"));
+            let mut record: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?,
+            )?;
+            record["connection_status"] = serde_json::json!("failed");
+            record["failure_kind"] = serde_json::json!(failure_kind);
+            std::fs::write(&path, serde_json::to_string_pretty(&record)?)?;
+            Ok(())
+        })
+        .await
+        .unwrap_or_else(|error| panic!("{error:#}"));
 }
 
 fn registry_id(world: &G2gWorld) -> &str {

@@ -1750,6 +1750,31 @@ fn transit_point_has_policy_denying_unless_trust_checks_ok(
     transit_point: String,
     leg: String,
 ) {
+    transit_point_policy_on_trust_checks(
+        world,
+        &transit_point,
+        &leg,
+        "deny_reason := \"Calling agent is not recognised\" if not allow",
+    );
+}
+
+#[given(
+    regex = r#"^transit point "([^"]+)" has a policy that denies unless every (target|managed-agent) Trust Check succeeded, with no deny reason$"#
+)]
+fn transit_point_has_policy_denying_unless_trust_checks_ok_without_reason(
+    world: &mut SurfaceWorld,
+    transit_point: String,
+    leg: String,
+) {
+    transit_point_policy_on_trust_checks(world, &transit_point, &leg, "");
+}
+
+fn transit_point_policy_on_trust_checks(
+    world: &mut SurfaceWorld,
+    transit_point: &str,
+    leg: &str,
+    deny_reason_rule: &str,
+) {
     let results = leg.replace('-', "_");
     let policy_id = format!("bdd-trust-check-deny-on-{leg}-failure-{}", uuid::Uuid::new_v4());
     let rego = format!(
@@ -1761,10 +1786,10 @@ allow if {{
     count([r | r := input.trust_check_results.{results}[_]; r.ok == false]) == 0
 }}
 
-deny_reason := "Calling agent is not recognised" if not allow
+{deny_reason_rule}
 "#
     );
-    transit_point_config_mut(world, &transit_point).policy = Some(PolicyDefinitionFixture::new(
+    transit_point_config_mut(world, transit_point).policy = Some(PolicyDefinitionFixture::new(
         policy_id,
         format!("BDD Transit Point policy: deny unless every {leg} Trust Check succeeded"),
         &rego,

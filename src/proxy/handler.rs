@@ -13230,13 +13230,24 @@ async fn handle_fabric_request_inner(
                     connection_guard
                         .decrement()
                         .await;
-                    return Err(surface_policy_refusal_plain_on_legacy_sse(
+                    if legacy_sse_message {
+                        return Err(surface_policy_refusal_plain_on_legacy_sse(
+                            &state.surface,
+                            &body_bytes,
+                            None,
+                            true,
+                        ));
+                    }
+                    return Err(surface_policy_denied_response(
                         &state.surface,
                         &body_bytes,
                         decision
                             .authored_reason
                             .as_deref(),
-                        legacy_sse_message,
+                        policy_input
+                            .trust_check_results
+                            .as_ref(),
+                        false,
                     ));
                 }
                 Err(e) => {

@@ -32,6 +32,63 @@ pub enum TrustRegistryConnectionStatus {
     Failed,
 }
 
+/// Why the mediator between the gateway and a trust registry limited or could
+/// not deliver that connection's traffic: the `reason` label of
+/// `agent_gateway_trust_registry_mediator_limited_total`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediatorLimit {
+    /// The recipient's queue or the mediator's forwarding queue is full.
+    QueueFull,
+    /// Another of the mediator's limits, such as its rate limit.
+    RateLimited,
+    /// The mediator dropped a message after its forwarding retries.
+    ForwardAbandoned,
+    /// The mediator's storage is full.
+    StorageFull,
+    /// The mediator could not resolve a DID, such as a forward's next hop.
+    DidResolve,
+    /// A Trust Tasks refusal marked retryable.
+    Retryable,
+    /// A query could not be handed to the mediator before its deadline.
+    ForwardTimeout,
+}
+
+impl MediatorLimit {
+    pub const ALL: [Self; 7] = [
+        Self::QueueFull,
+        Self::RateLimited,
+        Self::ForwardAbandoned,
+        Self::StorageFull,
+        Self::DidResolve,
+        Self::Retryable,
+        Self::ForwardTimeout,
+    ];
+
+    /// The metric's `reason` label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::QueueFull => "queue_full",
+            Self::RateLimited => "rate_limited",
+            Self::ForwardAbandoned => "forward_abandoned",
+            Self::StorageFull => "storage_full",
+            Self::DidResolve => "did_resolve",
+            Self::Retryable => "retryable",
+            Self::ForwardTimeout => "forward_timeout",
+        }
+    }
+
+    /// What an operator checks on the mediator.
+    pub fn hint(self) -> &'static str {
+        match self {
+            Self::StorageFull => "The mediator's storage is full and needs its operator",
+            Self::DidResolve => "The mediator could not resolve a DID; check its DID resolver",
+            Self::QueueFull | Self::RateLimited | Self::ForwardAbandoned | Self::Retryable | Self::ForwardTimeout => {
+                "Check the mediator's rate and queue limits"
+            }
+        }
+    }
+}
+
 /// Why a registry is Failed: for a reason that clears by itself, which the
 /// gateway retries in the background, or because it was rejected, which needs a
 /// manual reconnect. A Failed registry with no recorded kind is treated as
@@ -190,6 +247,49 @@ impl TrustRegistry {
                 registry
             }
         }
+    }
+
+    /// Move the connection to `status`, keeping `failure_kind` in step: Failed
+    /// is a rejection, any other new status clears why it failed, and staying in
+    /// the same status keeps it, so a background retry's attempt still reads as
+    /// one. A failure a background retry recovers is [`Self::fail_temporarily`].
+    pub fn set_connection_status(
+        &mut self,
+        status: TrustRegistryConnectionStatus,
+    ) {
+        self.failure_kind = match status {
+            TrustRegistryConnectionStatus::Failed => Some(FailureKind::Rejected),
+            _ if status == self.connection_status => self.failure_kind,
+            _ => None,
+        };
+        self.connection_status = status;
+    }
+
+    /// Mark the registry Failed for a reason a background retry recovers.
+    pub fn fail_temporarily(&mut self) {
+        self.connection_status = TrustRegistryConnectionStatus::Failed;
+        self.failure_kind = Some(FailureKind::Temporary);
+    }
+
+    /// Whether the registry is being recovered by a background retry: Failed
+    /// for a temporary reason, or Connecting while an attempt runs.
+    pub fn is_recovering(&self) -> bool {
+        self.failure_kind == Some(FailureKind::Temporary)
+            && matches!(
+                self.connection_status,
+                TrustRegistryConnectionStatus::Failed | TrustRegistryConnectionStatus::Connecting
+            )
+    }
+
+    /// Show Connecting while a background retry's attempt runs, for a registry
+    /// Failed for a temporary reason. Whether the record changed.
+    pub fn begin_recovery_attempt(&mut self) -> bool {
+        let failed_for_now = self.connection_status == TrustRegistryConnectionStatus::Failed
+            && self.failure_kind == Some(FailureKind::Temporary);
+        if failed_for_now {
+            self.connection_status = TrustRegistryConnectionStatus::Connecting;
+        }
+        failed_for_now
     }
 
     /// Whether a reconnect of this registry waits for the registry to answer a
@@ -466,6 +566,109 @@ pub struct UpdateReferenceFieldRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn registry_in(
+        status: TrustRegistryConnectionStatus,
+        failure_kind: Option<FailureKind>,
+    ) -> TrustRegistry {
+        let mut registry = TrustRegistry::new(
+            "registry".into(),
+            String::new(),
+            "https://registry.example/oob".into(),
+            DidMethod::default(),
+        );
+        registry.connection_status = status;
+        registry.failure_kind = failure_kind;
+        registry
+    }
+
+    #[test]
+    fn every_mediator_limit_reason_is_documented_with_a_distinct_label() {
+        let docs = include_str!("../../docs/OBSERVABILITY.md");
+        let labels: std::collections::HashSet<&str> = MediatorLimit::ALL
+            .iter()
+            .map(|reason| reason.label())
+            .collect();
+        assert_eq!(labels.len(), MediatorLimit::ALL.len());
+        for label in labels {
+            assert!(docs.contains(&format!("| `{label}` |")), "docs/OBSERVABILITY.md lists no `{label}` row");
+        }
+    }
+
+    #[test]
+    fn leaving_failed_clears_why_the_registry_failed() {
+        for next in [
+            TrustRegistryConnectionStatus::Connected,
+            TrustRegistryConnectionStatus::AwaitingApproval,
+            TrustRegistryConnectionStatus::Connecting,
+        ] {
+            for kind in [FailureKind::Temporary, FailureKind::Rejected] {
+                let mut registry = registry_in(TrustRegistryConnectionStatus::Failed, Some(kind));
+
+                registry.set_connection_status(next.clone());
+
+                assert_eq!(registry.connection_status, next);
+                assert_eq!(registry.failure_kind, None, "{kind:?} → {next:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_status_change_away_from_a_recovery_attempt_clears_its_temporary_reason() {
+        let mut registry = registry_in(TrustRegistryConnectionStatus::Connecting, Some(FailureKind::Temporary));
+
+        registry.set_connection_status(TrustRegistryConnectionStatus::Connected);
+
+        assert_eq!(registry.failure_kind, None);
+        assert!(!registry.is_recovering());
+    }
+
+    #[test]
+    fn staying_in_a_status_keeps_a_recovery_attempt_recovering() {
+        let mut registry = registry_in(TrustRegistryConnectionStatus::Connecting, Some(FailureKind::Temporary));
+
+        registry.set_connection_status(TrustRegistryConnectionStatus::Connecting);
+
+        assert_eq!(registry.failure_kind, Some(FailureKind::Temporary));
+        assert!(registry.is_recovering());
+    }
+
+    #[test]
+    fn failed_is_a_rejection_unless_marked_temporary() {
+        let mut registry = registry_in(TrustRegistryConnectionStatus::Failed, Some(FailureKind::Temporary));
+        registry.set_connection_status(TrustRegistryConnectionStatus::Failed);
+        assert_eq!(registry.failure_kind, Some(FailureKind::Rejected));
+
+        let mut registry = registry_in(TrustRegistryConnectionStatus::Connected, None);
+        registry.fail_temporarily();
+        assert_eq!(registry.connection_status, TrustRegistryConnectionStatus::Failed);
+        assert_eq!(registry.failure_kind, Some(FailureKind::Temporary));
+    }
+
+    #[test]
+    fn only_a_temporary_failure_begins_a_recovery_attempt() {
+        let mut temporary = registry_in(TrustRegistryConnectionStatus::Failed, Some(FailureKind::Temporary));
+        assert!(temporary.begin_recovery_attempt());
+        assert_eq!(temporary.connection_status, TrustRegistryConnectionStatus::Connecting);
+        assert!(temporary.is_recovering());
+
+        for (status, kind) in [
+            (TrustRegistryConnectionStatus::Failed, Some(FailureKind::Rejected)),
+            (TrustRegistryConnectionStatus::Failed, None),
+            (TrustRegistryConnectionStatus::Connected, Some(FailureKind::Temporary)),
+        ] {
+            let mut registry = registry_in(status.clone(), kind);
+            assert!(!registry.begin_recovery_attempt(), "{status:?} {kind:?}");
+            assert_eq!(registry.connection_status, status);
+        }
+    }
+
+    #[test]
+    fn a_stale_temporary_reason_on_a_settled_registry_is_not_recovering() {
+        for status in [TrustRegistryConnectionStatus::Connected, TrustRegistryConnectionStatus::AwaitingApproval] {
+            assert!(!registry_in(status, Some(FailureKind::Temporary)).is_recovering());
+        }
+    }
 
     #[test]
     fn query_did_prefers_the_canonical_then_the_registry_then_the_inviter_did() {

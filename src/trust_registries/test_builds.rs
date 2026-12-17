@@ -21,6 +21,8 @@ pub(crate) enum Outcome {
     Hold(Arc<Notify>),
     /// Create the client, notify the gate, then never finish.
     Stall(Arc<Notify>),
+    /// Wait until the gate is notified, then fail.
+    HoldThenFail(Arc<Notify>, String),
 }
 
 struct Installed {
@@ -115,6 +117,10 @@ pub(super) async fn run(
         Outcome::Hold(gate) => {
             gate.notified().await;
             Some(Ok(connect().await))
+        }
+        Outcome::HoldThenFail(gate, reason) => {
+            gate.notified().await;
+            Some(Err(reason))
         }
         Outcome::Stall(held) => {
             let _client = connect().await;

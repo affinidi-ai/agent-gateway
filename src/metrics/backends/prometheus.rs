@@ -257,14 +257,9 @@ lazy_static! {
     };
 
     /// A mediator limiting a trust registry connection (labeled by trust_registry_id, reason).
-    /// `reason` = `queue_full` | `rate_limited` | `forward_abandoned` | `storage_full` | `did_resolve` |
-    /// `retryable` | `forward_timeout`.
+    /// `reason` is a [`crate::trust_registries::types::MediatorLimit`] label.
     pub static ref TRUST_REGISTRY_MEDIATOR_LIMITED: IntCounterVec = {
-        let opts = Opts::new(
-            names::TRUST_REGISTRY_MEDIATOR_LIMITED_TOTAL,
-            "Times a mediator limited a trust registry connection \
-             (reason = queue_full|rate_limited|forward_abandoned|storage_full|did_resolve|retryable|forward_timeout)",
-        );
+        let opts = Opts::new(names::TRUST_REGISTRY_MEDIATOR_LIMITED_TOTAL, mediator_limited_help());
         let counter = IntCounterVec::new(opts, &["trust_registry_id", "reason"]).unwrap();
         REGISTRY.register(Box::new(counter.clone())).unwrap();
         counter
@@ -1002,15 +997,23 @@ pub fn track_trust_check(
     }
 }
 
+/// The help text of `agent_gateway_trust_registry_mediator_limited_total`,
+/// listing every reason it is labelled with.
+fn mediator_limited_help() -> String {
+    let reasons: Vec<&str> = crate::trust_registries::types::MediatorLimit::ALL
+        .iter()
+        .map(|reason| reason.label())
+        .collect();
+    format!("Times a mediator limited a trust registry connection (reason = {})", reasons.join("|"))
+}
+
 /// Track a mediator limiting the trust registry connection `trust_registry_id`.
-///
-/// `reason` = `queue_full` | `rate_limited` | `forward_abandoned` | `retryable` | `forward_timeout`
 pub fn track_trust_registry_mediator_limited(
     trust_registry_id: &str,
-    reason: &str,
+    reason: crate::trust_registries::types::MediatorLimit,
 ) {
     TRUST_REGISTRY_MEDIATOR_LIMITED
-        .with_label_values(&[trust_registry_id, reason])
+        .with_label_values(&[trust_registry_id, reason.label()])
         .inc();
 }
 
@@ -1256,6 +1259,14 @@ mod tests {
         track_a2a_protocol_version, track_audit_sink_rebuild_failed, track_fabric_forward_received, track_payment_gate,
         track_payment_gate_request,
     };
+
+    #[test]
+    fn the_mediator_limited_help_lists_every_reason() {
+        let help = super::mediator_limited_help();
+        for reason in crate::trust_registries::types::MediatorLimit::ALL {
+            assert!(help.contains(reason.label()), "{help}");
+        }
+    }
 
     #[test]
     fn a_payment_gate_call_is_counted_by_outcome_and_timed_and_a_refusal_is_only_counted() {

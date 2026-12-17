@@ -251,6 +251,16 @@ impl Liveness {
         }
     }
 
+    /// Whether the websocket delivered something at or after `since`.
+    fn heard_since(
+        &self,
+        since: Instant,
+    ) -> bool {
+        self.0
+            .lock()
+            .is_ok_and(|last| last.is_some_and(|last| last >= since))
+    }
+
     pub(super) fn heard_within(
         &self,
         window: Duration,
@@ -283,10 +293,47 @@ struct PendingQuery {
     waiters: ResponseWaiters,
     thid: String,
     answered: bool,
+    /// Set while the query is being forwarded or awaits its answer, and taken
+    /// once `send_and_await` settles it. Still set on drop, the query was
+    /// cancelled, as by a Trust Check's own timeout, at that stage.
+    in_flight: Option<InFlight>,
+}
+
+/// The `trust_registry_id` metric label of every temporary connection.
+pub(super) const TEMPORARY_METRIC_LABEL: &str = "temporary";
+
+/// A query `send_and_await` has not settled yet.
+struct InFlight {
+    metric_label: String,
+    liveness: Liveness,
+    sent_at: Instant,
+    forwarded: bool,
+}
+
+impl InFlight {
+    /// A query that gave up: the next query checks a websocket that delivered
+    /// nothing since this one was sent, and a forward that ran out of time is
+    /// counted as the mediator stalling it.
+    fn give_up(
+        self,
+        timed_out: bool,
+    ) {
+        if timed_out && !self.forwarded {
+            crate::metrics::backends::prometheus::track_trust_registry_mediator_limited(
+                &self.metric_label,
+                super::types::MediatorLimit::ForwardTimeout,
+            );
+        }
+        self.liveness
+            .forget_unless_heard_since(self.sent_at);
+    }
 }
 
 impl Drop for PendingQuery {
     fn drop(&mut self) {
+        if let Some(in_flight) = self.in_flight.take() {
+            in_flight.give_up(true);
+        }
         if self.answered {
             return;
         }
@@ -390,6 +437,17 @@ impl TrustRegistryConnection {
         other: &TrustRegistryConnection,
     ) -> bool {
         Arc::ptr_eq(self.client.atm(), other.client.atm())
+    }
+
+    /// The `trust_registry_id` label this connection's metrics carry: its
+    /// registry's id, or one fixed label for every temporary connection, whose
+    /// throwaway id would add a series per connection.
+    pub(super) fn metric_label(&self) -> &str {
+        if self.is_temporary {
+            TEMPORARY_METRIC_LABEL
+        } else {
+            &self.trust_registry_id
+        }
     }
 
     /// Whether this connection is addressed to `did`, by its canonical or transport DID.
@@ -547,9 +605,15 @@ pub enum TrustRegistryError {
 
 impl TrustRegistryError {
     /// True only for a refusal whose code says a record already holds the key
-    /// written: [`TR_CONFLICT_CODE`] or [`PUT_ALREADY_EXISTS`].
+    /// written: [`TR_CONFLICT_CODE`] or [`PUT_ALREADY_EXISTS`]. A refusal the
+    /// mediator sent counts too, since the mediator relays the registry's
+    /// conflict under that code when it translates the registry's answer.
     pub fn is_conflict(&self) -> bool {
-        matches!(self, Self::ProblemReport(code, _) if code == TR_CONFLICT_CODE || code == PUT_ALREADY_EXISTS)
+        matches!(
+            self,
+            Self::ProblemReport(code, _) | Self::MediatorRefusal(code, _)
+                if code == TR_CONFLICT_CODE || code == PUT_ALREADY_EXISTS
+        )
     }
 
     /// True only for a Trust Task refused because the gateway may not do what it asked.
@@ -1082,7 +1146,10 @@ impl TrustRegistryListenerManager {
         migrated
     }
 
-    /// Reconnect every reconnectable trust registry from persisted state.
+    /// Reconnect every reconnectable trust registry from persisted state,
+    /// including one Failed for a temporary reason, whose background retry a
+    /// restart or a spell in Standby ended; a rejected registry still waits for
+    /// a manual reconnect. A failed attempt goes on retrying in the background.
     /// Idempotent: registries that already have a live connection are skipped.
     /// Returns the number of registries newly reconnected.
     pub async fn reconnect_all_from_store(&self) -> usize {
@@ -1119,12 +1186,16 @@ impl TrustRegistryListenerManager {
         let mut reconnected = 0usize;
         let mut awaiting_confirmation = Vec::new();
         for tr in registries {
-            if !matches!(
-                tr.connection_status,
-                TrustRegistryConnectionStatus::Connected
-                    | TrustRegistryConnectionStatus::AwaitingApproval
-                    | TrustRegistryConnectionStatus::Connecting
-            ) {
+            let temporarily_failed = tr.connection_status == TrustRegistryConnectionStatus::Failed
+                && tr.failure_kind == Some(super::types::FailureKind::Temporary);
+            if !temporarily_failed
+                && !matches!(
+                    tr.connection_status,
+                    TrustRegistryConnectionStatus::Connected
+                        | TrustRegistryConnectionStatus::AwaitingApproval
+                        | TrustRegistryConnectionStatus::Connecting
+                )
+            {
                 continue;
             }
 
@@ -1145,6 +1216,10 @@ impl TrustRegistryListenerManager {
                 continue;
             }
 
+            if temporarily_failed {
+                self.begin_recovery_attempt(&tr.id)
+                    .await;
+            }
             let outcome = match self
                 .request_build(BuildKey::Stored(tr.id.clone()), BuildPlan::Stored { allow_failed: false }, None)
                 .await
@@ -2136,9 +2211,15 @@ impl TrustRegistryListenerManager {
                     trust_registry_id, e
                 ))
             })?;
-        Ok(registry
-            .filter(|registry| registry.connection_status == TrustRegistryConnectionStatus::Failed)
-            .map(|registry| marked_failed(trust_registry_id, registry.failure_kind)))
+        let Some(registry) =
+            registry.filter(|registry| registry.connection_status == TrustRegistryConnectionStatus::Failed)
+        else {
+            return Ok(None);
+        };
+        Ok(Some(
+            self.marked_failed(trust_registry_id, registry.failure_kind)
+                .await,
+        ))
     }
 
     /// Get active connection count
@@ -2472,9 +2553,10 @@ impl TrustRegistryListenerManager {
         ownership
             .builds
             .insert(key.clone(), outcome_rx.clone());
+        let replaces_stale = stale.is_some();
         tokio::spawn(async move {
             manager
-                .run_build(key, plan, outcome_tx)
+                .run_build(key, plan, replaces_stale, outcome_tx)
                 .await
         });
         Ok(Pending::Building(outcome_rx))
@@ -2522,21 +2604,25 @@ impl TrustRegistryListenerManager {
     }
 
     /// Run one build to completion, whether or not anyone still waits for it,
-    /// then publish its outcome and retire it. Boxed because a failed build
-    /// schedules a retry that requests a build again.
+    /// then publish its outcome and retire it. A failed build that
+    /// `replaces_stale` connection marks its registry Failed for a temporary
+    /// reason while it is retried. Boxed because a failed build schedules a
+    /// retry that requests a build again.
     fn run_build(
         self: Arc<Self>,
         key: BuildKey,
         plan: BuildPlan,
+        replaces_stale: bool,
         outcome_tx: watch::Sender<Option<BuildOutcome>>,
     ) -> futures::future::BoxFuture<'static, ()> {
-        Box::pin(self.run_build_inner(key, plan, outcome_tx))
+        Box::pin(self.run_build_inner(key, plan, replaces_stale, outcome_tx))
     }
 
     async fn run_build_inner(
         self: Arc<Self>,
         key: BuildKey,
         plan: BuildPlan,
+        replaces_stale: bool,
         outcome_tx: watch::Sender<Option<BuildOutcome>>,
     ) {
         let builder = Arc::clone(&self);
@@ -2575,7 +2661,13 @@ impl TrustRegistryListenerManager {
                 .await;
             match &result {
                 Ok(_) => self.clear_retry(id).await,
-                Err(failure) if failure.retry => self.schedule_retry(id).await,
+                Err(failure) if failure.retry => {
+                    self.schedule_retry(id).await;
+                    if replaces_stale {
+                        self.mark_temporarily_failed(id)
+                            .await;
+                    }
+                }
                 Err(_) => {}
             }
         }
@@ -2696,7 +2788,10 @@ impl TrustRegistryListenerManager {
                 e => BuildFailure::fatal(e),
             })?;
         if registry.connection_status == TrustRegistryConnectionStatus::Failed && !allow_failed {
-            return Err(BuildFailure::fatal(marked_failed(trust_registry_id, registry.failure_kind)));
+            return Err(BuildFailure::fatal(
+                self.marked_failed(trust_registry_id, registry.failure_kind)
+                    .await,
+            ));
         }
         Ok(registry)
     }
@@ -2754,6 +2849,13 @@ impl TrustRegistryListenerManager {
                     .await;
                 return;
             }
+            if !manager.is_active() {
+                debug!("Trust registry: background retry for '{}' not started on a Standby node", id);
+                manager
+                    .end_retry(&id, failures)
+                    .await;
+                return;
+            }
             manager
                 .begin_recovery_attempt(&id)
                 .await;
@@ -2762,6 +2864,9 @@ impl TrustRegistryListenerManager {
                 .await
             {
                 debug!("Trust registry: background retry for '{}' not started: {}", id, e);
+                manager
+                    .abandon_recovery_attempt(&id)
+                    .await;
                 manager
                     .end_retry(&id, failures)
                     .await;
@@ -2789,15 +2894,8 @@ impl TrustRegistryListenerManager {
         trust_registry_id: &str,
     ) -> Result<(), TrustRegistryError> {
         let wait = self
-            .retries
-            .lock()
-            .await
-            .get(trust_registry_id)
-            .map_or(Duration::ZERO, |retry| {
-                retry
-                    .due
-                    .saturating_duration_since(Instant::now())
-            });
+            .next_attempt_in(trust_registry_id)
+            .await;
         if wait.is_zero() {
             return Ok(());
         }
@@ -2806,6 +2904,51 @@ impl TrustRegistryListenerManager {
             trust_registry_id,
             wait.as_secs().max(1)
         )))
+    }
+
+    /// How long until `trust_registry_id`'s background retry is due: zero
+    /// when none is scheduled or it is due now.
+    async fn next_attempt_in(
+        &self,
+        trust_registry_id: &str,
+    ) -> Duration {
+        self.retries
+            .lock()
+            .await
+            .get(trust_registry_id)
+            .map_or(Duration::ZERO, |retry| {
+                retry
+                    .due
+                    .saturating_duration_since(Instant::now())
+            })
+    }
+
+    /// The refusal of a query to `trust_registry_id` while it is Failed for
+    /// `kind`: a temporary failure names when its next retry is, when one is
+    /// waiting; any other needs a reconnect.
+    async fn marked_failed(
+        &self,
+        trust_registry_id: &str,
+        kind: Option<super::types::FailureKind>,
+    ) -> TrustRegistryError {
+        if kind != Some(super::types::FailureKind::Temporary) {
+            return TrustRegistryError::NoConnection(format!(
+                "trust registry '{}' is marked Failed; reconnect it to retry",
+                trust_registry_id
+            ));
+        }
+        let wait = self
+            .next_attempt_in(trust_registry_id)
+            .await;
+        let next = if wait.is_zero() {
+            String::new()
+        } else {
+            format!("; next attempt in {}s", wait.as_secs().max(1))
+        };
+        TrustRegistryError::NoConnection(format!(
+            "trust registry '{}' is temporarily unavailable; retrying automatically{}",
+            trust_registry_id, next
+        ))
     }
 
     /// Remove `trust_registry_id`'s retry entry if it is still the one
@@ -2867,7 +3010,9 @@ impl TrustRegistryListenerManager {
             .stored_registry(trust_registry_id)
             .await?;
         if registry.connection_status == TrustRegistryConnectionStatus::Failed {
-            return Err(marked_failed(trust_registry_id, registry.failure_kind));
+            return Err(self
+                .marked_failed(trust_registry_id, registry.failure_kind)
+                .await);
         }
         self.backing_off(&registry.id)
             .await?;
@@ -3097,8 +3242,8 @@ impl TrustRegistryListenerManager {
     }
 
     /// Send `operation` over `connection`, rebuilding it once when it is stale.
-    /// A stored registry whose connection is stale and cannot be rebuilt is
-    /// marked Failed for a temporary reason.
+    /// A stored registry whose rebuild fails is marked Failed for a temporary
+    /// reason by the build, whether or not this query still waits for it.
     async fn send_over(
         &self,
         connection: &TrustRegistryConnection,
@@ -3113,19 +3258,9 @@ impl TrustRegistryListenerManager {
             Err(TrustRegistryError::StaleConnection(reason)) => {
                 warn!("Stale connection to {}: {}. Reconnecting (one attempt).", registry, reason);
 
-                let fresh = match self
+                let fresh = self
                     .rebuild(connection, deadline)
-                    .await
-                {
-                    Ok(fresh) => fresh,
-                    Err(e) => {
-                        if !connection.is_temporary {
-                            self.mark_temporarily_failed(&connection.trust_registry_id)
-                                .await;
-                        }
-                        return Err(e);
-                    }
-                };
+                    .await?;
 
                 // enable_websocket() may return before the WS is fully ready.
                 tokio::time::timeout_at(deadline, await_websocket_ready(&fresh.client))
@@ -3141,15 +3276,17 @@ impl TrustRegistryListenerManager {
         }
     }
 
-    /// Mark a Connected or Connecting registry Failed for a temporary reason
-    /// while a background retry is scheduled for it, so its status shows the
-    /// reconnection the retry makes. A registry in any other state, or with no
-    /// retry scheduled, is left as it is.
+    /// Mark a Connected registry, or one a background retry is already
+    /// recovering, Failed for a temporary reason while a retry is scheduled for
+    /// it, so its status shows the reconnection the retry makes and a built
+    /// connection makes it Connected again. A registry in any other state, such
+    /// as a setup the registry has yet to approve, or with no retry scheduled,
+    /// is left as it is: it becomes Connected only by the registry's approval
+    /// or an access check.
     async fn mark_temporarily_failed(
         &self,
         trust_registry_id: &str,
     ) {
-        use super::types::FailureKind;
         if !self
             .retries
             .lock()
@@ -3158,22 +3295,16 @@ impl TrustRegistryListenerManager {
         {
             return;
         }
-        let marked = self
-            .change_status(trust_registry_id, |record| {
-                if matches!(
-                    record.connection_status,
-                    TrustRegistryConnectionStatus::Connected | TrustRegistryConnectionStatus::Connecting
-                ) {
-                    record.connection_status = TrustRegistryConnectionStatus::Failed;
-                    record.failure_kind = Some(FailureKind::Temporary);
-                }
-            })
-            .await
-            .is_some_and(|record| {
-                record.connection_status == TrustRegistryConnectionStatus::Failed
-                    && record.failure_kind == Some(FailureKind::Temporary)
-            });
-        if marked {
+        let marked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let marking = Arc::clone(&marked);
+        self.change_status(trust_registry_id, move |record| {
+            if record.connection_status == TrustRegistryConnectionStatus::Connected || record.is_recovering() {
+                record.fail_temporarily();
+                marking.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        })
+        .await;
+        if marked.load(std::sync::atomic::Ordering::Relaxed) {
             warn!(
                 "Trust registry '{}': its connection is silent, its status check got no answer and it could not \
                  be rebuilt; marked Failed, retrying automatically",
@@ -3189,38 +3320,46 @@ impl TrustRegistryListenerManager {
         trust_registry_id: &str,
     ) {
         self.change_status(trust_registry_id, |record| {
-            if record.connection_status == TrustRegistryConnectionStatus::Failed
-                && record.failure_kind == Some(super::types::FailureKind::Temporary)
-            {
-                record.connection_status = TrustRegistryConnectionStatus::Connecting;
+            record.begin_recovery_attempt();
+        })
+        .await;
+    }
+
+    /// After a background retry's build could not start: a registry that shows
+    /// Connecting for that attempt is Failed for a temporary reason again.
+    async fn abandon_recovery_attempt(
+        &self,
+        trust_registry_id: &str,
+    ) {
+        self.change_status(trust_registry_id, |record| {
+            if record.connection_status == TrustRegistryConnectionStatus::Connecting && record.is_recovering() {
+                record.fail_temporarily();
             }
         })
         .await;
     }
 
-    /// After a build of a registry that failed for a temporary reason: a built
+    /// After a build of a registry a background retry is recovering: a built
     /// connection makes it Connected again; an attempt that will be retried
     /// leaves it Failed; one that will not makes it a rejection, which needs a
-    /// reconnect.
+    /// reconnect. A registry that moved on meanwhile, such as one a setup
+    /// message made AwaitingApproval, is left as it is.
     async fn finish_recovery_attempt(
         &self,
         trust_registry_id: &str,
         built: bool,
         will_retry: bool,
     ) {
-        use super::types::FailureKind;
         self.change_status(trust_registry_id, move |record| {
-            if record.failure_kind != Some(FailureKind::Temporary) {
+            if !record.is_recovering() {
                 return;
             }
             if built {
-                record.connection_status = TrustRegistryConnectionStatus::Connected;
-                record.failure_kind = None;
+                record.set_connection_status(TrustRegistryConnectionStatus::Connected);
+            } else if will_retry {
+                record.fail_temporarily();
             } else {
-                record.connection_status = TrustRegistryConnectionStatus::Failed;
-                if !will_retry {
-                    record.failure_kind = Some(FailureKind::Rejected);
-                }
+                record.set_connection_status(TrustRegistryConnectionStatus::Failed);
             }
         })
         .await;
@@ -3319,12 +3458,12 @@ impl TrustRegistryListenerManager {
         // priority over the reader's `next` waiter, so this never steals a
         // query response from the reader.
         if needs_preflight(&connection.liveness) {
-            connection
+            let checked_at = Instant::now();
+            let checked = connection
                 .client
                 .preflight_check(QUERY_PREFLIGHT_TIMEOUT.min(remaining))
-                .await
-                .map_err(TrustRegistryError::StaleConnection)?;
-            connection.liveness.heard();
+                .await;
+            status_checked(connection, checked, checked_at)?;
         }
 
         // Register the waiter BEFORE forwarding so a fast response can't race
@@ -3332,16 +3471,24 @@ impl TrustRegistryListenerManager {
         let rx = connection
             .register_waiter(thread_id.clone())
             .await;
+        let sent_at = Instant::now();
         let mut pending = PendingQuery {
             waiters: connection
                 .response_waiters
                 .clone(),
             thid: thread_id.clone(),
             answered: false,
+            in_flight: Some(InFlight {
+                metric_label: connection
+                    .metric_label()
+                    .to_string(),
+                liveness: connection.liveness.clone(),
+                sent_at,
+                forwarded: false,
+            }),
         };
 
-        let sent_at = Instant::now();
-        within(
+        let forwarded = within(
             deadline,
             "forwarded",
             crate::comm::didcomm::trust_registry::pack_and_forward(
@@ -3353,25 +3500,25 @@ impl TrustRegistryListenerManager {
             ),
         )
         .await
-        .and_then(|forwarded| forwarded.map_err(TrustRegistryError::SendError))
-        .inspect_err(|error| {
-            if matches!(error, TrustRegistryError::Timeout(_)) {
-                crate::metrics::backends::prometheus::track_trust_registry_mediator_limited(
-                    &connection.trust_registry_id,
-                    "forward_timeout",
-                );
+        .and_then(|forwarded| forwarded.map_err(TrustRegistryError::SendError));
+        if let Err(error) = forwarded {
+            if let Some(in_flight) = pending.in_flight.take() {
+                in_flight.give_up(matches!(error, TrustRegistryError::Timeout(_)));
             }
-            connection
-                .liveness
-                .forget_unless_heard_since(sent_at)
-        })?;
+            return Err(error);
+        }
+        if let Some(in_flight) = pending.in_flight.as_mut() {
+            in_flight.forwarded = true;
+        }
 
         info!(
             "Message forwarded via mediator, waiting for response (timeout: {})",
             wait_label(deadline.saturating_duration_since(Instant::now()))
         );
 
-        match tokio::time::timeout_at(deadline, rx).await {
+        let waited = tokio::time::timeout_at(deadline, rx).await;
+        pending.in_flight = None;
+        match waited {
             Ok(Ok(result)) => {
                 pending.answered = true;
                 read_answer(connection, operation, result)
@@ -3383,6 +3530,35 @@ impl TrustRegistryListenerManager {
             }
             Err(_elapsed) => Err(unanswered(connection, remaining, &thread_id, sent_at)),
         }
+    }
+}
+
+/// What a query does after the status check it started at `checked_at`. A check
+/// that failed while the websocket delivered something, such as another query's
+/// answer, was slow, not a sign of a dead socket, so the query goes ahead rather
+/// than rebuild a connection that works.
+fn status_checked(
+    connection: &TrustRegistryConnection,
+    checked: Result<(), String>,
+    checked_at: Instant,
+) -> Result<(), TrustRegistryError> {
+    match checked {
+        Ok(()) => {
+            connection.liveness.heard();
+            Ok(())
+        }
+        Err(reason)
+            if connection
+                .liveness
+                .heard_since(checked_at) =>
+        {
+            debug!(
+                "Trust registry '{}': {}, but its websocket delivered traffic meanwhile; not reconnecting",
+                connection.trust_registry_id, reason
+            );
+            Ok(())
+        }
+        Err(reason) => Err(TrustRegistryError::StaleConnection(reason)),
     }
 }
 
@@ -3448,22 +3624,6 @@ fn read_answer(
 
 /// The refusal to query or rebuild a registry marked Failed: one that failed
 /// for a temporary reason is being retried; any other needs a reconnect.
-fn marked_failed(
-    trust_registry_id: &str,
-    kind: Option<super::types::FailureKind>,
-) -> TrustRegistryError {
-    match kind {
-        Some(super::types::FailureKind::Temporary) => TrustRegistryError::NoConnection(format!(
-            "trust registry '{}' is temporarily unavailable; retrying automatically",
-            trust_registry_id
-        )),
-        _ => TrustRegistryError::NoConnection(format!(
-            "trust registry '{}' is marked Failed; reconnect it to retry",
-            trust_registry_id
-        )),
-    }
-}
-
 /// Dev/test escape hatch: when `AG_ALLOW_LOCAL_OOB` is set to `1`/`true`/`yes`
 /// (case-insensitive), OOB-invitation URLs bypass the SSRF check so BDD and
 /// local development can point at loopback / private-IP mediators. Never set
@@ -5318,15 +5478,161 @@ mod tests {
     async fn temporarily_failed(
         store: &super::super::FileSystemTrustRegistryStore
     ) -> super::super::types::TrustRegistry {
+        failed_for(store, super::super::types::FailureKind::Temporary).await
+    }
+
+    async fn failed_for(
+        store: &super::super::FileSystemTrustRegistryStore,
+        kind: super::super::types::FailureKind,
+    ) -> super::super::types::TrustRegistry {
         let registry = stored_with_identity(store, TrustRegistryConnectionStatus::Failed).await;
         store
-            .modify(
-                &registry.id,
-                Box::new(|record| record.failure_kind = Some(super::super::types::FailureKind::Temporary)),
-            )
+            .modify(&registry.id, Box::new(move |record| record.failure_kind = Some(kind)))
             .await
             .expect("modify")
             .expect("stored")
+    }
+
+    #[tokio::test]
+    async fn a_recovery_attempt_leaves_a_registry_that_moved_on_meanwhile() {
+        for status in [TrustRegistryConnectionStatus::AwaitingApproval, TrustRegistryConnectionStatus::Connected] {
+            for (built, will_retry) in [(true, false), (false, true), (false, false)] {
+                let (mgr, store, _dir) = owned_manager(600).await;
+                let registry = stored_with_identity(&store, status.clone()).await;
+                store
+                    .modify(
+                        &registry.id,
+                        Box::new(|record| record.failure_kind = Some(super::super::types::FailureKind::Temporary)),
+                    )
+                    .await
+                    .expect("modify");
+
+                mgr.finish_recovery_attempt(&registry.id, built, will_retry)
+                    .await;
+
+                assert_eq!(
+                    record_of(&store, &registry.id)
+                        .await
+                        .connection_status,
+                    status,
+                    "built {built}, will retry {will_retry}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_retry_due_on_a_standby_node_leaves_the_registry_failed() {
+        let (mgr, store, _dir) = owned_manager(1).await;
+        let registry = temporarily_failed(&store).await;
+        super::super::test_builds::install(&registry.id, vec![super::super::test_builds::Outcome::Connect]);
+        mgr.schedule_retry(&registry.id)
+            .await;
+
+        mgr.deactivate();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+
+        let stored = record_of(&store, &registry.id).await;
+        assert_eq!(stored.connection_status, TrustRegistryConnectionStatus::Failed, "no attempt runs on Standby");
+        assert_eq!(stored.failure_kind, Some(super::super::types::FailureKind::Temporary));
+        assert_eq!(super::super::test_builds::calls(&registry.id), 0);
+    }
+
+    #[tokio::test]
+    async fn a_retry_attempt_that_cannot_start_shows_the_registry_failed_again() {
+        let (mgr, store, _dir) = owned_manager(60).await;
+        let registry = temporarily_failed(&store).await;
+        mgr.begin_recovery_attempt(&registry.id)
+            .await;
+
+        mgr.abandon_recovery_attempt(&registry.id)
+            .await;
+
+        let stored = record_of(&store, &registry.id).await;
+        assert_eq!(stored.connection_status, TrustRegistryConnectionStatus::Failed);
+        assert_eq!(stored.failure_kind, Some(super::super::types::FailureKind::Temporary));
+    }
+
+    #[tokio::test]
+    async fn abandoning_a_retry_leaves_a_registry_that_moved_on() {
+        let (mgr, store, _dir) = owned_manager(60).await;
+        let registry = stored_with_identity(&store, TrustRegistryConnectionStatus::Connecting).await;
+
+        mgr.abandon_recovery_attempt(&registry.id)
+            .await;
+
+        assert_eq!(
+            record_of(&store, &registry.id)
+                .await
+                .connection_status,
+            TrustRegistryConnectionStatus::Connecting
+        );
+    }
+
+    #[tokio::test]
+    async fn a_restart_reconnects_a_registry_that_failed_for_a_temporary_reason() {
+        let (mgr, store, _dir) = owned_manager(600).await;
+        let registry = temporarily_failed(&store).await;
+        super::super::test_builds::install(&registry.id, vec![super::super::test_builds::Outcome::Connect]);
+
+        let reconnected = mgr
+            .reconnect_all_from_store()
+            .await;
+
+        assert_eq!(reconnected, 1);
+        let stored = record_of(&store, &registry.id).await;
+        assert_eq!(stored.connection_status, TrustRegistryConnectionStatus::Connected);
+        assert_eq!(stored.failure_kind, None);
+        mgr.delete_registry(&registry.id)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_restart_goes_on_retrying_a_temporarily_failed_registry_it_cannot_reach() {
+        let (mgr, store, _dir) = owned_manager(600).await;
+        let registry = temporarily_failed(&store).await;
+        super::super::test_builds::install(
+            &registry.id,
+            vec![super::super::test_builds::Outcome::Fail("mediator unreachable".to_string())],
+        );
+
+        let reconnected = mgr
+            .reconnect_all_from_store()
+            .await;
+
+        assert_eq!(reconnected, 0);
+        let stored = record_of(&store, &registry.id).await;
+        assert_eq!(stored.connection_status, TrustRegistryConnectionStatus::Failed);
+        assert_eq!(stored.failure_kind, Some(super::super::types::FailureKind::Temporary));
+        assert!(
+            mgr.retries
+                .lock()
+                .await
+                .contains_key(&registry.id),
+            "a background retry is scheduled again"
+        );
+        mgr.delete_registry(&registry.id)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_restart_leaves_a_rejected_registry_for_a_manual_reconnect() {
+        let (mgr, store, _dir) = owned_manager(600).await;
+        let registry = failed_for(&store, super::super::types::FailureKind::Rejected).await;
+        super::super::test_builds::install(&registry.id, vec![super::super::test_builds::Outcome::Connect]);
+
+        let reconnected = mgr
+            .reconnect_all_from_store()
+            .await;
+
+        assert_eq!(reconnected, 0);
+        assert_eq!(super::super::test_builds::calls(&registry.id), 0, "nothing is built");
+        assert_eq!(
+            record_of(&store, &registry.id)
+                .await
+                .connection_status,
+            TrustRegistryConnectionStatus::Failed
+        );
     }
 
     #[test]
@@ -5356,26 +5662,300 @@ mod tests {
         }
     }
 
+    /// A manager whose Connected registry has a connection installed that has
+    /// delivered nothing, so its next query finds it stale, and whose builds
+    /// get `outcome`.
+    async fn manager_with_silent_connection(
+        outcome: super::super::test_builds::Outcome
+    ) -> (
+        Arc<TrustRegistryListenerManager>,
+        TrustRegistryConnection,
+        super::super::types::TrustRegistry,
+        Arc<super::super::FileSystemTrustRegistryStore>,
+        tempfile::TempDir,
+    ) {
+        manager_with_silent_connection_in(TrustRegistryConnectionStatus::Connected, 600, vec![outcome]).await
+    }
+
+    async fn manager_with_silent_connection_in(
+        status: TrustRegistryConnectionStatus,
+        retry_seconds: u64,
+        outcomes: Vec<super::super::test_builds::Outcome>,
+    ) -> (
+        Arc<TrustRegistryListenerManager>,
+        TrustRegistryConnection,
+        super::super::types::TrustRegistry,
+        Arc<super::super::FileSystemTrustRegistryStore>,
+        tempfile::TempDir,
+    ) {
+        let (mgr, store, dir) = owned_manager(retry_seconds).await;
+        let registry = stored_with_identity(&store, status).await;
+        super::super::test_builds::install(&registry.id, outcomes);
+        let silent = connection_to(&registry.id, &registry_did_of(&registry)).await;
+        mgr.connections
+            .write()
+            .await
+            .insert(registry.id.clone(), silent.clone());
+        (mgr, silent, registry, store, dir)
+    }
+
     #[tokio::test]
     async fn a_silent_connection_that_cannot_be_rebuilt_marks_the_registry_failed_for_a_temporary_reason() {
-        let (mgr, stale, registry, _dir) = manager_backing_off_with(false).await;
-        let store = mgr
-            .store()
-            .await
-            .expect("store");
+        let (mgr, silent, registry, store, _dir) =
+            manager_with_silent_connection(super::super::test_builds::Outcome::Fail("mediator busy".to_string())).await;
 
         let sent = mgr
-            .send_over(&stale, RegistryAddress::Stored(&registry.id), &any_trqp(), soon())
+            .send_over(&silent, RegistryAddress::Stored(&registry.id), &any_trqp(), soon())
             .await;
 
         assert!(sent.is_err(), "nothing answers a dead connection");
-        let stored = store
-            .get(&registry.id)
-            .await
-            .expect("get")
-            .expect("stored");
+        let stored = record_of(&store, &registry.id).await;
         assert_eq!(stored.connection_status, TrustRegistryConnectionStatus::Failed);
         assert_eq!(stored.failure_kind, Some(super::super::types::FailureKind::Temporary));
+        mgr.delete_registry(&registry.id)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_rebuild_that_fails_after_its_query_stopped_waiting_still_marks_the_registry_failed() {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let (mgr, silent, registry, store, _dir) = manager_with_silent_connection(
+            super::super::test_builds::Outcome::HoldThenFail(gate.clone(), "mediator busy".to_string()),
+        )
+        .await;
+
+        let sent = mgr
+            .send_over(
+                &silent,
+                RegistryAddress::Stored(&registry.id),
+                &any_trqp(),
+                Instant::now() + Duration::from_millis(200),
+            )
+            .await;
+        assert!(sent.is_err(), "the query gives up while the build still runs");
+        assert_eq!(
+            record_of(&store, &registry.id)
+                .await
+                .connection_status,
+            TrustRegistryConnectionStatus::Connected,
+            "the build has not failed yet"
+        );
+
+        gate.notify_one();
+        let mut stored = record_of(&store, &registry.id).await;
+        for _ in 0..100 {
+            if stored.connection_status == TrustRegistryConnectionStatus::Failed {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            stored = record_of(&store, &registry.id).await;
+        }
+        assert_eq!(stored.connection_status, TrustRegistryConnectionStatus::Failed);
+        assert_eq!(stored.failure_kind, Some(super::super::types::FailureKind::Temporary));
+        mgr.delete_registry(&registry.id)
+            .await;
+    }
+
+    /// A registry Failed for a temporary reason whose background retry has
+    /// begun: it shows Connecting, its retry is scheduled, its stale
+    /// connection is still installed and the retry's build runs as `outcome`.
+    async fn retry_build_held(
+        outcome: super::super::test_builds::Outcome
+    ) -> (
+        Arc<TrustRegistryListenerManager>,
+        TrustRegistryConnection,
+        super::super::types::TrustRegistry,
+        Arc<super::super::FileSystemTrustRegistryStore>,
+        tempfile::TempDir,
+    ) {
+        let (mgr, silent, registry, store, dir) =
+            manager_with_silent_connection_in(TrustRegistryConnectionStatus::Connected, 600, vec![outcome]).await;
+        store
+            .modify(&registry.id, Box::new(|record| record.fail_temporarily()))
+            .await
+            .expect("modify");
+        mgr.retries
+            .lock()
+            .await
+            .insert(registry.id.clone(), pending_retry());
+        mgr.begin_recovery_attempt(&registry.id)
+            .await;
+        mgr.request_build(
+            BuildKey::Stored(registry.id.clone()),
+            BuildPlan::Stored { allow_failed: false },
+            Some(&silent),
+        )
+        .await
+        .expect("the retry's build starts");
+        (mgr, silent, registry, store, dir)
+    }
+
+    async fn eventually_recorded(
+        store: &super::super::FileSystemTrustRegistryStore,
+        trust_registry_id: &str,
+        status: TrustRegistryConnectionStatus,
+    ) -> super::super::types::TrustRegistry {
+        let mut stored = record_of(store, trust_registry_id).await;
+        for _ in 0..100 {
+            if stored.connection_status == status {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            stored = record_of(store, trust_registry_id).await;
+        }
+        stored
+    }
+
+    fn assert_still_recovering(stored: &super::super::types::TrustRegistry) {
+        assert_eq!(stored.connection_status, TrustRegistryConnectionStatus::Connecting);
+        assert_eq!(stored.failure_kind, Some(super::super::types::FailureKind::Temporary));
+    }
+
+    #[tokio::test]
+    async fn a_query_that_gives_up_during_a_retry_build_leaves_the_registry_recovering() {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let (mgr, silent, registry, store, _dir) =
+            retry_build_held(super::super::test_builds::Outcome::Hold(gate.clone())).await;
+
+        let sent = mgr
+            .send_over(
+                &silent,
+                RegistryAddress::Stored(&registry.id),
+                &any_trqp(),
+                Instant::now() + Duration::from_millis(200),
+            )
+            .await;
+
+        assert!(sent.is_err(), "the query gives up while the retry's build still runs");
+        assert_still_recovering(&record_of(&store, &registry.id).await);
+        gate.notify_one();
+        let stored = eventually_recorded(&store, &registry.id, TrustRegistryConnectionStatus::Connected).await;
+        assert_eq!(stored.connection_status, TrustRegistryConnectionStatus::Connected);
+        assert_eq!(stored.failure_kind, None);
+        mgr.delete_registry(&registry.id)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_retry_build_that_fails_after_a_query_gave_up_stays_a_temporary_failure() {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let (mgr, silent, registry, store, _dir) = retry_build_held(super::super::test_builds::Outcome::HoldThenFail(
+            gate.clone(),
+            "mediator busy".to_string(),
+        ))
+        .await;
+
+        let _ = mgr
+            .send_over(
+                &silent,
+                RegistryAddress::Stored(&registry.id),
+                &any_trqp(),
+                Instant::now() + Duration::from_millis(200),
+            )
+            .await;
+        gate.notify_one();
+
+        let stored = eventually_recorded(&store, &registry.id, TrustRegistryConnectionStatus::Failed).await;
+        assert_eq!(stored.connection_status, TrustRegistryConnectionStatus::Failed);
+        assert_eq!(
+            stored.failure_kind,
+            Some(super::super::types::FailureKind::Temporary),
+            "a busy mediator never leaves the registry for a manual reconnect"
+        );
+        assert!(
+            mgr.retries
+                .lock()
+                .await
+                .contains_key(&registry.id),
+            "the next retry is scheduled"
+        );
+        mgr.delete_registry(&registry.id)
+            .await;
+    }
+
+    fn refusal_from_mediator(code: &str) -> affinidi_messaging_didcomm::Message {
+        affinidi_messaging_didcomm::Message::build(
+            uuid::Uuid::new_v4().to_string(),
+            MSG_TYPE_PROBLEM_REPORT.to_string(),
+            serde_json::json!({ "code": code, "comment": "from the mediator" }),
+        )
+        .thid(uuid::Uuid::new_v4().to_string())
+        .from("did:example:mediator".to_string())
+        .finalize()
+    }
+
+    #[tokio::test]
+    async fn a_mediator_limit_during_a_retry_build_leaves_the_registry_recovering() {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let (mgr, silent, registry, store, _dir) =
+            retry_build_held(super::super::test_builds::Outcome::Hold(gate.clone())).await;
+        let reader_store = Some(store.clone() as Arc<dyn super::super::store::TrustRegistryStore>);
+
+        super::super::reader::handle_message(
+            refusal_from_mediator("e.p.limits.queue.peer"),
+            &silent,
+            &reader_store,
+            &None,
+        )
+        .await;
+
+        assert_still_recovering(&record_of(&store, &registry.id).await);
+        gate.notify_one();
+        let stored = eventually_recorded(&store, &registry.id, TrustRegistryConnectionStatus::Connected).await;
+        assert_eq!(stored.connection_status, TrustRegistryConnectionStatus::Connected);
+        mgr.delete_registry(&registry.id)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_rejection_during_a_retry_build_is_not_undone_by_the_build() {
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let (mgr, silent, registry, store, _dir) =
+            retry_build_held(super::super::test_builds::Outcome::Hold(gate.clone())).await;
+        let reader_store = Some(store.clone() as Arc<dyn super::super::store::TrustRegistryStore>);
+
+        super::super::reader::handle_message(
+            refusal_from_mediator("e.p.me.res.forwarding.refused"),
+            &silent,
+            &reader_store,
+            &None,
+        )
+        .await;
+        gate.notify_one();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let stored = record_of(&store, &registry.id).await;
+        assert_eq!(stored.connection_status, TrustRegistryConnectionStatus::Failed);
+        assert_eq!(stored.failure_kind, Some(super::super::types::FailureKind::Rejected));
+        mgr.delete_registry(&registry.id)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_first_build_that_fails_leaves_the_registry_status_to_its_retry() {
+        let (mgr, store, _dir) = owned_manager(600).await;
+        let registry = stored_with_identity(&store, TrustRegistryConnectionStatus::Connected).await;
+        super::super::test_builds::install(
+            &registry.id,
+            vec![super::super::test_builds::Outcome::Fail("mediator unreachable".to_string())],
+        );
+
+        let built = TrustRegistryListenerManager::await_build(
+            mgr.request_build(BuildKey::Stored(registry.id.clone()), BuildPlan::Stored { allow_failed: false }, None)
+                .await
+                .expect("requested"),
+            Some(soon()),
+        )
+        .await;
+
+        assert!(built.is_err());
+        assert_eq!(
+            record_of(&store, &registry.id)
+                .await
+                .connection_status,
+            TrustRegistryConnectionStatus::Connected,
+            "no connection was found dead"
+        );
         mgr.delete_registry(&registry.id)
             .await;
     }
@@ -5432,6 +6012,122 @@ mod tests {
         let stored = record_of(&store, &registry.id).await;
         assert_eq!(stored.connection_status, TrustRegistryConnectionStatus::Failed);
         assert_eq!(stored.failure_kind, Some(super::super::types::FailureKind::Temporary));
+    }
+
+    #[tokio::test]
+    async fn a_connecting_registry_is_never_marked_failed_for_a_temporary_reason() {
+        for approved in [false, true] {
+            let (mgr, store, _dir) = owned_manager(60).await;
+            let registry = stored_with_identity(&store, TrustRegistryConnectionStatus::Connecting).await;
+            store
+                .modify(&registry.id, Box::new(move |record| record.registry_approved = approved))
+                .await
+                .expect("modify");
+            mgr.retries
+                .lock()
+                .await
+                .insert(registry.id.clone(), pending_retry());
+
+            mgr.mark_temporarily_failed(&registry.id)
+                .await;
+
+            let stored = record_of(&store, &registry.id).await;
+            assert_eq!(stored.connection_status, TrustRegistryConnectionStatus::Connecting, "approved {approved}");
+            assert_eq!(stored.failure_kind, None, "approved {approved}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_registry_being_recovered_stays_failed_for_a_temporary_reason() {
+        let (mgr, store, _dir) = owned_manager(60).await;
+        let registry = temporarily_failed(&store).await;
+        store
+            .modify(
+                &registry.id,
+                Box::new(|record| record.connection_status = TrustRegistryConnectionStatus::Connecting),
+            )
+            .await
+            .expect("modify");
+        mgr.retries
+            .lock()
+            .await
+            .insert(registry.id.clone(), pending_retry());
+
+        mgr.mark_temporarily_failed(&registry.id)
+            .await;
+
+        let stored = record_of(&store, &registry.id).await;
+        assert_eq!(stored.connection_status, TrustRegistryConnectionStatus::Failed);
+        assert_eq!(stored.failure_kind, Some(super::super::types::FailureKind::Temporary));
+    }
+
+    #[tokio::test]
+    async fn a_setup_whose_rebuild_fails_stays_connecting_and_is_retried() {
+        let (mgr, silent, registry, store, _dir) = manager_with_silent_connection_in(
+            TrustRegistryConnectionStatus::Connecting,
+            600,
+            vec![super::super::test_builds::Outcome::Fail("mediator busy".to_string())],
+        )
+        .await;
+
+        let sent = mgr
+            .send_over(&silent, RegistryAddress::Stored(&registry.id), &any_trqp(), soon())
+            .await;
+
+        assert!(sent.is_err(), "nothing answers a dead connection");
+        let stored = record_of(&store, &registry.id).await;
+        assert_eq!(stored.connection_status, TrustRegistryConnectionStatus::Connecting);
+        assert_eq!(stored.failure_kind, None);
+        assert!(
+            mgr.retries
+                .lock()
+                .await
+                .contains_key(&registry.id),
+            "a background retry is scheduled"
+        );
+        mgr.delete_registry(&registry.id)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_setup_rebuilt_by_its_retry_waits_for_approval_instead_of_showing_connected() {
+        let (mgr, silent, registry, store, _dir) = manager_with_silent_connection_in(
+            TrustRegistryConnectionStatus::Connecting,
+            1,
+            vec![
+                super::super::test_builds::Outcome::Fail("mediator busy".to_string()),
+                super::super::test_builds::Outcome::Connect,
+            ],
+        )
+        .await;
+
+        let _ = mgr
+            .send_over(&silent, RegistryAddress::Stored(&registry.id), &any_trqp(), soon())
+            .await;
+        let mut retried = false;
+        for _ in 0..100 {
+            if super::super::test_builds::calls(&registry.id) >= 2
+                && !mgr
+                    .retries
+                    .lock()
+                    .await
+                    .contains_key(&registry.id)
+            {
+                retried = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        assert!(retried, "the background retry built a connection");
+        let stored = record_of(&store, &registry.id).await;
+        assert_eq!(
+            stored.connection_status,
+            TrustRegistryConnectionStatus::Connecting,
+            "only the registry's approval makes a setup Connected"
+        );
+        mgr.delete_registry(&registry.id)
+            .await;
     }
 
     #[tokio::test]
@@ -5557,6 +6253,39 @@ mod tests {
             }
             other => panic!("expected NoConnection, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn a_query_to_a_temporarily_failed_registry_names_its_next_attempt_with_its_connection_installed() {
+        let (mgr, silent, registry, store, _dir) =
+            manager_with_silent_connection(super::super::test_builds::Outcome::Connect).await;
+        store
+            .modify(&registry.id, Box::new(|record| record.fail_temporarily()))
+            .await
+            .expect("modify");
+        mgr.retries
+            .lock()
+            .await
+            .insert(registry.id.clone(), pending_retry());
+        assert!(
+            mgr.connections
+                .read()
+                .await
+                .contains_key(&silent.trust_registry_id),
+            "the stale connection is still installed"
+        );
+
+        let Err(TrustRegistryError::NoConnection(reason)) = mgr
+            .connection_for_stored(&registry.id, soon())
+            .await
+        else {
+            panic!("a temporarily failed registry is not queried");
+        };
+
+        assert!(reason.contains("retrying automatically"), "{reason}");
+        assert!(reason.contains("next attempt in"), "{reason}");
+        mgr.delete_registry(&registry.id)
+            .await;
     }
 
     #[tokio::test]
@@ -7185,6 +7914,44 @@ mod tests {
         assert!(!needs_preflight(&connection.liveness), "other answers arrived after the query was sent");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_status_check_that_fails_while_the_websocket_delivers_keeps_the_connection() {
+        let connection = connection_to("tr-busy", "did:example:registry").await;
+        let checked_at = Instant::now();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        connection.liveness.heard();
+
+        let checked = status_checked(&connection, Err("Pre-flight timed out after 3s".to_string()), checked_at);
+
+        assert!(checked.is_ok(), "another query's answer arrived during the check: {checked:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_status_check_that_fails_on_a_silent_websocket_finds_the_connection_stale() {
+        let connection = connection_to("tr-dead", "did:example:registry").await;
+        connection.liveness.heard();
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let checked_at = Instant::now();
+
+        let checked = status_checked(&connection, Err("Pre-flight timed out after 3s".to_string()), checked_at);
+
+        assert!(
+            matches!(&checked, Err(TrustRegistryError::StaleConnection(reason)) if reason == "Pre-flight timed out after 3s"),
+            "traffic before the check does not show the socket is alive now: {checked:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_status_check_that_succeeds_marks_the_websocket_live() {
+        let connection = connection_to("tr-ok", "did:example:registry").await;
+        assert!(needs_preflight(&connection.liveness));
+
+        let checked = status_checked(&connection, Ok(()), Instant::now());
+
+        assert!(checked.is_ok(), "{checked:?}");
+        assert!(!needs_preflight(&connection.liveness), "the mediator just answered");
+    }
+
     async fn manager_backing_off_with(
         liveness_heard: bool
     ) -> (
@@ -7617,7 +8384,103 @@ mod tests {
             waiters: waiters.clone(),
             thid: thid.to_string(),
             answered: false,
+            in_flight: None,
         }
+    }
+
+    fn in_flight(
+        connection: &TrustRegistryConnection,
+        forwarded: bool,
+    ) -> InFlight {
+        InFlight {
+            metric_label: connection
+                .metric_label()
+                .to_string(),
+            liveness: connection.liveness.clone(),
+            sent_at: Instant::now(),
+            forwarded,
+        }
+    }
+
+    fn forward_timeouts(trust_registry_id: &str) -> u64 {
+        crate::metrics::backends::prometheus::TRUST_REGISTRY_MEDIATOR_LIMITED
+            .with_label_values(&[trust_registry_id, "forward_timeout"])
+            .get()
+    }
+
+    #[tokio::test]
+    async fn a_forward_timeout_on_a_temporary_connection_is_counted_under_one_fixed_label() {
+        let temp_id = format!("temp-{}", uuid::Uuid::new_v4());
+        let mut connection = connection_to(&temp_id, "did:example:registry").await;
+        connection.is_temporary = true;
+        let before = forward_timeouts(TEMPORARY_METRIC_LABEL);
+
+        in_flight(&connection, false).give_up(true);
+
+        assert_eq!(forward_timeouts(TEMPORARY_METRIC_LABEL), before + 1);
+        assert_eq!(forward_timeouts(&temp_id), 0, "no series per temporary connection");
+    }
+
+    #[tokio::test]
+    async fn a_registry_connection_is_counted_under_its_own_id() {
+        let connection = connection_to("tr-own-label", "did:example:registry").await;
+
+        assert_eq!(connection.metric_label(), "tr-own-label");
+    }
+
+    #[tokio::test]
+    async fn a_query_cancelled_while_awaiting_its_answer_makes_the_next_query_check_the_websocket() {
+        let connection = connection_to("tr-cancelled-wait", "did:example:registry").await;
+        connection.liveness.heard();
+        let waiters = empty_waiters();
+        let mut pending = pending_query(&waiters, "thid-cancelled-wait");
+        pending.in_flight = Some(in_flight(&connection, true));
+
+        drop(pending);
+
+        assert!(needs_preflight(&connection.liveness), "nothing was delivered since the query was sent");
+        assert_eq!(forward_timeouts("tr-cancelled-wait"), 0, "the query had been forwarded");
+    }
+
+    #[tokio::test]
+    async fn a_query_cancelled_while_forwarding_is_counted_as_a_forward_timeout() {
+        let connection = connection_to("tr-cancelled-forward", "did:example:registry").await;
+        connection.liveness.heard();
+        let waiters = empty_waiters();
+        let mut pending = pending_query(&waiters, "thid-cancelled-forward");
+        pending.in_flight = Some(in_flight(&connection, false));
+
+        drop(pending);
+
+        assert_eq!(forward_timeouts("tr-cancelled-forward"), 1);
+        assert!(needs_preflight(&connection.liveness), "the forward stalled with nothing delivered");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_query_on_a_websocket_still_delivering_keeps_it_live() {
+        let connection = connection_to("tr-cancelled-busy", "did:example:registry").await;
+        let waiters = empty_waiters();
+        let mut pending = pending_query(&waiters, "thid-cancelled-busy");
+        pending.in_flight = Some(in_flight(&connection, true));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        connection.liveness.heard();
+
+        drop(pending);
+
+        assert!(!needs_preflight(&connection.liveness), "other answers arrived after the query was sent");
+    }
+
+    #[tokio::test]
+    async fn a_settled_query_does_nothing_more_when_dropped() {
+        let connection = connection_to("tr-settled", "did:example:registry").await;
+        connection.liveness.heard();
+        let waiters = empty_waiters();
+        let pending = pending_query(&waiters, "thid-settled");
+
+        drop(pending);
+
+        assert!(!needs_preflight(&connection.liveness));
+        assert_eq!(forward_timeouts("tr-settled"), 0);
     }
 
     fn problem_report() -> PollResult {
@@ -7626,6 +8489,43 @@ mod tests {
             body: json!({ "code": "e.p.req.time" }),
             from_mediator: false,
         }
+    }
+
+    #[tokio::test]
+    async fn a_conflict_the_mediator_translated_and_sent_is_still_a_conflict() {
+        let connection = test_connection("tr-mediator-conflict").await;
+        let operation = RegistryOperation::ListRecords(Default::default());
+        let translated = PollResult {
+            msg_type: "https://trusttasks.org/spec/trust-task-error/0.6".to_string(),
+            body: json!({
+                "id": "urn:uuid:00000000-0000-4000-8000-000000000005",
+                "type": "https://trusttasks.org/spec/trust-task-error/0.6",
+                "payload": {
+                    "code": "registry/record/create:conflict",
+                    "message": "Reference field already exists",
+                    "retryable": false,
+                    "details": { "mediatorCode": TR_CONFLICT_CODE },
+                },
+            }),
+            from_mediator: true,
+        };
+
+        let Err(error) = read_answer(&connection, &operation, translated) else {
+            panic!("a refusal is an error");
+        };
+
+        assert!(
+            matches!(&error, TrustRegistryError::MediatorRefusal(code, _) if code == TR_CONFLICT_CODE),
+            "the mediator stays named as the sender: {error:?}"
+        );
+        assert!(error.is_conflict(), "an existing record still turns the create into an update");
+    }
+
+    #[test]
+    fn a_mediator_refusal_for_another_reason_is_not_a_conflict() {
+        let error = TrustRegistryError::MediatorRefusal("e.p.limits.queue.peer".to_string(), "queue full".to_string());
+
+        assert!(!error.is_conflict());
     }
 
     #[tokio::test]

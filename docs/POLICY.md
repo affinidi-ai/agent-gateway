@@ -30,7 +30,10 @@ policy refuses a request without a `deny_reason` of its own and a Trust Check of
 no answer from its trust registry (`TRUST_REGISTRY_UNREACHABLE`, `QUERY_FAILED` or
 `QUERY_TIMEOUT`), the caller is told "trust registry could not be reached (`<code>`)", with the
 code only and never the check's detail, in the place the policy's `deny_reason` would take. On
-the direct and MCP proxy paths a single MCP JSON-RPC request gets it after "Agent trust policy
+the direct and MCP proxy paths, on the sending gateway of a `fabric://` Target when its surface
+policy refuses after the Target's Trust Check (a Legacy SSE message there keeps the plain `403`),
+and on the receiving gateway of a request that arrived over Fabric, a single MCP JSON-RPC request
+gets it after "Agent trust policy
 denied the request: " in its MCP error (a `tools/call` on a Legacy SSE session in the tool
 policy error), and any other request in the `403` message after "Agent trust policy denied the
 request: "; on the outbound path it follows "Request blocked by surface policy: ". A policy's

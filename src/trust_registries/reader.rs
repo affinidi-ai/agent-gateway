@@ -19,7 +19,7 @@ use tracing::{debug, error, info, warn};
 use super::communication::{TrustRegistryConnection, connection, is_request_thread};
 use super::store::TrustRegistryStore;
 use super::transport::RegistryTransportKind;
-use super::types::{TrustRegistry, TrustRegistryConnectionStatus};
+use super::types::{MediatorLimit, TrustRegistry, TrustRegistryConnectionStatus};
 use crate::comm::didcomm::trust_registry::PollResult;
 use crate::server::websocket::WsState;
 
@@ -106,7 +106,7 @@ async fn stream_lost(connection: &TrustRegistryConnection) {
 
 /// Route one inbound message: demux query responses by `thid`, otherwise drive
 /// connection-setup status transitions.
-async fn handle_message(
+pub(super) async fn handle_message(
     message: DIDCommMessage,
     connection: &TrustRegistryConnection,
     store: &Option<Arc<dyn TrustRegistryStore>>,
@@ -249,7 +249,7 @@ pub(super) async fn confirm_connected_after_probe(
                     trust_registry_id,
                     Box::new(|tr| {
                         if tr.awaits_confirmation() {
-                            tr.connection_status = TrustRegistryConnectionStatus::Connected;
+                            tr.set_connection_status(TrustRegistryConnectionStatus::Connected);
                             tr.updated_at = chrono::Utc::now();
                         }
                     }),
@@ -321,18 +321,28 @@ async fn handle_refusal(
         return;
     }
     if let Some(reason) = mediator_limit(message, refusal) {
-        crate::metrics::backends::prometheus::track_trust_registry_mediator_limited(
-            &connection.trust_registry_id,
-            reason,
-        );
-        warn!(
+        if sent_by_registry(connection, message.from.as_deref()) {
+            warn!(
+                code = ?for_log(&code, 128),
+                reason = reason.label(),
+                "TR reader: trust registry '{}' is limiting this gateway's traffic; its trust checks may fail \
+                 until that clears",
+                connection.trust_registry_id
+            );
+        } else {
+            crate::metrics::backends::prometheus::track_trust_registry_mediator_limited(
+                connection.metric_label(),
+                reason,
+            );
+            warn!(
             code = ?for_log(&code, 128),
-            reason,
+            reason = reason.label(),
             "TR reader: the mediator could not deliver traffic to trust registry '{}'; its trust checks may \
              fail until that clears. {}",
-            connection.trust_registry_id,
-            mediator_hint(reason)
-        );
+                connection.trust_registry_id,
+                reason.hint()
+            );
+        }
     }
     let result = PollResult {
         msg_type: message.typ.clone(),
@@ -359,7 +369,7 @@ async fn handle_refusal(
         );
         return;
     }
-    if is_transient(message, refusal) && is_connected(connection, store).await {
+    if is_transient(message, refusal) && waits_out_refusals(connection, store).await {
         debug!(
             comment = ?for_log(&comment, 256),
             "TR reader: passing refusal for '{}', keeping its status",
@@ -426,9 +436,8 @@ fn has_descriptor(
 /// same DID replaced it.
 const DUPLICATE_CHANNEL: &str = "w.websocket.duplicate-channel";
 
-/// Whether the registry is Connected. Only a working connection can wait out
-/// a refused message: before approval, a refused setup is never answered.
-async fn is_connected(
+/// Whether the registry can wait out a passing refusal: see [`may_wait_out`].
+async fn waits_out_refusals(
     connection: &TrustRegistryConnection,
     store: &Option<Arc<dyn TrustRegistryStore>>,
 ) -> bool {
@@ -443,11 +452,18 @@ async fn is_connected(
 }
 
 /// Whether a registry read as `read` waits out a passing refusal: it is
-/// Connected, or its record cannot be read just now, which says nothing about
-/// the connection.
+/// Connected; the registry approved its setup, as when a reconnect is
+/// Connecting again; it is being retried after a temporary failure, whatever
+/// it shows while the retry runs; or its record cannot be read just now, which
+/// says nothing about the connection. Only a setup the registry has not
+/// approved fails on one, since a refused setup is never answered.
 fn may_wait_out(read: anyhow::Result<Option<TrustRegistry>>) -> bool {
     match read {
-        Ok(Some(registry)) => registry.connection_status == TrustRegistryConnectionStatus::Connected,
+        Ok(Some(registry)) => {
+            registry.connection_status == TrustRegistryConnectionStatus::Connected
+                || registry.registry_approved
+                || registry.is_recovering()
+        }
         Ok(None) => false,
         Err(_) => true,
     }
@@ -459,31 +475,22 @@ fn may_wait_out(read: anyhow::Result<Option<TrustRegistry>>) -> bool {
 fn mediator_limit(
     message: &DIDCommMessage,
     refusal: Option<&TrustTaskRefusal>,
-) -> Option<&'static str> {
+) -> Option<MediatorLimit> {
     let (code, _) = refusal_reason(message, refusal);
     if code.contains(".limits.queue") || has_descriptor(&code, FORWARDING_QUEUE_LIMIT) {
-        Some("queue_full")
+        Some(MediatorLimit::QueueFull)
     } else if code.contains(".limits.") {
-        Some("rate_limited")
+        Some(MediatorLimit::RateLimited)
     } else if has_descriptor(&code, FORWARDING_ABANDONED) {
-        Some("forward_abandoned")
+        Some(MediatorLimit::ForwardAbandoned)
     } else if has_descriptor(&code, STORAGE_FULL) {
-        Some("storage_full")
+        Some(MediatorLimit::StorageFull)
     } else if has_descriptor(&code, DID_RESOLVE) {
-        Some("did_resolve")
+        Some(MediatorLimit::DidResolve)
     } else if refusal.is_some_and(|refusal| refusal.retryable) {
-        Some("retryable")
+        Some(MediatorLimit::Retryable)
     } else {
         None
-    }
-}
-
-/// What an operator checks on the mediator for a [`mediator_limit`] reason.
-fn mediator_hint(reason: &str) -> &'static str {
-    match reason {
-        "storage_full" => "The mediator's storage is full and needs its operator",
-        "did_resolve" => "The mediator could not resolve a DID; check its DID resolver",
-        _ => "Check the mediator's rate and queue limits",
     }
 }
 
@@ -616,13 +623,10 @@ async fn update_status(
     let applied = new_status.clone();
     let change = Box::new(move |tr: &mut TrustRegistry| {
         if may_move(&tr.connection_status, &new_status) {
-            if new_status == TrustRegistryConnectionStatus::Failed {
-                tr.failure_kind = Some(crate::trust_registries::types::FailureKind::Rejected);
-            }
             if new_status == TrustRegistryConnectionStatus::Connected {
                 tr.registry_approved = true;
             }
-            tr.connection_status = new_status;
+            tr.set_connection_status(new_status);
             tr.updated_at = chrono::Utc::now();
         }
     });
@@ -666,6 +670,12 @@ mod tests {
     async fn registry_with(
         status: TrustRegistryConnectionStatus
     ) -> (TrustRegistryConnection, Option<Arc<dyn TrustRegistryStore>>, tempfile::TempDir) {
+        registry_shaped(|registry| registry.connection_status = status).await
+    }
+
+    async fn registry_shaped(
+        shape: impl FnOnce(&mut TrustRegistry)
+    ) -> (TrustRegistryConnection, Option<Arc<dyn TrustRegistryStore>>, tempfile::TempDir) {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = FileSystemTrustRegistryStore::new(dir.path().join("records"))
             .await
@@ -676,7 +686,7 @@ mod tests {
             "https://registry.example/oob".to_string(),
             DidMethod::Peer,
         );
-        registry.connection_status = status;
+        shape(&mut registry);
         store
             .create(&registry)
             .await
@@ -1411,6 +1421,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_limit_on_a_temporary_connection_is_counted_under_one_fixed_label() {
+        let (mut connection, _store, _dir) = registry_with(TrustRegistryConnectionStatus::Connected).await;
+        connection.trust_registry_id = format!("temp-{}", uuid::Uuid::new_v4());
+        connection.is_temporary = true;
+        let mediator = connection
+            .mediator_did
+            .clone();
+        let counted = |label: &str| {
+            crate::metrics::backends::prometheus::TRUST_REGISTRY_MEDIATOR_LIMITED
+                .with_label_values(&[label, "did_resolve"])
+                .get()
+        };
+        let before = counted(super::super::communication::TEMPORARY_METRIC_LABEL);
+
+        handle_message(problem_report_coded("e.p.did.resolve", &mediator), &connection, &None, &None).await;
+
+        assert!(counted(super::super::communication::TEMPORARY_METRIC_LABEL) > before);
+        assert_eq!(counted(&connection.trust_registry_id), 0, "no series per temporary connection");
+    }
+
+    #[tokio::test]
     async fn a_full_forwarding_queue_full_storage_or_an_unresolved_did_keeps_a_connected_registry() {
         for (code, _) in MEDIATOR_SIDE_CODES {
             let (connection, store, _dir) = registry_with(TrustRegistryConnectionStatus::Connected).await;
@@ -1454,6 +1485,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_limit_the_registry_itself_sends_is_not_counted_as_the_mediator() {
+        for (code, reason) in [("e.p.limits.queue.peer", "queue_full"), ("e.p.limits.rate", "rate_limited")] {
+            let (connection, store, _dir) = registry_with(TrustRegistryConnectionStatus::Connected).await;
+
+            handle_message(problem_report_coded(code, REGISTRY), &connection, &store, &None).await;
+
+            assert_eq!(
+                crate::metrics::backends::prometheus::TRUST_REGISTRY_MEDIATOR_LIMITED
+                    .with_label_values(&[
+                        connection
+                            .trust_registry_id
+                            .as_str(),
+                        reason,
+                    ])
+                    .get(),
+                0,
+                "{code} from the registry"
+            );
+            assert_eq!(status_of(&store, &connection).await, TrustRegistryConnectionStatus::Connected, "{code}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_limit_refusal_from_the_mediator_or_the_registry_keeps_a_connected_registry() {
         for code in ["e.p.limits.queue.peer", "e.p.limits.rate"] {
             for from in ["did:example:mediator", REGISTRY] {
@@ -1486,6 +1540,80 @@ mod tests {
                 "a setup refused while {status:?} is never approved, so the operator must reconnect"
             );
         }
+    }
+
+    async fn record_of(
+        store: &Option<Arc<dyn TrustRegistryStore>>,
+        connection: &TrustRegistryConnection,
+    ) -> TrustRegistry {
+        store
+            .as_ref()
+            .expect("store")
+            .get(&connection.trust_registry_id)
+            .await
+            .expect("get")
+            .expect("the registry is stored")
+    }
+
+    #[tokio::test]
+    async fn a_passing_refusal_while_a_temporary_failure_is_retried_keeps_the_retry_going() {
+        for status in [TrustRegistryConnectionStatus::Connecting, TrustRegistryConnectionStatus::Failed] {
+            for code in ["e.p.limits.queue.peer", "e.m.me.res.storage.full"] {
+                let (connection, store, _dir) = registry_shaped(|registry| {
+                    registry.connection_status = status.clone();
+                    registry.failure_kind = Some(crate::trust_registries::types::FailureKind::Temporary);
+                })
+                .await;
+                let mediator = connection
+                    .mediator_did
+                    .clone();
+
+                handle_message(problem_report_coded(code, &mediator), &connection, &store, &None).await;
+
+                let record = record_of(&store, &connection).await;
+                assert_eq!(record.connection_status, status, "{code} while {status:?}");
+                assert_eq!(
+                    record.failure_kind,
+                    Some(crate::trust_registries::types::FailureKind::Temporary),
+                    "{code} while {status:?} must not leave the registry for a manual reconnect"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_passing_refusal_while_an_approved_registry_reconnects_keeps_it_connecting() {
+        let (connection, store, _dir) = registry_shaped(|registry| {
+            registry.connection_status = TrustRegistryConnectionStatus::Connecting;
+            registry.registry_approved = true;
+        })
+        .await;
+        let mediator = connection
+            .mediator_did
+            .clone();
+
+        handle_message(problem_report_coded("e.p.limits.queue.peer", &mediator), &connection, &store, &None).await;
+
+        let record = record_of(&store, &connection).await;
+        assert_eq!(record.connection_status, TrustRegistryConnectionStatus::Connecting);
+        assert_eq!(record.failure_kind, None);
+    }
+
+    #[tokio::test]
+    async fn a_refusal_that_does_not_pass_still_fails_a_recovering_registry() {
+        let (connection, store, _dir) = registry_shaped(|registry| {
+            registry.connection_status = TrustRegistryConnectionStatus::Connecting;
+            registry.failure_kind = Some(crate::trust_registries::types::FailureKind::Temporary);
+        })
+        .await;
+        let mediator = connection
+            .mediator_did
+            .clone();
+
+        handle_message(problem_report_coded("e.p.me.res.forwarding.refused", &mediator), &connection, &store, &None)
+            .await;
+
+        assert_eq!(status_of(&store, &connection).await, TrustRegistryConnectionStatus::Failed);
     }
 
     #[tokio::test]

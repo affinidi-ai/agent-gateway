@@ -242,7 +242,11 @@ quota set too low.
 
 `agent_gateway_trust_registry_mediator_limited_total{trust_registry_id,reason}` is a Prometheus
 counter incremented each time the mediator between the gateway and a trust registry limits that
-connection. The registry stays Connected through these, so this counter, and the warning logged
+connection. Only refusals the mediator sends are counted: a limit or retryable refusal the trust
+registry sends itself is logged as the registry limiting the gateway's traffic, not counted, and
+the registry stays Connected through it too. A temporary connection to a public trust registry is counted under the fixed
+`trust_registry_id` label `temporary`, not under its throwaway id, so each one adds no series. The
+registry stays Connected through these, so this counter, and the warning logged
 with each one ("the mediator could not deliver traffic to trust registry …"), is where it shows
 that trust checks fail because of the mediator rather than the registry's answers.
 
@@ -254,10 +258,11 @@ that trust checks fail because of the mediator rather than the registry's answer
 | `storage_full` | The mediator refuses a message because its storage is full (`me.res.storage.full`); its operator must free storage |
 | `did_resolve` | The mediator could not resolve a DID, such as a forward's next hop (`did.resolve`) |
 | `retryable` | A Trust Tasks refusal marked `retryable` |
-| `forward_timeout` | A query could not be handed to the mediator before its deadline, as when the mediator slows a websocket that sends over its rate |
+| `forward_timeout` | A query could not be handed to the mediator before its deadline or its Trust Check's own timeout, as when the mediator slows a websocket that sends over its rate |
 
 A Connected registry also stays Connected through `storage_full` and `did_resolve`, since
-reconnecting changes neither; before its setup is approved they mark it Failed. A non-zero rate
+reconnecting changes neither, and so do a registry approved before and one being retried after a
+temporary failure; before a never-approved setup is approved they mark it Failed. A non-zero rate
 of the limit reasons means the mediator's rate or queue limits are too low for the trust check
 traffic: raise them, move to a larger mediator, or reduce the Trust Checks per request.
 

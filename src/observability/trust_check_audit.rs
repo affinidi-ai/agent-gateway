@@ -15,8 +15,7 @@
 use crate::metrics::backends::prometheus::track_trust_check;
 use crate::trust_registry_verification::trust_check_element::{TrqpQueryType, TrustCheckLeg};
 use crate::trust_registry_verification::trust_check_executor::{
-    NOT_AUTHORIZED, NOT_RECOGNIZED, QUERY_FAILED, QUERY_TIMEOUT, TRUST_REGISTRY_PARSE_ERROR,
-    TRUST_REGISTRY_PROBLEM_REPORT, TRUST_REGISTRY_UNREACHABLE,
+    NOT_AUTHORIZED, NOT_RECOGNIZED, TRUST_REGISTRY_PARSE_ERROR, TRUST_REGISTRY_PROBLEM_REPORT,
 };
 
 const RESULT_OK: &str = "ok";
@@ -27,20 +26,21 @@ const LAYER_GATEWAY: &str = "gateway";
 const LAYER_MEDIATOR: &str = "mediator";
 const LAYER_TRUST_REGISTRY: &str = "trust_registry";
 
-/// Where a trust registry query failed: `gateway` when no answer came back
-/// (unreachable, send failure, timeout), `mediator` when the registry's
-/// mediator refused it, `trust_registry` when the registry refused it or sent
-/// an answer that could not be read. Empty for an answer and for a failure
-/// before any query was sent.
+/// Where a Trust Check failed: `mediator` when the registry's mediator refused
+/// the query, `trust_registry` when the registry refused it or sent an answer
+/// that could not be read, and `gateway` for every other error: no answer came
+/// back (unreachable, send failure, timeout) or the gateway failed before
+/// sending a query (an unresolved template, missing identity or metadata).
+/// Empty for an answer, a registry's denial and an error without a code.
 fn failure_layer(
     error_code: Option<&'static str>,
     refused_by_mediator: bool,
 ) -> &'static str {
     match error_code {
-        Some(TRUST_REGISTRY_UNREACHABLE | QUERY_FAILED | QUERY_TIMEOUT) => LAYER_GATEWAY,
         Some(TRUST_REGISTRY_PROBLEM_REPORT) if refused_by_mediator => LAYER_MEDIATOR,
         Some(TRUST_REGISTRY_PROBLEM_REPORT | TRUST_REGISTRY_PARSE_ERROR) => LAYER_TRUST_REGISTRY,
-        _ => "",
+        Some(NOT_RECOGNIZED | NOT_AUTHORIZED) | None => "",
+        _ => LAYER_GATEWAY,
     }
 }
 
@@ -784,14 +784,29 @@ mod tests {
 
     #[test]
     fn each_error_code_names_the_layer_that_failed() {
-        use crate::trust_registry_verification::trust_check_executor::AGENT_CARD_UNAVAILABLE;
-        for code in [TRUST_REGISTRY_UNREACHABLE, QUERY_FAILED, QUERY_TIMEOUT] {
+        use crate::trust_registry_verification::trust_check_executor::{
+            AGENT_CARD_UNAVAILABLE, AUTHORITY_NOT_FOUND, IDENTITY_VP_VERIFICATION_FAILED,
+            MANAGED_AGENT_IDENTITY_UNAVAILABLE, QUERY_FAILED, QUERY_TIMEOUT, TARGET_AGENT_IDENTITY_UNAVAILABLE,
+            TEMPLATE_RESOLUTION_FAILED, TRUST_REGISTRY_METADATA_UNAVAILABLE, TRUST_REGISTRY_UNREACHABLE,
+        };
+        for code in [
+            TRUST_REGISTRY_UNREACHABLE,
+            QUERY_FAILED,
+            QUERY_TIMEOUT,
+            TEMPLATE_RESOLUTION_FAILED,
+            AGENT_CARD_UNAVAILABLE,
+            TRUST_REGISTRY_METADATA_UNAVAILABLE,
+            IDENTITY_VP_VERIFICATION_FAILED,
+            TARGET_AGENT_IDENTITY_UNAVAILABLE,
+            MANAGED_AGENT_IDENTITY_UNAVAILABLE,
+            AUTHORITY_NOT_FOUND,
+        ] {
             assert_eq!(failure_layer(Some(code), false), LAYER_GATEWAY, "{code}");
         }
         assert_eq!(failure_layer(Some(TRUST_REGISTRY_PROBLEM_REPORT), false), LAYER_TRUST_REGISTRY);
         assert_eq!(failure_layer(Some(TRUST_REGISTRY_PROBLEM_REPORT), true), LAYER_MEDIATOR);
         assert_eq!(failure_layer(Some(TRUST_REGISTRY_PARSE_ERROR), false), LAYER_TRUST_REGISTRY);
-        for code in [Some(NOT_RECOGNIZED), Some(NOT_AUTHORIZED), Some(AGENT_CARD_UNAVAILABLE), None] {
+        for code in [Some(NOT_RECOGNIZED), Some(NOT_AUTHORIZED), None] {
             assert_eq!(failure_layer(code, false), "", "{code:?}");
         }
     }

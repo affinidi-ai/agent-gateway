@@ -206,7 +206,7 @@ fn record_connection(
         trust_registry.mediator_url = connection_info.mediator_url;
         trust_registry.mediator_did = Some(connection_info.mediator_did);
         if let Some(status) = status_after_setup(transport, &trust_registry.connection_status) {
-            trust_registry.connection_status = status;
+            trust_registry.set_connection_status(status);
         }
         trust_registry.updated_at = chrono::Utc::now();
     });
@@ -327,7 +327,7 @@ async fn save_kept_identity<S: TrustRegistryStore + 'static>(
         if record.did.is_none() {
             record.did = record.registry_did.clone();
         }
-        record.connection_status = TrustRegistryConnectionStatus::Failed;
+        record.set_connection_status(TrustRegistryConnectionStatus::Failed);
         record.updated_at = chrono::Utc::now();
     });
     save_announced(store, &trust_registry.id, change, announcement, saved).await
@@ -402,7 +402,7 @@ async fn mark_setup_failed<S: TrustRegistryStore + ?Sized>(
     trust_registry_id: &str,
 ) -> Option<TrustRegistry> {
     let change: RegistryChange = Box::new(|trust_registry| {
-        trust_registry.connection_status = TrustRegistryConnectionStatus::Failed;
+        trust_registry.set_connection_status(TrustRegistryConnectionStatus::Failed);
         trust_registry.updated_at = chrono::Utc::now();
     });
     store
@@ -910,8 +910,7 @@ pub async fn reconnect_trust_registry<S: TrustRegistryStore + 'static>(
                 if let Some(status) =
                     status_after_reconnect(trust_registry.transport, &trust_registry.connection_status)
                 {
-                    trust_registry.connection_status = status;
-                    trust_registry.failure_kind = None;
+                    trust_registry.set_connection_status(status);
                     trust_registry.updated_at = chrono::Utc::now();
                 }
             }),
@@ -1058,7 +1057,7 @@ pub async fn check_trust_registry_access<S: TrustRegistryStore + 'static>(
             &id,
             Box::new(move |trust_registry| {
                 if trust_registry.connection_status != status {
-                    trust_registry.connection_status = status;
+                    trust_registry.set_connection_status(status);
                     trust_registry.updated_at = chrono::Utc::now();
                 }
             }),

@@ -139,18 +139,17 @@ Feature: Trust Check on the Access Point request edge
   Scenario: A caller refused because its trust registry did not answer is told so
     Given the surface has a caller-leg Trust Check for trust registry "alpha-registry" of type "recognition" with entity template "did:web:example.com:agent"
     And the surface has a policy that denies unless every caller Trust Check succeeded
-    And the VP Audit Log keeps every audit event
     When the caller sends a request to the surface
     Then the response status is 403
     And the response body contains "trust registry could not be reached (TRUST_REGISTRY_UNREACHABLE)"
     And managed agent "bravo" was not called
 
-  Scenario: A policy's own deny reason is still the one a caller is told
+  Scenario: A policy with its own deny reason does not tell the caller about the trust registry
     Given the surface has a caller-leg Trust Check for trust registry "alpha-registry" of type "recognition" with entity template "did:web:example.com:agent"
     And the surface has a policy that denies unless every caller Trust Check succeeded, with deny reason "caller is not trusted"
-    And the VP Audit Log keeps every audit event
     When the caller sends a request to the surface
     Then the response status is 403
+    And the response body is error "request_policy_denied"
     And the response body does not contain "trust registry could not be reached"
     And managed agent "bravo" was not called
 
