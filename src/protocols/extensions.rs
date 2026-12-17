@@ -1452,6 +1452,16 @@ pub async fn identity_binding_from_verified(
     // The gateway passes these credentials on in a presentation of its own, after its own
     // credential, which must stay within what a verifier accepts.
     refuse_credentials_the_gateway_cannot_pass_on(&inbound_credentials, channel_name)?;
+    if let Err(refusal) =
+        crate::identity::ssi::verifier::check_credentials_to_pass_on_are_bounded(&inbound_credentials).await
+    {
+        warn!(
+            channel = channel_name,
+            error = %refusal,
+            "Identity binding VP carries credentials the gateway cannot pass on"
+        );
+        return Err(format!("Identity binding VP carries credentials the gateway cannot pass on: {refusal:#}").into());
+    }
 
     if claimed_did.is_some_and(|did| did != agent_did) {
         return Err("MCP identity extension DID does not match the verified presentation holder"
@@ -2642,7 +2652,21 @@ mod tests {
             subject_id: Some("did:example:alpha".to_string()),
             issuer_did: Some("did:example:issuer".to_string()),
             identity_fields: std::collections::HashMap::new(),
-            raw_credentials: vec![json!({ "type": ["VerifiableCredential"] }); count],
+            raw_credentials: (0..count)
+                .map(|_| {
+                    json!({
+                        "@context": ["https://www.w3.org/ns/credentials/v2"],
+                        "type": ["VerifiableCredential"],
+                        "proof": {
+                            "type": "DataIntegrityProof",
+                            "cryptosuite": "eddsa-jcs-2022",
+                            "verificationMethod": "did:example:issuer#key-1",
+                            "proofPurpose": "assertionMethod",
+                            "proofValue": format!("z{}", uuid::Uuid::new_v4().simple()),
+                        }
+                    })
+                })
+                .collect(),
             domains: Vec::new(),
             presented: crate::identity::ssi::vp_replay::Presented::new("did:example:alpha", Vec::new()),
         }

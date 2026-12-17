@@ -3,6 +3,8 @@ Feature: Credentials an identity binding presentation passes on
   identity presentation it signs for the answer, after its own credential. A presentation may carry
   at most 16 credentials and take at most 256 KiB, so a binding presentation of more than 15
   credentials, or whose credentials take more than 224 KiB, is not passed on and gives no binding.
+  The gateway signs that presentation in eddsa-rdfc-2022, so credentials that would take more work
+  to canonicalise there than a verifier allows are not passed on either, whatever suite signed them.
 
   Background:
     Given an A2A surface targeting managed agent "bravo"
@@ -28,4 +30,10 @@ Feature: Credentials an identity binding presentation passes on
   Scenario: The credential of a binding presentation of over 224 KiB is not passed on
     When the caller sends a request with an identity binding presentation signed in eddsa-jcs-2022 of a credential it issued itself larger than 225 KiB
     Then the response status is 200
+    And the identity presentation in the response carries 1 credential
+
+  Scenario: The credential of a binding presentation that would take too much work to canonicalise in the answer is not passed on
+    When the caller sends a request with an identity binding presentation signed in eddsa-jcs-2022 of a credential it issued itself carrying 4 blank nodes that cannot be told apart
+    Then the response status is 200
+    And the gateway answered the presentation within 2 seconds
     And the identity presentation in the response carries 1 credential

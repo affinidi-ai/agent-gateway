@@ -90,4 +90,16 @@ changes:
         than 224 KiB written as JSON, now gives no binding, so the presentation
         the gateway signs stays within the 256 KiB a verifier accepts. Both are
         checked before the binding presentation is verified.
+    - timestamp: '2026-12-17T16:00:00Z'
+      title: Bound the work of signing the credentials an identity binding passes on
+      description: >-
+        The gateway signs the credentials of an identity binding presentation
+        it passes on in eddsa-rdfc-2022, so it canonicalised credentials signed
+        in a JCS format, which it had not counted when verifying them, with no
+        bound, and could sign a presentation the next verifier refuses. After
+        verifying an identity binding presentation, the gateway now checks a
+        presentation holding its credentials as a verifier would, leaving room
+        for its own credential, and gives no binding when a credential defines
+        a JSON-LD context of its own or canonicalising them would take more
+        work than a verifier allows.
   breaking: []

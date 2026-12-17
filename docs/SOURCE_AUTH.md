@@ -1839,6 +1839,13 @@ many properties cost more: 2 delegation credentials for one provider with the sa
 with the same 2, exceed the budget. Canonicalisation may go at most 32 levels deep. A document
 that names a blank node with the `_:c14n` prefix is refused too.
 
+The gateway signs the presentation that passes on an identity binding's credentials in
+`eddsa-rdfc-2022`, so it canonicalises every credential it passes on, including ones signed in a
+JCS format that it did not canonicalise to verify them. After verifying an identity binding
+presentation, the gateway applies these checks to a presentation holding its credentials, with 200
+steps of the budget left for its own credential, and gives no binding when a credential defines a
+JSON-LD context of its own or the presentation would take more steps.
+
 The receiver check has no exception for an issuer. A presentation from the peer's own issuer and
 one from an issuer the operator trusts for the connection (`trusted_issuer_dids`, see
 [`FABRIC.md`](FABRIC.md#peer-issuer-dids)) must both name the receiving Connection Point DID, and

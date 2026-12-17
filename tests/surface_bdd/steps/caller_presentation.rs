@@ -683,6 +683,25 @@ async fn caller_sends_binding_presentation_of_large_credential(
     send_binding_presentation(world, presentation).await;
 }
 
+#[when(
+    expr = "the caller sends a request with an identity binding presentation signed in eddsa-jcs-2022 of a credential it issued itself carrying {int} blank nodes that cannot be told apart"
+)]
+async fn caller_sends_binding_presentation_of_credential_with_indistinguishable_blank_nodes(
+    world: &mut SurfaceWorld,
+    count: usize,
+) {
+    let receiver = access_point_origin(world).await;
+    let presentation = presentation_signer(world)
+        .present_own_credential_in_jcs_whose_subject_carries_addressed_to(
+            &receiver,
+            ("https://vocab.example/nodes", indistinguishable_blank_nodes(count)),
+        )
+        .await;
+    let sent = std::time::Instant::now();
+    send_binding_presentation(world, presentation).await;
+    world.presentation_answer_time = Some(sent.elapsed());
+}
+
 /// Sends an A2A message carrying `presentation` as the caller's identity binding presentation.
 async fn send_binding_presentation(
     world: &mut SurfaceWorld,

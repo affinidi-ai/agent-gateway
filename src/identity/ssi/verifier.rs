@@ -892,6 +892,98 @@ pub(crate) fn check_credentials_to_pass_on(credentials: &[Value]) -> Result<()> 
     Ok(())
 }
 
+/// The steps an identity binding's credentials leave of [`CANONICALISATION_BUDGET`] for the
+/// credential the gateway adds when it passes them on. The gateway's own credential adds about 100.
+const PASSED_ON_HEADROOM_STEPS: u64 = 200;
+
+/// Refuses identity binding `credentials` the gateway could not pass on in a presentation of its own
+/// that a verifier accepts: one where a credential defines a JSON-LD context of its own, or whose
+/// graphs take more than [`CANONICALISATION_BUDGET`] less [`PASSED_ON_HEADROOM_STEPS`] to
+/// canonicalise. The gateway signs that presentation with `eddsa-rdfc-2022`, so it canonicalises
+/// every credential it passes on, whatever suite signed it.
+pub(crate) async fn check_credentials_to_pass_on_are_bounded(credentials: &[Value]) -> Result<()> {
+    let mut budget = CANONICALISATION_BUDGET - PASSED_ON_HEADROOM_STEPS;
+    let refs: Vec<&Value> = credentials.iter().collect();
+    documents_for_ssi(&presentation_passing_on(credentials), &refs, &expansion_environment().await?, &mut budget)
+        .await?;
+    Ok(())
+}
+
+/// A presentation shaped as the one the gateway signs to pass `credentials` on, without its own
+/// credential, with a proof that is never checked.
+fn presentation_passing_on(credentials: &[Value]) -> Value {
+    let holder = "did:example:gateway-agent";
+    let mut presentation = super::vp_issuer::build_unsigned_presentation(holder, credentials);
+    presentation["proof"] = serde_json::json!({
+        "type": "DataIntegrityProof",
+        "cryptosuite": "eddsa-rdfc-2022",
+        "created": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "verificationMethod": format!("{holder}#key-1"),
+        "proofPurpose": "authentication",
+        "proofValue": "z1111111111111111111111111111111111111111111111111111111111111111",
+    });
+    presentation
+}
+
+/// What expanding a document as `ssi` does needs: the gateway's contexts, and no DID resolution.
+async fn expansion_environment()
+-> Result<VerificationParameters<VerificationMethodDIDResolver<AnyDidMethod, AnyMethod>, ssi::json_ld::ContextLoader>> {
+    let env = create_signature_environment(None).await?;
+    Ok(VerificationParameters::from_resolver(AnyDidMethod::default().into_vm_resolver::<AnyMethod>())
+        .with_json_ld_loader(env.json_ld_loader))
+}
+
+/// The presentation and the credentials `ssi` verifies, typed, and `None` for each document with
+/// JCS proofs, which [`check_bindings_and_jcs_proofs`] verifies. Every graph `ssi` will canonicalise,
+/// the presentation's and each credential's, is checked against one `budget` first, after refusing a
+/// document that defines a JSON-LD context of its own.
+async fn documents_for_ssi(
+    presentation: &Value,
+    vcs: &[&Value],
+    environment: &impl ssi::json_ld::JsonLdLoaderProvider,
+    budget: &mut u64,
+) -> Result<(Option<AnyDataIntegrity<JsonPresentation<Value>>>, Vec<Option<AnyDataIntegrity<JsonCredential>>>)> {
+    let vp_for_ssi = if carries_jcs_proofs(presentation, "VP")? {
+        None
+    } else {
+        ensure_contexts_are_named(presentation, "VP")?;
+        // Credentials are parsed as raw values, not as `AnyDataIntegrity`.
+        // During the migration a presentation legitimately mixes suites —
+        // VTA-signed JCS credentials inside a gateway-signed RDFC
+        // presentation — and typing them here would reject the whole VP
+        // because of one credential `ssi` has no suite for.
+        let vp: AnyDataIntegrity<JsonPresentation<Value>> = serde_json::from_value(presentation.clone())
+            .context("Failed to parse VP as Data Integrity presentation")?;
+        anyhow::ensure!(
+            vp.claims
+                .verifiable_credentials
+                .len()
+                == vcs.len(),
+            "VP credential count mismatch: {} parsed vs {} raw",
+            vp.claims
+                .verifiable_credentials
+                .len(),
+            vcs.len()
+        );
+        ensure_canonicalisation_is_bounded(&vp, environment, "VP", budget).await?;
+        Some(vp)
+    };
+    let mut vcs_for_ssi = Vec::with_capacity(vcs.len());
+    for (i, vc_json) in vcs.iter().enumerate() {
+        let what = format!("VC[{i}]");
+        if carries_jcs_proofs(vc_json, &what)? {
+            vcs_for_ssi.push(None);
+            continue;
+        }
+        ensure_contexts_are_named(vc_json, &what)?;
+        let vc: AnyDataIntegrity<JsonCredential> = serde_json::from_value((*vc_json).clone())
+            .with_context(|| format!("{} is not a Data Integrity credential", what))?;
+        ensure_canonicalisation_is_bounded(&vc, environment, &what, budget).await?;
+        vcs_for_ssi.push(Some(vc));
+    }
+    Ok((vp_for_ssi, vcs_for_ssi))
+}
+
 /// The most credentials a presentation may carry.
 const MAX_PRESENTATION_CREDENTIALS: usize = 16;
 /// The most proofs a credential may carry, as many as a presentation may.
@@ -1227,47 +1319,8 @@ impl LocalVerifier {
         let env = create_signature_environment(None).await?;
         let params = VerificationParameters::from_resolver(vm_resolver).with_json_ld_loader(env.json_ld_loader);
         let mut canonicalisation_budget = CANONICALISATION_BUDGET;
-
-        // Every graph `ssi` will canonicalise, the presentation's and each credential's, is
-        // checked against one budget before any DID is resolved or signature checked.
-        let vp_for_ssi = if carries_jcs_proofs(presentation, "VP")? {
-            None
-        } else {
-            ensure_contexts_are_named(presentation, "VP")?;
-            // Credentials are parsed as raw values, not as `AnyDataIntegrity`.
-            // During the migration a presentation legitimately mixes suites —
-            // VTA-signed JCS credentials inside a gateway-signed RDFC
-            // presentation — and typing them here would reject the whole VP
-            // because of one credential `ssi` has no suite for.
-            let vp: AnyDataIntegrity<JsonPresentation<Value>> = serde_json::from_value(presentation.clone())
-                .context("Failed to parse VP as Data Integrity presentation")?;
-            anyhow::ensure!(
-                vp.claims
-                    .verifiable_credentials
-                    .len()
-                    == vcs.len(),
-                "VP credential count mismatch: {} parsed vs {} raw",
-                vp.claims
-                    .verifiable_credentials
-                    .len(),
-                vcs.len()
-            );
-            ensure_canonicalisation_is_bounded(&vp, &params, "VP", &mut canonicalisation_budget).await?;
-            Some(vp)
-        };
-        let mut vcs_for_ssi = Vec::with_capacity(vcs.len());
-        for (i, vc_json) in vcs.iter().enumerate() {
-            let what = format!("VC[{i}]");
-            if carries_jcs_proofs(vc_json, &what)? {
-                vcs_for_ssi.push(None);
-                continue;
-            }
-            ensure_contexts_are_named(vc_json, &what)?;
-            let vc: AnyDataIntegrity<JsonCredential> = serde_json::from_value((*vc_json).clone())
-                .with_context(|| format!("{} is not a Data Integrity credential", what))?;
-            ensure_canonicalisation_is_bounded(&vc, &params, &what, &mut canonicalisation_budget).await?;
-            vcs_for_ssi.push(Some(vc));
-        }
+        let (vp_for_ssi, vcs_for_ssi) =
+            documents_for_ssi(presentation, &vcs, &params, &mut canonicalisation_budget).await?;
 
         // The VP's bindings are checked on raw JSON, and a JCS holder proof is
         // verified there too. Only when it carries none is the `ssi` pass run,
@@ -2381,11 +2434,9 @@ mod tests {
     /// does.
     async fn expansion_parameters()
     -> VerificationParameters<VerificationMethodDIDResolver<AnyDidMethod, AnyMethod>, ssi::json_ld::ContextLoader> {
-        let env = create_signature_environment(None)
+        expansion_environment()
             .await
-            .unwrap();
-        VerificationParameters::from_resolver(AnyDidMethod::default().into_vm_resolver::<AnyMethod>())
-            .with_json_ld_loader(env.json_ld_loader)
+            .unwrap()
     }
 
     /// Why the canonicalisation bound refuses `document`, a presentation or a credential, with a
@@ -3442,6 +3493,157 @@ mod tests {
                 .to_string()
                 .contains("224 KiB"),
             "{refusal}"
+        );
+    }
+
+    /// A JCS presentation over one JCS credential whose subject carries `nodes`, both self-signed.
+    async fn jcs_binding_over_subject_value(
+        property: &str,
+        nodes: Value,
+    ) -> Value {
+        let (issuer_key, issuer_did, issuer_vm) = did_key_identity();
+        let (holder_key, holder_did, holder_vm) = did_key_identity();
+        let mut unsigned_vc = unsigned_agent_vc(&holder_did, &issuer_did);
+        unsigned_vc["credentialSubject"][property] = nodes;
+        let vc = sign_jcs(unsigned_vc, &issuer_key, &issuer_did, &issuer_vm, "assertionMethod").await;
+        let unsigned_vp = json!({
+            "@context": ["https://www.w3.org/ns/credentials/v2"],
+            "type": ["VerifiablePresentation"],
+            "holder": holder_did,
+            "verifiableCredential": [vc],
+            "id": "urn:uuid:7a7a0000-0000-4000-8000-000000000004",
+        });
+        sign_jcs(unsigned_vp, &holder_key, &holder_did, &holder_vm, "authentication").await
+    }
+
+    #[tokio::test]
+    async fn a_jcs_credential_too_costly_to_canonicalise_where_the_gateway_signs_it_is_not_passed_on() {
+        let f = fixture().await;
+        let vp = jcs_binding_over_subject_value("https://vocab.example/nodes", indistinguishable_blank_nodes(6)).await;
+        let verified = verify(&f, &vp)
+            .await
+            .expect("a JCS presentation is not canonicalised to verify it");
+        check_credentials_to_pass_on(&verified.raw_credentials).expect("few and small enough to pass on");
+
+        let refusal = check_credentials_to_pass_on_are_bounded(&verified.raw_credentials)
+            .await
+            .expect_err("the gateway would canonicalise it when it signs");
+
+        assert!(
+            refusal
+                .to_string()
+                .contains("would take more work to canonicalise than the gateway allows"),
+            "{refusal}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_jcs_credential_that_defines_a_context_of_its_own_is_not_passed_on() {
+        let f = fixture().await;
+        let vp = jcs_binding_over_subject_value(
+            "extra",
+            json!({ "@context": { "term": "https://vocab.example/term" }, "term": "a" }),
+        )
+        .await;
+        let verified = verify(&f, &vp)
+            .await
+            .expect("a JCS presentation is not expanded to verify it");
+
+        let refusal = check_credentials_to_pass_on_are_bounded(&verified.raw_credentials)
+            .await
+            .expect_err("the gateway would expand it when it signs");
+
+        assert!(
+            refusal
+                .to_string()
+                .contains("defines a JSON-LD context of its own"),
+            "{refusal}"
+        );
+    }
+
+    /// `credential` with an `eddsa-rdfc-2022` proof of its own that is never checked.
+    fn with_unchecked_proof(mut credential: Value) -> Value {
+        credential["proof"] = json!({
+            "type": "DataIntegrityProof",
+            "cryptosuite": "eddsa-rdfc-2022",
+            "created": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "verificationMethod": "did:example:gateway#key-1",
+            "proofPurpose": "assertionMethod",
+            "proofValue": format!("z{}", uuid::Uuid::new_v4().simple()),
+        });
+        credential
+    }
+
+    #[tokio::test]
+    async fn credentials_cheap_to_canonicalise_alone_but_costly_together_are_not_passed_on() {
+        let credential = with_unchecked_proof(delegation_credential("cp-alpha", &["repo", "read", "write"]).await);
+        assert_eq!(bound_refusal(&credential).await, None, "one alone is within the budget");
+
+        let refusal = check_credentials_to_pass_on_are_bounded(&[credential.clone(), credential])
+            .await
+            .expect_err("together they take more work than the gateway allows");
+
+        assert!(
+            refusal
+                .to_string()
+                .contains("more work to canonicalise"),
+            "{refusal}"
+        );
+    }
+
+    /// The steps the canonicalisation bound takes for `presentation` and its credentials.
+    async fn steps_to_canonicalise(presentation: &Value) -> u64 {
+        let credentials = match &presentation["verifiableCredential"] {
+            Value::Array(credentials) => credentials
+                .iter()
+                .collect::<Vec<_>>(),
+            credential => vec![credential],
+        };
+        let mut budget = CANONICALISATION_BUDGET;
+        documents_for_ssi(
+            presentation,
+            &credentials,
+            &expansion_environment()
+                .await
+                .unwrap(),
+            &mut budget,
+        )
+        .await
+        .expect("within the budget");
+        CANONICALISATION_BUDGET - budget
+    }
+
+    #[tokio::test]
+    async fn credentials_passed_on_leave_room_for_the_credential_the_gateway_adds() {
+        let f = fixture().await;
+        let (issuer_key, issuer_did, issuer_vm) = did_key_identity();
+        let mut passed_on = vec![
+            issue_vc(&f, &f.holder_did).await,
+            sign_jcs(
+                unsigned_agent_vc(&f.holder_did, &issuer_did),
+                &issuer_key,
+                &issuer_did,
+                &issuer_vm,
+                "assertionMethod",
+            )
+            .await,
+        ];
+        for i in 0..4 {
+            passed_on.push(with_unchecked_proof(delegation_credential(&format!("cp-{i}"), &["repo", "read"]).await));
+        }
+        check_credentials_to_pass_on_are_bounded(&passed_on)
+            .await
+            .expect("credentials a gateway issues are passed on");
+
+        let mut signed_credentials = vec![issue_vc(&f, &f.holder_did).await];
+        signed_credentials.extend(passed_on.clone());
+        let signed = present(&f.holder_key, &f.holder_did, signed_credentials).await;
+        let checked = steps_to_canonicalise(&presentation_passing_on(&passed_on)).await;
+        let spent = steps_to_canonicalise(&signed).await;
+
+        assert!(
+            spent <= checked + PASSED_ON_HEADROOM_STEPS,
+            "the gateway's presentation took {spent} steps, {checked} checked before it added its own credential"
         );
     }
 
