@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -26,6 +27,7 @@ ROOT = Path(__file__).resolve().parents[2]
 WIP_DIR = ROOT / ".changelog" / "wip"
 HISTORY_DIR = ROOT / ".changelog" / "history"
 CHANGELOG = ROOT / "CHANGELOG.md"
+VERSION_PATTERN = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
 SECTIONS = ["breaking", "security", "added", "changed", "fixed", "removed"]
 
 
@@ -229,6 +231,10 @@ def archive_fragments(version: str, fragments: list[tuple[Path, dict]]) -> None:
 
 
 def cmd_release(args: argparse.Namespace) -> None:
+    # The version names a folder under .changelog/history, so it must be a plain X.Y.Z.
+    if not VERSION_PATTERN.fullmatch(args.version):
+        print(f"error: version must be MAJOR.MINOR.PATCH, got {args.version!r}", file=sys.stderr)
+        raise SystemExit(1)
     fragments = load_all()
     if not fragments:
         print("error: no changelog fragments in .changelog/wip/", file=sys.stderr)

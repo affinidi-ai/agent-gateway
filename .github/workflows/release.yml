@@ -65,53 +65,7 @@ jobs:
           EVENT: ${{ github.event_name }}
           RELEASE_TYPE: ${{ inputs.release_type || 'changelog' }}
           RELEASE_BOT_LOGIN: affinidi-semantic-release[bot]
-        run: |
-          prs="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls?state=open&base=main&per_page=100" \
-            | jq -s --arg repo "${GITHUB_REPOSITORY}" '[.[][]
-              | select(.head.repo.full_name == $repo and (.head.ref | startswith("release/")))
-              | {number, ref: .head.ref, user: .user.login}]')"
-          count="$(jq length <<< "${prs}")"
-          number="$(jq -r '.[0].number // empty' <<< "${prs}")"
-
-          if [[ "${EVENT}" != "schedule" ]]; then
-            if (( count > 0 )); then
-              echo "::error::Release PR #${number} is already open; merge or close it first."
-              exit 1
-            fi
-            release_type="${RELEASE_TYPE}"
-          elif (( count > 1 )); then
-            echo "::error::${count} release PRs are open; close all but one."
-            exit 1
-          elif (( count == 1 )); then
-            ref="$(jq -r '.[0].ref' <<< "${prs}")"
-            if [[ "$(jq -r '.[0].user' <<< "${prs}")" != "${RELEASE_BOT_LOGIN}" \
-              || ! "${ref}" =~ ^release/v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
-              echo "::error::Release PR #${number} was not opened by the release app; merge or close it first."
-              exit 1
-            fi
-            version="${BASH_REMATCH[1]}"
-            git fetch --no-tags --quiet origin "refs/heads/${ref}"
-            failed="$(gh pr checks "${number}" --repo "${GITHUB_REPOSITORY}" --required --json bucket \
-              --jq '[.[] | select(.bucket == "fail" or .bucket == "cancel")] | length')"
-            if git merge-base --is-ancestor HEAD FETCH_HEAD && (( failed == 0 )); then
-              echo "::notice::Release PR #${number} already holds everything on main and none of its required checks failed; leaving it."
-              echo "go=false" >> "${GITHUB_OUTPUT}"
-              exit 0
-            fi
-            echo "rebuild_pr=${number}" >> "${GITHUB_OUTPUT}"
-            echo "rebuild_version=${version}" >> "${GITHUB_OUTPUT}"
-            release_type="replacement"
-          else
-            entries="$(python3 .github/scripts/changelog.py entry-count)"
-            if (( entries == 0 )); then
-              echo "::notice::No pending changelog fragment has an entry; nothing to release."
-              echo "go=false" >> "${GITHUB_OUTPUT}"
-              exit 0
-            fi
-            release_type="${RELEASE_TYPE}"
-          fi
-          echo "go=true" >> "${GITHUB_OUTPUT}"
-          echo "release_type=${release_type}" >> "${GITHUB_OUTPUT}"
+        run: bash .github/scripts/release_plan.sh plan
 
   prepare:
     name: Prepare release (${{ needs.plan.outputs.release_type || 'skipped' }})
@@ -157,18 +111,7 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           REBUILD_PR: ${{ needs.plan.outputs.rebuild_pr }}
-        run: |
-          open="$(gh pr list --state open --base main --limit 1000 --json number,headRefName,isCrossRepository \
-            --jq '[.[] | select((.isCrossRepository | not) and (.headRefName | startswith("release/")))
-              | .number | tostring] | join(" ")')"
-          if [[ "${open}" != "${REBUILD_PR}" ]]; then
-            if [[ -z "${REBUILD_PR}" ]]; then
-              echo "::error::Release PR #${open// /, #} is already open; merge or close it first."
-            else
-              echo "::error::Release PR #${REBUILD_PR} is no longer the only open release PR (open: ${open:-none}); nothing was changed."
-            fi
-            exit 1
-          fi
+        run: bash .github/scripts/release_plan.sh check-open
 
       - name: Validate changelog fragments
         run: python3 .github/scripts/changelog.py check
@@ -248,13 +191,7 @@ jobs:
         run: |
           branch="release/${TAG}"
           base="$(git rev-parse HEAD)"
-          # Moving an open PR's head onto a commit already on main can close it or mark it
-          # merged, so a release PR being replaced is closed and its branch deleted first.
-          if [[ -n "${REBUILD_PR}" ]]; then
-            gh pr close "${REBUILD_PR}" \
-              --comment "main changed or a check failed since this release PR was prepared; the scheduled release run replaces it."
-            gh api --method DELETE "repos/${GITHUB_REPOSITORY}/git/refs/heads/release/v${REBUILD_VERSION}" >/dev/null
-          fi
+          bash .github/scripts/release_plan.sh retire
           if gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/${branch}" >/dev/null 2>&1; then
             gh api --method PATCH "repos/${GITHUB_REPOSITORY}/git/refs/heads/${branch}" \
               -f sha="${base}" -F force=true >/dev/null

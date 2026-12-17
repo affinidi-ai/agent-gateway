@@ -76,7 +76,8 @@ hand if no release PR appeared.
 
 A first `Plan release` job decides whether there is anything to do. It holds no secrets and does not
 use the `release` environment, so a scheduled run with nothing to do never reads the release App's
-key. It validates the changelog fragments, then:
+key. Its decisions live in `.github/scripts/release_plan.sh`, tested by `test_release_plan.py`. It
+validates the changelog fragments, then:
 
 - **Manual run:** refuses to start if a `release/*` PR is already open.
 - **Scheduled run, no release PR open:** skips the day when no pending fragment has an entry under
@@ -87,10 +88,11 @@ key. It validates the changelog fragments, then:
   PR from the old one. The new PR's version comes from its fragments but is never lower than the
   version of the PR it replaces. Approvals and any wording edits on the old PR are lost,
   so merge a reviewed release PR the day it is approved. If the run fails after closing the old PR,
-  start it again with **Re-run all jobs** (re-running only the failed job stops at its check for
-  open release PRs), or leave it to the next weekday's run. It stops with an error when more than
-  one release PR is open, or when the open one was not opened by the release app from a
-  `release/vX.Y.Z` branch.
+  start it again with **Re-run failed jobs**, which keeps the version of the PR being replaced.
+  **Re-run all jobs**, or the next weekday's run, plans from scratch and takes the version from the
+  changelog alone. It stops with an error when more than one release PR is open, when the open one
+  was not opened by the release app from a `release/vX.Y.Z` branch, or when the open one is out of
+  date and no pending fragment on `main` has an entry.
 
 Only `release/*` branches of this repository count as release PRs, so a pull request from a fork
 cannot hold up a release.

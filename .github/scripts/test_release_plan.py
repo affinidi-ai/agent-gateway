@@ -1,0 +1,404 @@
+"""Tests for release_plan.sh, the decisions of the release workflow.
+
+Each test runs the script against a scratch git origin and a stand-in `gh` that answers from JSON
+files and logs every call, so the GitHub responses and the calls the script makes can be checked.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import changelog
+import yaml
+
+SCRIPTS = Path(__file__).resolve().parent
+REPO = "affinidi-ai/agent-gateway"
+BOT = "affinidi-semantic-release[bot]"
+
+# Answers from files in $GH_STUB_DIR, applies --jq the way gh does, logs each call to calls.log
+# and fails any call that contains $GH_FAIL_ON.
+GH_STUB = r"""#!/usr/bin/env bash
+set -euo pipefail
+d="${GH_STUB_DIR}"
+printf '%s\n' "$*" >> "${d}/calls.log"
+if [[ -n "${GH_FAIL_ON:-}" && "$*" == *"${GH_FAIL_ON}"* ]]; then
+  echo "gh: stubbed failure" >&2
+  exit 1
+fi
+args=("$@")
+jq_expr=""
+for ((i = 0; i < ${#args[@]}; i++)); do
+  if [[ "${args[i]}" == "--jq" ]]; then jq_expr="${args[i + 1]}"; fi
+done
+answer() {
+  if [[ -n "${jq_expr}" ]]; then jq -r "${jq_expr}" "$1"; else cat "$1"; fi
+}
+case "${1:-} ${2:-}" in
+  "pr checks")
+    if [[ ! -f "${d}/checks.json" ]]; then
+      echo "no required checks reported on the 'release' branch" >&2
+      exit 1
+    fi
+    answer "${d}/checks.json" ;;
+  "pr view") answer "${d}/pr_view.json" ;;
+  "pr close") ;;
+  *)
+    case "$*" in
+      *"/pulls?"*) cat "${d}/pulls.json" ;;
+      "api --method DELETE "*) ;;
+      "api repos/"*"/git/ref/"*)
+        if [[ ! -f "${d}/branch_exists" ]]; then
+          echo "gh: Not Found (HTTP 404)" >&2
+          exit 1
+        fi ;;
+      *)
+        echo "stub gh: unexpected call: $*" >&2
+        exit 2 ;;
+    esac ;;
+esac
+"""
+
+
+def fragment(branch: str, section: str | None = "fixed") -> dict:
+    changes = {name: [] for name in changelog.BUCKETS}
+    if section:
+        changes[section] = [
+            {
+                "timestamp": "2026-10-05T00:00:00.000Z",
+                "title": "Fix release behavior",
+                "description": "Explain the reviewed release change.",
+            }
+        ]
+    return {"branch": branch, "changes": changes}
+
+
+def pull(number: int, ref: str, user: str = BOT, repo: str = REPO) -> dict:
+    return {"number": number, "head": {"ref": ref, "repo": {"full_name": repo}}, "user": {"login": user}}
+
+
+@unittest.skipUnless(
+    all(shutil.which(tool) for tool in ("bash", "git", "jq")), "needs bash, git and jq"
+)
+class ReleasePlanTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        """Start from an empty scratch directory; subtests call it to get a fresh one."""
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.stub = self.root / "gh-stub"
+        self.stub.mkdir()
+        (self.stub / "calls.log").touch()
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        (bin_dir / "gh").write_text(GH_STUB)
+        (bin_dir / "gh").chmod(0o755)
+        # A wrapper, not a symlink: a virtualenv's python only finds its packages when run by its own path.
+        (bin_dir / "python3").write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n')
+        (bin_dir / "python3").chmod(0o755)
+        self.output = self.root / "github-output"
+        self.output.touch()
+        self.work = self.root / "work"
+        self.env = {
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            "HOME": str(self.root),
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GH_STUB_DIR": str(self.stub),
+            "GITHUB_REPOSITORY": REPO,
+            "GITHUB_OUTPUT": str(self.output),
+            "RELEASE_BOT_LOGIN": BOT,
+            "EVENT": "schedule",
+            "RELEASE_TYPE": "changelog",
+        }
+
+    # Scratch repository: main holds the scripts and the given fragments, pushed to a bare origin.
+
+    def git(self, *args: str) -> str:
+        result = subprocess.run(
+            ["git", "-c", "user.name=test", "-c", "user.email=test@example.com",
+             "-c", "commit.gpgsign=false", *args],
+            cwd=self.work, env=self.env, capture_output=True, text=True, check=True,
+        )
+        return result.stdout.strip()
+
+    def make_repo(self, *fragments: dict) -> None:
+        origin = self.root / "origin.git"
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)],
+                       env=self.env, check=True)
+        subprocess.run(["git", "clone", "-q", str(origin), str(self.work)],
+                       env=self.env, check=True, capture_output=True)
+        scripts = self.work / ".github" / "scripts"
+        scripts.mkdir(parents=True)
+        for name in ("release_plan.sh", "changelog.py", "check_changelog_fragments.py"):
+            shutil.copy(SCRIPTS / name, scripts / name)
+        wip = self.work / ".changelog" / "wip"
+        wip.mkdir(parents=True)
+        for data in fragments:
+            (wip / changelog.fragment_name(data["branch"])).write_text(yaml.safe_dump(data))
+        self.git("add", ".")
+        self.git("commit", "-q", "-m", "chore: base")
+        self.git("push", "-q", "origin", "HEAD:main")
+
+    def push_release_branch(self, version: str = "1.0.12") -> None:
+        self.git("switch", "-q", "-c", f"release/v{version}")
+        self.git("commit", "-q", "--allow-empty", "-m", f"chore(release): prepare v{version}")
+        self.git("push", "-q", "origin", f"release/v{version}")
+        self.git("switch", "-q", "main")
+
+    def move_main(self) -> None:
+        self.git("commit", "-q", "--allow-empty", "-m", "fix: a later change")
+        self.git("push", "-q", "origin", "HEAD:main")
+
+    # GitHub responses.
+
+    def github(self, pages: list[list[dict]] | None = None, checks: list[str] | None = None,
+               state: str | None = None, branch_exists: bool = False) -> None:
+        pages = pages if pages is not None else [[]]
+        (self.stub / "pulls.json").write_text("\n".join(json.dumps(page) for page in pages))
+        if checks is not None:
+            (self.stub / "checks.json").write_text(json.dumps([{"bucket": b} for b in checks]))
+        if state is not None:
+            (self.stub / "pr_view.json").write_text(json.dumps({"state": state}))
+        if branch_exists:
+            (self.stub / "branch_exists").touch()
+
+    def run_script(self, command: str, **env: str) -> subprocess.CompletedProcess[str]:
+        cwd = self.work if self.work.exists() else self.root
+        script = self.work / ".github" / "scripts" / "release_plan.sh"
+        if not script.exists():
+            script = SCRIPTS / "release_plan.sh"
+        return subprocess.run(["bash", str(script), command], cwd=cwd, env={**self.env, **env},
+                              capture_output=True, text=True)
+
+    def outputs(self) -> dict[str, str]:
+        lines = self.output.read_text().splitlines()
+        return dict(line.split("=", 1) for line in lines)
+
+    def calls(self) -> list[str]:
+        return (self.stub / "calls.log").read_text().splitlines()
+
+    def assert_fails(self, result: subprocess.CompletedProcess[str], message: str) -> None:
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(message, result.stdout + result.stderr)
+
+    # plan
+
+    def test_manual_run_uses_the_chosen_increment(self) -> None:
+        self.make_repo(fragment("fix/one"))
+        self.github()
+        result = self.run_script("plan", EVENT="workflow_dispatch", RELEASE_TYPE="minor")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.outputs(), {"go": "true", "release_type": "minor"})
+
+    def test_manual_run_refuses_while_a_release_pr_is_open(self) -> None:
+        self.make_repo(fragment("fix/one"))
+        self.github([[pull(7, "release/v1.0.12")]])
+        result = self.run_script("plan", EVENT="workflow_dispatch", RELEASE_TYPE="patch")
+        self.assert_fails(result, "Release PR #7 is already open")
+        self.assertEqual(self.outputs(), {})
+
+    def test_scheduled_run_versions_from_the_changelog(self) -> None:
+        self.make_repo(fragment("fix/one"), fragment("feat/two", "added"))
+        self.github()
+        result = self.run_script("plan")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.outputs(), {"go": "true", "release_type": "changelog"})
+
+    def test_scheduled_run_skips_a_day_without_entries(self) -> None:
+        self.make_repo(fragment("chore/tidy", None))
+        self.github()
+        result = self.run_script("plan")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.outputs(), {"go": "false"})
+        self.assertIn("nothing to release", result.stdout)
+
+    def test_scheduled_run_skips_a_day_without_fragments(self) -> None:
+        self.make_repo()
+        self.github()
+        result = self.run_script("plan")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.outputs(), {"go": "false"})
+
+    def test_leaves_an_up_to_date_release_pr_whose_checks_pass_or_are_pending(self) -> None:
+        self.make_repo(fragment("fix/one"))
+        self.push_release_branch()
+        self.github([[pull(7, "release/v1.0.12")]], checks=["pass", "pending", "skipping"])
+        result = self.run_script("plan")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.outputs(), {"go": "false"})
+        self.assertIn("leaving it", result.stdout)
+
+    def test_replaces_a_release_pr_when_main_moved_on(self) -> None:
+        self.make_repo(fragment("fix/one"))
+        self.push_release_branch()
+        self.move_main()
+        self.github([[pull(7, "release/v1.0.12")]], checks=["pass"])
+        result = self.run_script("plan")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.outputs(), {
+            "rebuild_pr": "7", "rebuild_version": "1.0.12",
+            "go": "true", "release_type": "replacement",
+        })
+
+    def test_replaces_a_release_pr_with_a_failed_or_cancelled_required_check(self) -> None:
+        for bucket in ("fail", "cancel"):
+            with self.subTest(bucket=bucket):
+                self.reset()
+                self.make_repo(fragment("fix/one"))
+                self.push_release_branch()
+                self.github([[pull(7, "release/v1.0.12")]], checks=["pass", bucket])
+                result = self.run_script("plan")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.outputs()["release_type"], "replacement")
+
+    def test_finds_the_release_pr_on_a_later_page(self) -> None:
+        self.make_repo(fragment("fix/one"))
+        self.push_release_branch()
+        self.move_main()
+        first_page = [pull(n, f"feat/change-{n}", "someone") for n in range(100, 200)]
+        self.github([first_page, [pull(7, "release/v1.0.12")]], checks=["pass"])
+        result = self.run_script("plan")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.outputs()["rebuild_pr"], "7")
+
+    def test_ignores_release_branches_from_forks(self) -> None:
+        self.make_repo(fragment("fix/one"))
+        self.github([[pull(9, "release/v9.9.9", "someone", "someone/agent-gateway")]])
+        result = self.run_script("plan")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.outputs(), {"go": "true", "release_type": "changelog"})
+
+    def test_refuses_a_release_pr_not_opened_by_the_release_app(self) -> None:
+        for pr in (pull(7, "release/v1.0.12", "someone"), pull(7, "release/next")):
+            with self.subTest(pr=pr):
+                self.reset()
+                self.make_repo(fragment("fix/one"))
+                self.github([[pr]])
+                result = self.run_script("plan")
+                self.assert_fails(result, "was not opened by the release app")
+                self.assertEqual(self.outputs(), {})
+
+    def test_refuses_more_than_one_release_pr(self) -> None:
+        self.make_repo(fragment("fix/one"))
+        self.github([[pull(7, "release/v1.0.12"), pull(8, "release/v1.0.13")]])
+        result = self.run_script("plan")
+        self.assert_fails(result, "2 release PRs are open")
+        self.assertEqual(self.outputs(), {})
+
+    def test_stops_when_an_out_of_date_release_pr_meets_no_entries(self) -> None:
+        self.make_repo(fragment("chore/tidy", None))
+        self.push_release_branch()
+        self.move_main()
+        self.github([[pull(7, "release/v1.0.12")]], checks=["pass"])
+        result = self.run_script("plan")
+        self.assert_fails(result, "close it by hand")
+        self.assertEqual(self.outputs(), {})
+
+    def test_fails_when_github_cannot_list_pull_requests(self) -> None:
+        self.make_repo(fragment("fix/one"))
+        self.github()
+        result = self.run_script("plan", GH_FAIL_ON="/pulls?")
+        self.assert_fails(result, "stubbed failure")
+        self.assertEqual(self.outputs(), {})
+
+    def test_fails_when_the_release_pr_reports_no_required_checks(self) -> None:
+        self.make_repo(fragment("fix/one"))
+        self.push_release_branch()
+        self.github([[pull(7, "release/v1.0.12")]])
+        result = self.run_script("plan")
+        self.assert_fails(result, "no required checks reported")
+        self.assertEqual(self.outputs(), {})
+
+    def test_fails_on_an_invalid_fragment(self) -> None:
+        self.make_repo({"branch": "fix/bad", "changes": {"unknown": []}})
+        self.github()
+        result = self.run_script("plan")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.outputs(), {})
+
+    # check-open
+
+    def test_check_open_passes_with_no_release_pr(self) -> None:
+        self.github()
+        self.assertEqual(self.run_script("check-open").returncode, 0)
+
+    def test_check_open_refuses_a_release_pr_opened_meanwhile(self) -> None:
+        self.github([[pull(8, "release/v1.0.13")]])
+        self.assert_fails(self.run_script("check-open"), "Release PR #8 is already open")
+
+    def test_check_open_passes_when_only_the_pr_being_replaced_is_open(self) -> None:
+        self.github([[pull(7, "release/v1.0.12")]])
+        self.assertEqual(self.run_script("check-open", REBUILD_PR="7").returncode, 0)
+
+    def test_check_open_refuses_when_another_release_pr_is_open(self) -> None:
+        for pages in ([[pull(8, "release/v1.0.13")]], [[pull(7, "release/v1.0.12"), pull(8, "release/v1.0.13")]]):
+            with self.subTest(pages=pages):
+                self.github(pages)
+                self.assert_fails(self.run_script("check-open", REBUILD_PR="7"),
+                                  "is no longer the only open release PR")
+
+    def test_check_open_passes_on_a_rerun_once_the_pr_being_replaced_is_closed(self) -> None:
+        self.github(state="CLOSED")
+        result = self.run_script("check-open", REBUILD_PR="7", GITHUB_RUN_ATTEMPT="2")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("this re-run replaces it", result.stdout)
+
+    def test_check_open_refuses_a_closed_pr_on_the_first_attempt(self) -> None:
+        self.github(state="CLOSED")
+        self.assert_fails(self.run_script("check-open", REBUILD_PR="7", GITHUB_RUN_ATTEMPT="1"),
+                          "open: none")
+        self.assertFalse([call for call in self.calls() if call.startswith("pr view")])
+
+    def test_check_open_refuses_on_a_rerun_when_the_pr_was_merged(self) -> None:
+        self.github(state="MERGED")
+        self.assert_fails(self.run_script("check-open", REBUILD_PR="7", GITHUB_RUN_ATTEMPT="2"),
+                          "open: none")
+
+    def test_check_open_fails_on_a_rerun_when_github_cannot_read_the_pr(self) -> None:
+        self.github(state="CLOSED")
+        result = self.run_script("check-open", REBUILD_PR="7", GITHUB_RUN_ATTEMPT="2", GH_FAIL_ON="pr view")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("replaces it", result.stdout)
+
+    # retire
+
+    def test_retire_closes_the_pr_and_deletes_its_branch(self) -> None:
+        self.github(state="OPEN", branch_exists=True)
+        result = self.run_script("retire", REBUILD_PR="7", REBUILD_VERSION="1.0.12")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.calls()
+        self.assertTrue(any(call.startswith(f"pr close 7 --repo {REPO}") for call in calls), calls)
+        self.assertIn(f"api --method DELETE repos/{REPO}/git/refs/heads/release/v1.0.12", calls)
+
+    def test_retire_skips_what_an_earlier_attempt_already_did(self) -> None:
+        self.github(state="CLOSED")
+        result = self.run_script("retire", REBUILD_PR="7", REBUILD_VERSION="1.0.12")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse([call for call in self.calls() if call.startswith(("pr close", "api --method"))])
+
+    def test_retire_does_nothing_without_a_pr_to_replace(self) -> None:
+        self.assertEqual(self.run_script("retire").returncode, 0)
+        self.assertEqual(self.calls(), [])
+
+    def test_retire_fails_without_closing_when_github_cannot_read_the_pr(self) -> None:
+        self.github(state="OPEN", branch_exists=True)
+        result = self.run_script("retire", REBUILD_PR="7", REBUILD_VERSION="1.0.12", GH_FAIL_ON="pr view")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse([call for call in self.calls() if call.startswith(("pr close", "api --method"))])
+
+    def test_rejects_an_unknown_command(self) -> None:
+        self.assertEqual(self.run_script("publish").returncode, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

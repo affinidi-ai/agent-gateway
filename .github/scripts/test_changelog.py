@@ -231,6 +231,37 @@ class ChangelogTests(unittest.TestCase):
             self.assertFalse(any(wip.glob("*.yaml")))
             self.assertTrue((history / "0.3.17" / "fix_release.yaml").exists())
 
+    def test_release_rejects_a_version_that_is_not_x_y_z(self) -> None:
+        for version in ("../0.3.17", "0.3.17/..", "0.3", "v0.3.17", "0.3.17-rc.1", "0.3.17\n"):
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                wip = root / ".changelog" / "wip"
+                history = root / ".changelog" / "history"
+                changelog_file = root / "CHANGELOG.md"
+                wip.mkdir(parents=True)
+                (wip / "fix_release.yaml").write_text(yaml.safe_dump(fragment("fix/release")))
+                changelog_file.write_text("# Changelog\n")
+                args = type(
+                    "Args",
+                    (),
+                    {"version": version, "date": "2026-10-05", "notes_out": None},
+                )()
+                with (
+                    patch.object(changelog, "ROOT", root),
+                    patch.object(changelog, "WIP_DIR", wip),
+                    patch.object(changelog, "HISTORY_DIR", history),
+                    patch.object(changelog, "CHANGELOG", changelog_file),
+                    patch("sys.stderr", new_callable=StringIO) as errors,
+                    self.assertRaises(SystemExit),
+                ):
+                    changelog.cmd_release(args)
+
+                self.assertIn("version must be MAJOR.MINOR.PATCH", errors.getvalue())
+                self.assertEqual(changelog_file.read_text(), "# Changelog\n")
+                self.assertTrue((wip / "fix_release.yaml").exists())
+                self.assertFalse(history.exists())
+                self.assertEqual(sorted(p.name for p in root.iterdir()), [".changelog", "CHANGELOG.md"])
+
 
 if __name__ == "__main__":
     unittest.main()
