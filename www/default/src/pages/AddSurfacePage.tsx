@@ -14,7 +14,10 @@ import {
 } from '../components/surface-builder/elements/saveWarnings';
 import { useSurfaceBuilder } from '../components/surface-builder/hooks/useSurfaceBuilder';
 import { useSaveShortcut } from '../components/surface-builder/hooks/useSaveShortcut';
-import { useSurfaceDraft } from '../components/surface-builder/hooks/useSurfaceDraft';
+import {
+  useSurfaceDraft,
+  type UseSurfaceDraftResult,
+} from '../components/surface-builder/hooks/useSurfaceDraft';
 import { useDraftOwner } from '../context/DraftOwnerContext';
 import { configTextOf, readDraft, withConfigText } from '../utils/surfaceDrafts';
 import { hasPendingCredential } from '../components/surface-builder/elements/pendingCredential';
@@ -285,7 +288,7 @@ const AddSurfacePage: React.FC = () => {
   const leavingRef = useRef(false);
   // Set from `useSurfaceDraft`, `applyJsonPayloadToCanvas` and `putPayloadOnCanvas`, declared
   // further down.
-  const deleteDraftRef = useRef<() => void>(() => {});
+  const deleteDraftRef = useRef<UseSurfaceDraftResult['deleteDraft']>(() => {});
   const applyPayloadRef = useRef<(payload: unknown) => string | null>(() => null);
   const restorePayloadRef = useRef<(payload: unknown) => string | null>(() => null);
   const builder = useSurfaceBuilder<CreateBuilderState>(
@@ -527,7 +530,7 @@ const AddSurfacePage: React.FC = () => {
         },
       });
       leavingRef.current = true;
-      deleteDraftRef.current();
+      deleteDraftRef.current({ evenIfReplaced: true });
       const serverWarnings = [...headerWarnings, ...saveWarningMessages(created?.warnings)];
       // Surface non-blocking structural warnings AFTER create. See
       // SurfaceDetailPage for full rationale.

@@ -21,7 +21,10 @@ import type { Protocol, SurfaceSigning } from '../components/surface-builder/ele
 import { useSurfaceBuilder } from '../components/surface-builder/hooks/useSurfaceBuilder';
 import { useSurfaceHistory } from '../components/surface-builder/hooks/useSurfaceHistory';
 import { useSaveShortcut } from '../components/surface-builder/hooks/useSaveShortcut';
-import { useSurfaceDraft } from '../components/surface-builder/hooks/useSurfaceDraft';
+import {
+  useSurfaceDraft,
+  type UseSurfaceDraftResult,
+} from '../components/surface-builder/hooks/useSurfaceDraft';
 import SurfaceEditorHeader, { SaveIcon } from '../components/surface-builder/SurfaceEditorHeader';
 import { surfaceChanges } from '../components/surface-builder/surfaceChanges';
 import {
@@ -177,7 +180,7 @@ const SurfaceDetailPage: React.FC = () => {
   const [savedSince, setSavedSince] = useState<SavedSince | null>(null);
   const draftOwner = useDraftOwner();
   // Set from `useSurfaceDraft` below, which needs the dirty signature built further down.
-  const deleteDraftRef = useRef<() => void>(() => {});
+  const deleteDraftRef = useRef<UseSurfaceDraftResult['deleteDraft']>(() => {});
   const draftStartedOnRef = useRef<() => string | null>(() => null);
   // `Warning` headers of the last save but the Access Point's, shown on the
   // Transit Points they name; the save toast lists them all.
@@ -1647,7 +1650,7 @@ const SurfaceDetailPage: React.FC = () => {
     setError(null);
     try {
       await apiClient.deleteSurface(surfaceId);
-      deleteDraftRef.current();
+      deleteDraftRef.current({ evenIfReplaced: true });
       showToast('success', `Surface "${surface.name || surfaceId}" deleted`);
       navigate('/surfaces');
     } catch (err: any) {

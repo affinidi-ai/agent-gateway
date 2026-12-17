@@ -19,6 +19,15 @@ describe('hasPendingCredential', () => {
         transit_credentials: { ...EMPTY_TRANSIT_CREDENTIALS, scopes: 'read write' },
       }),
     ],
+    [
+      'a Credential Delegation binding with no provider beside one with its provider',
+      node('credential-delegation', {
+        outbound_credentials_form: [
+          { credential_provider_id: 'cp-1', scopes: '' },
+          { credential_provider_id: '', scopes: 'read write' },
+        ],
+      }),
+    ],
   ])('is true for %s', (_name, pending) => {
     expect(hasPendingCredential([node('access-point', {}), pending])).toBe(true);
   });
@@ -50,6 +59,25 @@ describe('hasPendingCredential', () => {
     [
       'a Transit Point credential binding switched off',
       node('transit-point-a2a', { transit_credentials: null }),
+    ],
+    [
+      'a Credential Delegation element whose bindings all lack a provider',
+      node('credential-delegation', {
+        outbound_credentials_form: [{ credential_provider_id: '', scopes: 'read' }],
+      }),
+    ],
+    [
+      'a Credential Delegation element whose bindings all have a provider',
+      node('credential-delegation', {
+        outbound_credentials_form: [
+          { credential_provider_id: 'cp-1', scopes: '' },
+          { credential_provider_id: 'cp-2', scopes: 'read' },
+        ],
+      }),
+    ],
+    [
+      'a Credential Delegation element with no binding',
+      node('credential-delegation', { outbound_credentials_form: [] }),
     ],
     ['another element', node('custom-metadata', { auth_type: 'bearer' })],
   ])('is false for %s', (_name, settled) => {

@@ -63,8 +63,16 @@ export interface UseSurfaceDraftResult {
   kept: boolean;
   /** True while a draft of the surface is kept in this browser. */
   hasDraft: boolean;
-  /** Deletes the draft of the surface: after a save, a discard or a delete. */
-  deleteDraft: () => void;
+  /**
+   * Deletes the draft of the surface: after a save, a discard or a delete. A draft another tab
+   * wrote since this tab last kept its changes is left alone, unless `evenIfReplaced`.
+   */
+  deleteDraft: (options?: DeleteDraftOptions) => void;
+}
+
+export interface DeleteDraftOptions {
+  /** Deletes the draft even when another tab wrote it: the surface was deleted or created. */
+  evenIfReplaced?: boolean;
 }
 
 /**
@@ -84,7 +92,8 @@ export interface UseSurfaceDraftResult {
  *
  * Tabs of one browser share the draft of a surface. When another tab writes or deletes it, this
  * tab's changes are no longer what it holds, so `kept` is false until this tab's next change is
- * kept, and this tab no longer deletes the draft when its own changes are undone.
+ * kept, and this tab no longer deletes the draft when its own changes are undone, saved or
+ * discarded. Deleting or creating the surface still deletes it (`evenIfReplaced`).
  */
 export function useSurfaceDraft(options: UseSurfaceDraftOptions): UseSurfaceDraftResult {
   const { owner, surfaceId, saved, loading, busy, signature } = options;
@@ -242,13 +251,17 @@ export function useSurfaceDraft(options: UseSurfaceDraftOptions): UseSurfaceDraf
     };
   }, [kept]);
 
-  const deleteDraft = useCallback(() => {
-    const current = latest.current;
-    if (current.owner !== null && current.surfaceId) {
-      removeStoredDraft(current.owner, current.surfaceId);
-    }
-    forget();
-  }, [forget]);
+  const deleteDraft = useCallback(
+    (deleteOptions?: DeleteDraftOptions) => {
+      const current = latest.current;
+      const theirs = replacedRef.current && deleteOptions?.evenIfReplaced !== true;
+      if (current.owner !== null && current.surfaceId && !theirs) {
+        removeStoredDraft(current.owner, current.surfaceId);
+      }
+      forget();
+    },
+    [forget]
+  );
 
   const startedOn = useCallback(() => startedOnRef.current, []);
   const restoredHere = restoredFrom && restoredFrom.surfaceId === surfaceId ? restoredFrom : null;

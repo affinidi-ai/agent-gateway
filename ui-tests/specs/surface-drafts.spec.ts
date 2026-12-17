@@ -146,15 +146,19 @@ async function expectPublicAccess(page: Page, on: boolean): Promise<void> {
     else await expect(publicAccess).not.toBeChecked();
 }
 
-/** Starts a new A2A surface and turns Public access on, which starts its draft; returns the draft id. */
+/**
+ * Starts a new A2A surface from the starter template, which starts its draft, then turns Public
+ * access on; returns the draft id. The switch is clicked only once the draft has started, as
+ * starting it renders the editor again.
+ */
 async function startNewSurfaceDraft(page: Page): Promise<string> {
     await page.goto(`${BASE_URL}/surfaces/new`);
     await page.getByTestId(`surface-template-use-button-${A2A_STARTER_TEMPLATE}`).click();
+    await expect(page).toHaveURL(/\/surfaces\/new\?draft=[0-9a-f-]{36}$/);
     await page.getByTestId('surface-node-access-point').click();
     const publicAccess = page.getByTestId('access-point-public-switch');
     await expect(publicAccess).not.toBeChecked();
     await publicAccess.check();
-    await expect(page).toHaveURL(/\/surfaces\/new\?draft=[0-9a-f-]{36}$/);
     return new URL(page.url()).searchParams.get('draft') as string;
 }
 

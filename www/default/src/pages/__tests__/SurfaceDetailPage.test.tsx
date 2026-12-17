@@ -1420,6 +1420,71 @@ describe('SurfaceDetailPage drafts', () => {
       expect(leavePrompted()).toBe(false);
     });
 
+    /** Another tab keeps its own changes over the draft this tab kept; returns what it kept. */
+    const replacedByAnotherTab = () => {
+      const theirs = { ...readDraft('user-1', 's1')!, keptAt: '2026-12-16T09:00:00.000Z' };
+      writeDraft('user-1', theirs);
+      const key = localStorage.key(0)!;
+      fromAnotherTab(key, localStorage.getItem(key));
+      return theirs;
+    };
+
+    it.each([
+      [
+        'Back and Discard changes',
+        async () => {
+          fireEvent.click(screen.getByTitle('Back to surfaces'));
+          fireEvent.click(await screen.findByTestId('surface-draft-discard-confirm-confirm'));
+          expect(await screen.findByTestId('surfaces-list')).toBeInTheDocument();
+        },
+      ],
+      [
+        'Discard changes',
+        async () => {
+          fireEvent.click(screen.getByTestId('surface-editor-discard-button'));
+          fireEvent.click(await screen.findByTestId('surface-draft-discard-confirm-confirm'));
+          await waitFor(() =>
+            expect(screen.getByTestId('access-point-public')).toHaveTextContent('undefined')
+          );
+        },
+      ],
+      [
+        'Save and apply',
+        async () => {
+          const updateSurface = jest
+            .spyOn(apiClient, 'updateSurface')
+            .mockImplementation(async (_id: string, payload: Partial<AgentSurface>) => ({
+              ...surface,
+              ...payload,
+            }));
+          fireEvent.click(screen.getByTestId('surface-save-button'));
+          await waitFor(() => expect(updateSurface).toHaveBeenCalledTimes(1));
+        },
+      ],
+    ])('leaves the draft another tab wrote on %s', async (_name, finish) => {
+      renderDraftPage();
+      await editAndKeep();
+      const theirs = replacedByAnotherTab();
+
+      await finish();
+      await act(() => new Promise<void>(resolve => setTimeout(resolve, 0)));
+
+      expect(readDraft('user-1', 's1')).toEqual(theirs);
+    });
+
+    it('deletes the draft another tab wrote when the surface is deleted', async () => {
+      jest.spyOn(apiClient, 'deleteSurface').mockResolvedValue();
+      renderDraftPage();
+      await editAndKeep();
+      replacedByAnotherTab();
+
+      fireEvent.click(screen.getByTestId('surface-delete-button'));
+      fireEvent.click(await screen.findByTestId('surface-delete-confirm-confirm'));
+
+      expect(await screen.findByTestId('surfaces-list')).toBeInTheDocument();
+      expect(readDraft('user-1', 's1')).toBeNull();
+    });
+
     it('keeps its changes again with its next change, and no longer asks', async () => {
       renderDraftPage();
       await editAndKeep();

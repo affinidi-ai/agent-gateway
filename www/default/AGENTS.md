@@ -1103,10 +1103,12 @@ version until the draft is saved.
   reason it does not apply, which blocks Save as typed text does (`applyConfigText`,
   `components/surface-builder/configText.ts`, shared with the Config view).
   While a Managed Agent or Transit Point has Target authentication on with no secret or provider
-  picked, or a Transit Point's credential binding has no provider picked (`hasPendingCredential`,
-  `elements/pendingCredential.ts`, passed to the hook as `holdBack`), the editors keep no new
-  draft and the earlier one stays: a draft is built from the payload, which carries neither for
-  that element, so reopening it would show the setting off and Save would remove a stored one.
+  picked, a Transit Point's credential binding has no provider picked, or a Credential Delegation
+  binding has none beside one that has (`hasPendingCredential`, `elements/pendingCredential.ts`,
+  passed to the hook as `holdBack`), the editors keep no new draft and the earlier one stays: a
+  draft is built from the payload, which carries none of these, so reopening it would show the
+  setting off or drop the binding, and Save would remove a stored one. Credential Delegation
+  bindings that all lack a provider are not held back, as reopening takes them from the canvas.
   Meanwhile the changes count as not kept, as when the browser refuses the draft, and once a
   secret or provider is picked or the setting is turned off, the changes made meanwhile are kept.
   `savedSurfaceFingerprint` fingerprints a saved surface without what the gateway reports
@@ -1124,9 +1126,10 @@ version until the draft is saved.
   another tab writes or deletes the draft, or clears the storage, this tab's changes count as not
   kept, so the header says "Lost if you leave" in place of "Kept in this browser only" and leaving
   asks as below, until its next change is kept. That write replaces the stored draft, and the
-  other tab learns of it the same way. The edits of two tabs are not merged, and a tab whose
-  changes are undone does not delete a draft another tab wrote. Nothing says which tab changed
-  the draft.
+  other tab learns of it the same way. The edits of two tabs are not merged, and a tab does not
+  delete a draft another tab wrote when its own changes are undone, saved or discarded, or when it
+  leaves without keeping them; deleting or creating the surface still deletes the draft
+  (`deleteDraft({ evenIfReplaced: true })`). Nothing says which tab changed the draft.
 - **Saved surfaces.** `useSurfaceDraft` (`hooks/useSurfaceDraft.ts`) drives `/surfaces/<id>`:
   - After the surface loads and the page captures its baseline, a draft kept for it is put back
     and shown in `surface-draft-banner`: "You have unsaved changes from [date, time]. They

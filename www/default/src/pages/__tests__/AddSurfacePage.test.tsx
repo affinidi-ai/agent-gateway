@@ -826,6 +826,43 @@ describe('AddSurfacePage drafts', () => {
     expect(isDirty()).toBe(false);
   });
 
+  /** Another tab keeps its own changes over the draft this tab kept; returns what it kept. */
+  const replacedByAnotherTab = () => {
+    const theirs = { ...onlyDraft(), keptAt: '2026-12-16T09:00:00.000Z' };
+    writeDraft('user-1', theirs);
+    const key = localStorage.key(0)!;
+    fromAnotherTab(key, localStorage.getItem(key));
+    return theirs;
+  };
+
+  it('leaves the draft another tab wrote on Discard changes', async () => {
+    renderDraftPage();
+    await routeSeeded();
+    editDescription();
+    await waitFor(() => expect(listDrafts('user-1')).toHaveLength(1));
+    const theirs = replacedByAnotherTab();
+
+    fireEvent.click(screen.getByTestId('surface-editor-discard-button'));
+    fireEvent.click(await screen.findByTestId('add-surface-discard-confirm-confirm'));
+
+    expect(await screen.findByTestId('surfaces-list')).toBeInTheDocument();
+    expect(onlyDraft()).toEqual(theirs);
+  });
+
+  it('deletes the draft another tab wrote once the surface is created', async () => {
+    renderDraftPage();
+    await routeSeeded();
+    fireEvent.click(screen.getByText('Set target'));
+    await waitFor(() => expect(listDrafts('user-1')).toHaveLength(1));
+    replacedByAnotherTab();
+
+    fireEvent.click(screen.getByTestId('add-surface-create-button'));
+
+    await waitFor(() => expect(createSurface).toHaveBeenCalledTimes(1));
+    expect(await screen.findByTestId('surfaces-list')).toBeInTheDocument();
+    expect(listDrafts('user-1')).toEqual([]);
+  });
+
   describe('editor header', () => {
     it('shows the name as Draft with Save and apply, and nothing kept yet', async () => {
       renderDraftPage();
