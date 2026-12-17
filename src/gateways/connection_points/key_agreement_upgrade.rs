@@ -65,10 +65,10 @@ pub enum UpgradeError {
 }
 
 fn cannot_carry_ml_kem(connection_point: &GatewayConnectionPoint) -> bool {
+    let did = &connection_point.connection_point_did;
     connection_point.did_method == ConnectionPointDidMethod::Peer
-        || connection_point
-            .connection_point_did
-            .starts_with("did:key:")
+        || did.starts_with("did:peer:")
+        || did.starts_with("did:key:")
 }
 
 /// The posture of `connection_point`, from its stored DID document under `storage_path`.
@@ -737,6 +737,24 @@ mod tests {
 
         let document = load_did_json(storage.path(), &point).await;
         assert_secrets_match(&point, storage.path(), &document).await;
+    }
+
+    #[tokio::test]
+    async fn a_did_peer_stored_with_the_default_did_method_needs_a_did_webvh_domain() {
+        let storage = tempfile::tempdir().unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let (did, _, _) = generate_connection_point_identity_peer(&id, storage.path(), "https://mediator.example.com")
+            .await
+            .unwrap();
+        let point = connection_point(&id, &did, ConnectionPointDidMethod::Web);
+
+        assert_eq!(posture(&point, storage.path()).await, KeyAgreementPosture::NeedsWebvhDomain);
+        assert!(matches!(add_ml_kem_keys(&point, storage.path(), None).await, Err(UpgradeError::NeedsWebvhDomain(_))));
+        assert!(
+            upgrade_connection_points(std::slice::from_ref(&point), storage.path(), None, None, None)
+                .await
+                .is_none()
+        );
     }
 
     #[tokio::test]
