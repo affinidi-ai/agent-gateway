@@ -1,0 +1,11 @@
+branch: feat/weekday-release-schedule
+changes:
+  added: []
+  changed:
+    - timestamp: '2026-12-17T07:24:57Z'
+      title: Prepare a release every weekday, versioned from the changelog
+      description: 'Releases are now prepared every weekday from the changes merged since the last one, instead of when someone starts one, so a fix reaches a release within a day. A scheduled release takes its version from its changes: a breaking change makes a major release, a new feature a minor one, and anything else a patch.'
+  fixed: []
+  removed: []
+  security: []
+  breaking: []

@@ -3,6 +3,7 @@
 
 Usage:
     changelog.py check [--require BRANCH]
+    changelog.py entry-count
     changelog.py next-version CURRENT [--bump patch|minor|major]
     changelog.py release VERSION [--date YYYY-MM-DD] [--notes-out PATH]
     changelog.py notes VERSION
@@ -86,6 +87,14 @@ def cmd_check(args: argparse.Namespace) -> None:
 
     fragments = load_all()
     print(f"ok: {len(fragments)} changelog fragment(s) valid")
+
+
+def entry_count(fragments: list[tuple[Path, dict]]) -> int:
+    return sum(len(entries or []) for _, data in fragments for entries in data["changes"].values())
+
+
+def cmd_entry_count(args: argparse.Namespace) -> None:
+    print(entry_count(load_all()))
 
 
 def populated_sections(fragments: list[tuple[Path, dict]]) -> set[str]:
@@ -270,6 +279,11 @@ def main() -> None:
     check_parser = sub.add_parser("check", help="validate changelog fragments")
     check_parser.add_argument("--require", metavar="BRANCH")
     check_parser.set_defaults(func=cmd_check)
+
+    entries = sub.add_parser(
+        "entry-count", help="print how many changelog entries the pending fragments hold"
+    )
+    entries.set_defaults(func=cmd_entry_count)
 
     next_version = sub.add_parser("next-version", help="print the selected bump and next version")
     next_version.add_argument("current")

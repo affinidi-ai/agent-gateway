@@ -117,6 +117,38 @@ class ChangelogTests(unittest.TestCase):
             "- **Add release flow** — Reviewed details."
         )
 
+    def entry_count_of(self, *fragments: dict) -> int:
+        with tempfile.TemporaryDirectory() as directory:
+            wip = Path(directory)
+            for data in fragments:
+                (wip / changelog.fragment_name(data["branch"])).write_text(yaml.safe_dump(data))
+            with patch.object(changelog, "WIP_DIR", wip), patch("builtins.print") as output:
+                changelog.cmd_entry_count(type("Args", (), {})())
+        return output.call_args.args[0]
+
+    def test_entry_count_adds_entries_across_fragments(self) -> None:
+        two = fragment("feat/two", "added")
+        two["changes"]["fixed"] = fragment("feat/two")["changes"]["fixed"]
+        self.assertEqual(self.entry_count_of(fragment("fix/one"), two), 3)
+
+    def test_entry_count_is_zero_when_fragments_have_no_entries(self) -> None:
+        empty = {"branch": "chore/ci", "changes": {name: [] for name in changelog.BUCKETS}}
+        self.assertEqual(self.entry_count_of(empty), 0)
+
+    def test_entry_count_is_zero_without_fragments(self) -> None:
+        self.assertEqual(self.entry_count_of(), 0)
+
+    def test_entry_count_rejects_an_invalid_fragment(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            wip = Path(directory)
+            (wip / "broken.yaml").write_text("not: the repository schema\n")
+            with (
+                patch.object(changelog, "WIP_DIR", wip),
+                patch("sys.stderr", StringIO()),
+                self.assertRaises(SystemExit),
+            ):
+                changelog.cmd_entry_count(type("Args", (), {})())
+
     def next_version(self, section: str, current: str, bump: str | None) -> tuple[str, str]:
         fragments = [(Path("fragment.yaml"), fragment("feat/x", section))]
         args = type("Args", (), {"current": current, "bump": bump})()
