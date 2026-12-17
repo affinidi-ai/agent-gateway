@@ -154,17 +154,12 @@ pub async fn inject_custom_metadata_extension(
             .ok_or_else(|| anyhow::anyhow!("No result object found in body"))?
     };
 
-    // Check if extensions array exists, if not create it.
-    if !message
-        .as_object()
-        .map(|o| o.contains_key("extensions"))
-        .unwrap_or(false)
-    {
-        message
-            .as_object_mut()
-            .unwrap()
-            .insert("extensions".to_string(), JsonValue::Array(vec![]));
-    }
+    let message = message
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("The message is not an object"))?;
+    message
+        .entry("extensions")
+        .or_insert_with(|| JsonValue::Array(vec![]));
     let extensions = message
         .get_mut("extensions")
         .and_then(|e| e.as_array_mut())
@@ -182,18 +177,9 @@ pub async fn inject_custom_metadata_extension(
         debug!(channel = channel_name, "Added custom metadata extension URI to extensions array");
     }
 
-    // Get or create the metadata object
-    if !message
-        .as_object()
-        .unwrap()
-        .contains_key("metadata")
-    {
-        message
-            .as_object_mut()
-            .unwrap()
-            .insert("metadata".to_string(), JsonValue::Object(serde_json::Map::new()));
-    }
-
+    message
+        .entry("metadata")
+        .or_insert_with(|| JsonValue::Object(serde_json::Map::new()));
     let metadata = message
         .get_mut("metadata")
         .and_then(|m| m.as_object_mut())
@@ -287,7 +273,10 @@ pub async fn inject_identity_credential_extension(
             scope,
         )
         .await
-        .map_err(|e| anyhow::anyhow!("Failed to create identity presentation: {}", e))?;
+        .map_err(|e| {
+            let context = format!("Failed to create identity presentation: {e}");
+            e.context(context)
+        })?;
 
     info!(channel = channel_name, did = agent_did, "Created identity credential VP for forwarding");
 
@@ -487,7 +476,10 @@ pub async fn inject_identity_credential_into_response(
             scope,
         )
         .await
-        .map_err(|e| anyhow::anyhow!("Failed to create identity presentation: {}", e))?;
+        .map_err(|e| {
+            let context = format!("Failed to create identity presentation: {e}");
+            e.context(context)
+        })?;
 
     info!(channel = channel_name, did = agent_did, "Created identity credential VP for outbound response");
 
@@ -903,7 +895,10 @@ pub async fn inject_vp_into_a2a_response(
             scope,
         )
         .await
-        .map_err(|e| anyhow::anyhow!("Failed to create identity presentation: {}", e))?;
+        .map_err(|e| {
+            let context = format!("Failed to create identity presentation: {e}");
+            e.context(context)
+        })?;
     info!(
         channel = channel_name,
         did = agent_did,
@@ -996,6 +991,34 @@ mod tests {
     use serde_json::json;
     use std::collections::HashMap;
     use std::sync::Arc;
+
+    /// A message that is not a JSON object is refused with an error, never a
+    /// panic, when custom metadata is put in it.
+    #[tokio::test]
+    async fn custom_metadata_refuses_a_message_that_is_not_an_object() {
+        let surface = crate::config::agent_surface::AgentSurface::default();
+        let custom_metadata: crate::config::CustomMetadata =
+            serde_json::from_value(json!({"enabled": true, "payload": {"tenant": "acme"}})).unwrap();
+        for body in [
+            json!({"jsonrpc": "2.0", "id": 1, "method": "message/send", "params": {"message": "hi"}}),
+            json!({"jsonrpc": "2.0", "id": 1, "result": 42}),
+        ] {
+            let err = inject_custom_metadata_extension(
+                &bytes::Bytes::from(body.to_string()),
+                &custom_metadata,
+                "ch",
+                &None,
+                crate::protocols::MetadataRuntimeContext::for_surface(&surface, None),
+            )
+            .await
+            .expect_err("a message that is not an object is refused");
+            assert!(
+                err.to_string()
+                    .contains("not an object"),
+                "{err}"
+            );
+        }
+    }
 
     const IDENTITY_URI: &str = "https://fabric.affinidi.io/extensions/agent-identity/v1";
     const CREDENTIAL_URI: &str = "https://fabric.affinidi.io/extensions/agent-identity-credential/v1";

@@ -49,6 +49,13 @@ pub fn receiver_domain_for(endpoint: &str) -> Option<String> {
     vp_domain_for_endpoint(endpoint)
 }
 
+/// The gateway holds no key for an agent DID and no trust agent signs for it,
+/// such as a static or legacy caller DID, so no presentation can be made as
+/// that agent. Every other signing failure is a failure to sign.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct NoHolderKey(String);
+
 /// The `domain` of a request-path presentation for `endpoint`: its receiver
 /// (see [`receiver_domain_for`]) when the presentation is `injected` into
 /// the request sent there, [`AUDIT_ONLY_VP_DOMAIN`] when it is minted only for
@@ -805,10 +812,11 @@ impl VCIssuer {
                         error = %e.log_detail(),
                         "the signing key this surface maps could not be resolved; refusing to sign with another",
                     );
-                    return Err(anyhow::anyhow!(
+                    let context = format!(
                         "the trust agent key this surface signs with is not available ({e}); \
                          it is not replaced by the appliance key"
-                    ));
+                    );
+                    return Err(anyhow::Error::new(e).context(context));
                 }
                 warn!(
                     target: "vta_audit",
@@ -2767,11 +2775,13 @@ impl VCIssuer {
             .identity_store
             .find_by_did(did)
             .await?
-            .ok_or_else(|| anyhow::anyhow!("Agent DID not found: {}", did))?;
+            .ok_or_else(|| NoHolderKey(format!("Agent DID not found: {did}")))?;
 
         let key_json = record
             .private_key
-            .ok_or_else(|| anyhow::anyhow!("agent {did} has no key on this gateway and no trust agent signs for it"))?;
+            .ok_or_else(|| {
+                NoHolderKey(format!("agent {did} has no key on this gateway and no trust agent signs for it"))
+            })?;
 
         let key: JWK = serde_json::from_value(key_json).context("Failed to deserialize agent private key")?;
 
@@ -3054,10 +3064,11 @@ impl VCIssuer {
             // through to whatever the appliance signs with.
             crate::vta::key_directory::ScopedDiIssuer::Local => Arc::clone(&self.vc_issuer),
             crate::vta::key_directory::ScopedDiIssuer::Unavailable(reason) => {
-                anyhow::bail!(
+                let context = format!(
                     "the trust agent that issues this surface's credentials is not available ({reason}); \
                      it is not replaced by another issuer"
-                )
+                );
+                return Err(anyhow::Error::new(crate::vta::VtaError::Config(reason.to_string())).context(context));
             }
             crate::vta::key_directory::ScopedDiIssuer::Inherit => match self
                 .di_vc_issuer

@@ -226,7 +226,10 @@ async fn inject_vp_into_mcp(
             scope,
         )
         .await
-        .map_err(|e| anyhow::anyhow!("Failed to create identity presentation: {}", e))?;
+        .map_err(|e| {
+            let context = format!("Failed to create identity presentation: {e}");
+            e.context(context)
+        })?;
     info!(
         channel = channel_name,
         did = agent_did,

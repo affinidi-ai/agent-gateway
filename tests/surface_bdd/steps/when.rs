@@ -2953,6 +2953,11 @@ async fn request_with_invalid_api_key(world: &mut SurfaceWorld) {
     send_request_and_record(world, vec![header]).await;
 }
 
+#[given("the caller has sent a request to the surface with a valid API key")]
+async fn caller_has_sent_request_with_valid_api_key(world: &mut SurfaceWorld) {
+    request_with_valid_api_key(world).await;
+}
+
 #[when("the caller sends a request to the surface with a valid API key")]
 async fn request_with_valid_api_key(world: &mut SurfaceWorld) {
     let header = build_valid_api_key_source_auth_header(world);
