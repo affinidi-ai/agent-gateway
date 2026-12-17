@@ -374,7 +374,9 @@ and a background attempt changes only a registry it is still recovering, so one 
 meanwhile, such as one awaiting approval, keeps its status. A connection is found dead in two
 ways. Its websocket has delivered nothing for 30 seconds, or since a query it left unanswered,
 and a status check to the mediator also gets no answer while the websocket delivers nothing
-else. Or its websocket reports a stream error: the queries waiting on it are released and rebuild
+else. A query that gives up during that check, such as a Trust Check whose timeout is shorter
+than the check's 3 seconds, leaves the check running, and a dead connection it finds is rebuilt
+all the same. Or its websocket reports a stream error: the queries waiting on it are released and rebuild
 the connection at once, with no status check. Unanswered queries alone never mark a registry Failed: under mediator
 throttling they are common while the websocket still delivers, and the mediator limit metric
 shows them.

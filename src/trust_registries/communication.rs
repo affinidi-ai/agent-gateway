@@ -3458,12 +3458,14 @@ impl TrustRegistryListenerManager {
         // priority over the reader's `next` waiter, so this never steals a
         // query response from the reader.
         if needs_preflight(&connection.liveness) {
-            let checked_at = Instant::now();
-            let checked = connection
-                .client
-                .preflight_check(QUERY_PREFLIGHT_TIMEOUT.min(remaining))
-                .await;
-            status_checked(connection, checked, checked_at)?;
+            let client = connection.client.clone();
+            let timeout = QUERY_PREFLIGHT_TIMEOUT.min(remaining);
+            self.check_status(connection, async move {
+                client
+                    .preflight_check(timeout)
+                    .await
+            })
+            .await?;
         }
 
         // Register the waiter BEFORE forwarding so a fast response can't race
@@ -3530,6 +3532,48 @@ impl TrustRegistryListenerManager {
             }
             Err(_elapsed) => Err(unanswered(connection, remaining, &thread_id, sent_at)),
         }
+    }
+}
+
+impl TrustRegistryListenerManager {
+    /// Run a query's status check of `connection` on its own task, so a query
+    /// cancelled during the check, as by a Trust Check timeout shorter than the
+    /// check, does not lose its result: a stale connection it finds then is
+    /// rebuilt at once, rather than checked again by every later query.
+    async fn check_status(
+        &self,
+        connection: &TrustRegistryConnection,
+        check: impl std::future::Future<Output = Result<(), String>> + Send + 'static,
+    ) -> Result<(), TrustRegistryError> {
+        let (outcome_tx, outcome_rx) = oneshot::channel();
+        let checking = connection.clone();
+        let manager = self.self_ref.clone();
+        tokio::spawn(async move {
+            let checked_at = Instant::now();
+            let outcome = status_checked(&checking, check.await, checked_at);
+            if let Err(Err(TrustRegistryError::StaleConnection(reason))) = outcome_tx.send(outcome)
+                && let Some(manager) = manager.upgrade()
+            {
+                warn!(
+                    "Stale connection to trust registry '{}': {}. Its query gave up first; reconnecting.",
+                    checking.trust_registry_id, reason
+                );
+                if let Err(e) = manager
+                    .rebuild(&checking, Instant::now() + RECONNECT_TIMEOUT)
+                    .await
+                {
+                    debug!(
+                        "Trust registry '{}': reconnect after a status check failed: {}",
+                        checking.trust_registry_id, e
+                    );
+                }
+            }
+        });
+        outcome_rx
+            .await
+            .unwrap_or_else(|_| {
+                Err(TrustRegistryError::StaleConnection("the status check ended without a result".to_string()))
+            })
     }
 }
 
@@ -3622,8 +3666,6 @@ fn read_answer(
 // OOB Invitation Parsing
 // =============================================================================
 
-/// The refusal to query or rebuild a registry marked Failed: one that failed
-/// for a temporary reason is being retried; any other needs a reconnect.
 /// Dev/test escape hatch: when `AG_ALLOW_LOCAL_OOB` is set to `1`/`true`/`yes`
 /// (case-insensitive), OOB-invitation URLs bypass the SSRF check so BDD and
 /// local development can point at loopback / private-IP mediators. Never set
@@ -4972,6 +5014,110 @@ mod tests {
         for _ in 0..100 {
             if let Some(connection) = connection_of(mgr, trust_registry_id).await {
                 return Some(connection);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        None
+    }
+
+    #[tokio::test]
+    async fn a_status_check_that_outlasts_its_cancelled_query_still_rebuilds_a_stale_connection() {
+        let (mgr, store, _dir) = owned_manager(60).await;
+        let registry = stored_with_identity(&store, TrustRegistryConnectionStatus::Connected).await;
+        let stale = connection_to(&registry.id, &registry_did_of(&registry)).await;
+        mgr.install_connection(stale.clone())
+            .await
+            .expect("an Active node installs");
+        super::super::test_builds::install(&registry.id, vec![super::super::test_builds::Outcome::Connect]);
+        let release = Arc::new(tokio::sync::Notify::new());
+        let held = release.clone();
+
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(20),
+            mgr.check_status(&stale, async move {
+                held.notified().await;
+                Err("Pre-flight timed out after 3s".to_string())
+            }),
+        )
+        .await;
+        assert!(cancelled.is_err(), "the query gave up during its status check");
+        assert_eq!(super::super::test_builds::calls(&registry.id), 0, "nothing is rebuilt before the check ends");
+        release.notify_one();
+
+        let rebuilt = eventually_rebuilt(&mgr, &registry.id, &stale)
+            .await
+            .expect("the stale connection is replaced");
+        assert!(!rebuilt.is_same_client(&stale));
+        assert_eq!(super::super::test_builds::calls(&registry.id), 1);
+    }
+
+    #[tokio::test]
+    async fn a_status_check_that_passes_after_its_query_gave_up_rebuilds_nothing() {
+        let (mgr, store, _dir) = owned_manager(60).await;
+        let registry = stored_with_identity(&store, TrustRegistryConnectionStatus::Connected).await;
+        let live = connection_to(&registry.id, &registry_did_of(&registry)).await;
+        mgr.install_connection(live.clone())
+            .await
+            .expect("an Active node installs");
+        super::super::test_builds::install(&registry.id, vec![super::super::test_builds::Outcome::Connect]);
+        let release = Arc::new(tokio::sync::Notify::new());
+        let held = release.clone();
+
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(20),
+            mgr.check_status(&live, async move {
+                held.notified().await;
+                Ok(())
+            }),
+        )
+        .await;
+        assert!(cancelled.is_err(), "the query gave up during its status check");
+        release.notify_one();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        assert_eq!(super::super::test_builds::calls(&registry.id), 0);
+        assert!(
+            connection_of(&mgr, &registry.id)
+                .await
+                .is_some_and(|current| current.is_same_client(&live)),
+            "the live connection stays installed"
+        );
+        assert!(
+            live.liveness
+                .heard_within(PREFLIGHT_QUIET),
+            "the answer counts as hearing from the websocket"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_status_check_its_query_still_awaits_leaves_the_rebuild_to_that_query() {
+        let (mgr, store, _dir) = owned_manager(60).await;
+        let registry = stored_with_identity(&store, TrustRegistryConnectionStatus::Connected).await;
+        let stale = connection_to(&registry.id, &registry_did_of(&registry)).await;
+        mgr.install_connection(stale.clone())
+            .await
+            .expect("an Active node installs");
+        super::super::test_builds::install(&registry.id, vec![super::super::test_builds::Outcome::Connect]);
+
+        let outcome = mgr
+            .check_status(&stale, async { Err("Pre-flight timed out after 3s".to_string()) })
+            .await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        assert!(matches!(outcome, Err(TrustRegistryError::StaleConnection(_))), "{outcome:?}");
+        assert_eq!(super::super::test_builds::calls(&registry.id), 0, "the query rebuilds, not the check");
+    }
+
+    async fn eventually_rebuilt(
+        mgr: &TrustRegistryListenerManager,
+        trust_registry_id: &str,
+        stale: &TrustRegistryConnection,
+    ) -> Option<TrustRegistryConnection> {
+        for _ in 0..100 {
+            if let Some(current) = connection_of(mgr, trust_registry_id).await
+                && !current.is_same_client(stale)
+            {
+                return Some(current);
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }

@@ -36,7 +36,9 @@ changes:
         duplicate, or after a query could not be forwarded or timed out with nothing delivered
         since it was sent, including when its Trust Check's own timeout cut it short, instead of
         before every query. A status check that fails while the
-        websocket delivers another query's answer no longer rebuilds the connection.
+        websocket delivers another query's answer no longer rebuilds the connection, and one that
+        outlasts its query, such as a Trust Check with a 2 second timeout, still has a dead
+        connection rebuilt rather than checked again by every later query.
         Under load the check added mediator traffic and, when it timed out after 3 seconds,
         tore down a working connection, so each burst of trust checks rebuilt the connection
         again and again.
