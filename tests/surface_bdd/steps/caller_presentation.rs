@@ -663,6 +663,31 @@ async fn caller_sends_binding_presentation_of_own_credentials(
     let presentation = presentation_signer(world)
         .present_own_credentials_addressed_to(count, &receiver)
         .await;
+    send_binding_presentation(world, presentation).await;
+}
+
+#[when(
+    expr = "the caller sends a request with an identity binding presentation signed in eddsa-jcs-2022 of a credential it issued itself larger than {int} KiB"
+)]
+async fn caller_sends_binding_presentation_of_large_credential(
+    world: &mut SurfaceWorld,
+    kibibytes: usize,
+) {
+    let receiver = access_point_origin(world).await;
+    let presentation = presentation_signer(world)
+        .present_own_credential_in_jcs_whose_subject_carries_addressed_to(
+            &receiver,
+            ("https://vocab.example/padding", json!("x".repeat(kibibytes * 1024))),
+        )
+        .await;
+    send_binding_presentation(world, presentation).await;
+}
+
+/// Sends an A2A message carrying `presentation` as the caller's identity binding presentation.
+async fn send_binding_presentation(
+    world: &mut SurfaceWorld,
+    presentation: Value,
+) {
     let message = json!({
         "jsonrpc": "2.0",
         "id": "bdd-binding-presentation",

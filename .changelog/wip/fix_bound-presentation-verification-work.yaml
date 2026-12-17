@@ -84,5 +84,8 @@ changes:
         The gateway passes on the credentials of an identity binding
         presentation after its own, so a binding of 16 credentials made it sign
         a presentation of 17, which a verifier refuses. An identity binding
-        presentation of more than 15 credentials now gives no binding.
+        presentation of more than 15 credentials, or whose credentials take more
+        than 224 KiB written as JSON, now gives no binding, so the presentation
+        the gateway signs stays within the 256 KiB a verifier accepts. Both are
+        checked before the binding presentation is verified.
   breaking: []

@@ -1346,6 +1346,18 @@ async fn verify_identity_binding_presentation(
         }
     };
 
+    if let Ok(presentation) = serde_json::from_str::<serde_json::Value>(vp_jwt) {
+        match presentation.get("verifiableCredential") {
+            Some(serde_json::Value::Array(credentials)) => {
+                refuse_credentials_the_gateway_cannot_pass_on(credentials, channel_name)?
+            }
+            Some(credential) => {
+                refuse_credentials_the_gateway_cannot_pass_on(std::slice::from_ref(credential), channel_name)?
+            }
+            None => {}
+        }
+    }
+
     let vc_issuer = selector.get_vc_issuer();
     match vc_issuer
         .verify_agent_presentation_for_receivers(vp_jwt, receivers)
@@ -1381,6 +1393,23 @@ async fn verify_identity_binding_presentation(
             })
         }
     }
+}
+
+/// Refuses an identity binding whose `credentials` the gateway could not pass on after its own in a
+/// presentation a verifier accepts, leaving the request without a binding.
+fn refuse_credentials_the_gateway_cannot_pass_on(
+    credentials: &[serde_json::Value],
+    channel_name: &str,
+) -> Result<(), BindingVpError> {
+    crate::identity::ssi::verifier::check_credentials_to_pass_on(credentials).map_err(|refusal| {
+        warn!(
+            channel = channel_name,
+            credentials = credentials.len(),
+            error = %refusal,
+            "Identity binding VP carries credentials the gateway cannot pass on"
+        );
+        BindingVpError::from(format!("Identity binding VP {refusal}"))
+    })
 }
 
 /// The identity binding of a presentation whose signatures `vc_issuer` has
@@ -1422,18 +1451,7 @@ pub async fn identity_binding_from_verified(
 
     // The gateway passes these credentials on in a presentation of its own, after its own
     // credential, which must stay within what a verifier accepts.
-    let max_passed_on = crate::identity::ssi::verifier::MAX_PRESENTATION_CREDENTIALS - 1;
-    if inbound_credentials.len() > max_passed_on {
-        warn!(
-            channel = channel_name,
-            credentials = inbound_credentials.len(),
-            "Identity binding VP carries more credentials than the gateway can pass on"
-        );
-        return Err(format!(
-            "Identity binding VP carries more than {max_passed_on} credentials, the most the gateway passes on with its own"
-        )
-        .into());
-    }
+    refuse_credentials_the_gateway_cannot_pass_on(&inbound_credentials, channel_name)?;
 
     if claimed_did.is_some_and(|did| did != agent_did) {
         return Err("MCP identity extension DID does not match the verified presentation holder"
@@ -2655,6 +2673,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_binding_presentation_of_more_credentials_than_the_gateway_can_pass_on_is_refused_before_it_is_verified()
+    {
+        let (issuer, _files) = crate::identity::test_helpers::test_vc_issuer().await;
+        let issuer = Arc::new(issuer.with_verifier(Arc::new(crate::identity::test_helpers::NeverVerifies)));
+        let selector = Some(Arc::new(crate::identity::IdentitySelector::new(&json!({}), issuer).unwrap()));
+        let presentation =
+            json!({ "holder": "did:example:alpha", "verifiableCredential": vec![json!({}); 16] }).to_string();
+
+        let Err(error) = verify_identity_binding_presentation(
+            &presentation,
+            None,
+            &selector,
+            "test",
+            None,
+            &ExpectedReceivers::Unchecked,
+            FLOW_ACCESS_POINT,
+        )
+        .await
+        else {
+            panic!("16 credentials and the gateway's own would be 17");
+        };
+
+        assert!(
+            error
+                .detail
+                .contains("more than 15 credentials"),
+            "{}",
+            error.detail
+        );
+    }
+
+    #[tokio::test]
+    async fn a_binding_whose_credentials_leave_no_room_for_the_gateways_own_is_refused() {
+        let (issuer, _dir) = crate::identity::test_helpers::test_vc_issuer().await;
+        let mut verified = verified_binding_with_credentials(1);
+        verified.raw_credentials[0]["padding"] = json!("x".repeat(225 * 1024));
+
+        let Err(error) = identity_binding_from_verified(
+            verified,
+            None,
+            &issuer,
+            "test",
+            None,
+            &ExpectedReceivers::Unchecked,
+            FLOW_ACCESS_POINT,
+        )
+        .await
+        else {
+            panic!("credentials over 224 KiB leave no room for the gateway's own");
+        };
+
+        assert!(
+            error
+                .detail
+                .contains("224 KiB"),
+            "{}",
+            error.detail
+        );
+    }
+
+    #[tokio::test]
     async fn a_binding_with_more_credentials_than_the_gateway_can_pass_on_is_refused() {
         let (issuer, _dir) = crate::identity::test_helpers::test_vc_issuer().await;
         let Err(error) = identity_binding_from_verified(
@@ -2702,7 +2781,7 @@ mod tests {
         let (selector, _dir) = selector_for_tests().await;
 
         let (outcome, logs) = warnings_logged_by(verify_identity_binding_presentation(
-            &presentation_of_too_many_credentials(),
+            &json!({ "holder": "did:web:agent.example", "verifiableCredential": [] }).to_string(),
             None,
             &Some(selector),
             "test-channel",
@@ -2713,7 +2792,7 @@ mod tests {
         .await;
 
         assert!(outcome.is_err());
-        assert!(logs.contains("VP carries more than 16 credentials"), "{logs}");
+        assert!(logs.contains("VP has no credentials"), "{logs}");
     }
 
     #[tokio::test]

@@ -85,6 +85,34 @@ impl SigningKey {
         serde_json::to_value(&signed).expect("serialize the signed credential")
     }
 
+    /// `document` with an `eddsa-jcs-2022` proof for `purpose`, created now, expiring in five
+    /// minutes and naming `domain` as its audience when given, the way a trust agent signs.
+    async fn sign_in_jcs(
+        &self,
+        mut document: Value,
+        purpose: &str,
+        domain: Option<&str>,
+    ) -> Value {
+        use affinidi_data_integrity::crypto_suites::CryptoSuite;
+        use affinidi_data_integrity::{DataIntegrityProof, SignOptions};
+        let jwk = serde_json::to_value(&self.key).expect("serialize the signing key");
+        let secret = Secret::from_jwk_value(&self.verification_method(), &jwk).expect("a signing secret");
+        let now = std::time::SystemTime::now();
+        let mut options = SignOptions::new()
+            .with_cryptosuite(CryptoSuite::EddsaJcs2022)
+            .with_proof_purpose(purpose)
+            .with_created(now)
+            .with_expires(now + std::time::Duration::from_secs(300));
+        if let Some(domain) = domain {
+            options = options.with_domain(domain.to_string());
+        }
+        let proof = DataIntegrityProof::sign(&document, &secret, options)
+            .await
+            .expect("sign in eddsa-jcs-2022");
+        document["proof"] = serde_json::to_value(&proof).expect("serialize the proof");
+        document
+    }
+
     async fn sign_presentation(
         &self,
         credentials: Vec<Value>,
@@ -452,6 +480,48 @@ impl PresentationSigner {
         }
         self.signer
             .sign_presentation_for(credentials, ProofTimes::ExpiresIn(Duration::minutes(5)), Some(domain))
+            .await
+    }
+
+    /// A presentation addressed to `domain` of a credential the caller issued itself whose subject
+    /// also carries `property`, a name and its value, with the credential and the presentation both
+    /// signed in `eddsa-jcs-2022`, as an agent whose keys a trust agent holds signs them.
+    pub async fn present_own_credential_in_jcs_whose_subject_carries_addressed_to(
+        &self,
+        domain: &str,
+        property: (&str, Value),
+    ) -> Value {
+        let now = Utc::now();
+        let mut subject = json!({ "id": self.signer.did });
+        subject[property.0] = property.1;
+        let credential = self
+            .signer
+            .sign_in_jcs(
+                json!({
+                    "@context": [CREDENTIALS_V2],
+                    "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+                    "type": ["VerifiableCredential"],
+                    "issuer": self.signer.did,
+                    "validFrom": (now - Duration::minutes(1)).to_rfc3339(),
+                    "validUntil": (now + Duration::days(1)).to_rfc3339(),
+                    "credentialSubject": subject,
+                }),
+                "assertionMethod",
+                None,
+            )
+            .await;
+        self.signer
+            .sign_in_jcs(
+                json!({
+                    "@context": [CREDENTIALS_V2],
+                    "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+                    "type": ["VerifiablePresentation"],
+                    "holder": self.signer.did,
+                    "verifiableCredential": [credential],
+                }),
+                "authentication",
+                Some(domain),
+            )
             .await
     }
 

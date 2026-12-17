@@ -824,15 +824,32 @@ const MAX_PRESENTATION_BYTES: usize = 256 * 1024;
 /// Refuses a presentation larger than [`MAX_PRESENTATION_BYTES`] written as JSON, before any of its
 /// work: expanding and canonicalising a document takes time and memory in proportion to its size.
 fn check_presentation_size(presentation: &Value) -> Result<()> {
-    struct Counter(usize);
+    anyhow::ensure!(
+        written_within(presentation, MAX_PRESENTATION_BYTES),
+        "VP is larger than the {} KiB the gateway verifies",
+        MAX_PRESENTATION_BYTES / 1024
+    );
+    Ok(())
+}
+
+/// Whether `value` takes at most `limit` bytes written as JSON, writing no more than that to find
+/// out.
+fn written_within(
+    value: &impl serde::Serialize,
+    limit: usize,
+) -> bool {
+    struct Counter {
+        written: usize,
+        limit: usize,
+    }
     impl std::io::Write for Counter {
         fn write(
             &mut self,
             bytes: &[u8],
         ) -> std::io::Result<usize> {
-            self.0 += bytes.len();
-            if self.0 > MAX_PRESENTATION_BYTES {
-                return Err(std::io::Error::other("presentation too large"));
+            self.written += bytes.len();
+            if self.written > self.limit {
+                return Err(std::io::Error::other("over the limit"));
             }
             Ok(bytes.len())
         }
@@ -841,16 +858,33 @@ fn check_presentation_size(presentation: &Value) -> Result<()> {
             Ok(())
         }
     }
+    serde_json::to_writer(Counter { written: 0, limit }, value).is_ok()
+}
+
+/// The room an identity binding's credentials leave in a presentation for the credential and the
+/// proofs the gateway adds when it passes them on. The gateway's own presentations take 1 to 13 KB.
+const PASSED_ON_HEADROOM_BYTES: usize = 32 * 1024;
+
+/// Refuses identity binding `credentials` the gateway could not pass on after its own credential
+/// in a presentation a verifier accepts: more than one fewer than [`MAX_PRESENTATION_CREDENTIALS`],
+/// or larger written as JSON than [`MAX_PRESENTATION_BYTES`] less [`PASSED_ON_HEADROOM_BYTES`].
+pub(crate) fn check_credentials_to_pass_on(credentials: &[Value]) -> Result<()> {
+    let max_credentials = MAX_PRESENTATION_CREDENTIALS - 1;
     anyhow::ensure!(
-        serde_json::to_writer(Counter(0), presentation).is_ok(),
-        "VP is larger than the {} KiB the gateway verifies",
-        MAX_PRESENTATION_BYTES / 1024
+        credentials.len() <= max_credentials,
+        "carries more than {max_credentials} credentials, the most the gateway passes on with its own"
+    );
+    let max_bytes = MAX_PRESENTATION_BYTES - PASSED_ON_HEADROOM_BYTES;
+    anyhow::ensure!(
+        written_within(&credentials, max_bytes),
+        "carries credentials larger than the {} KiB the gateway passes on with its own",
+        max_bytes / 1024
     );
     Ok(())
 }
 
 /// The most credentials a presentation may carry.
-pub(crate) const MAX_PRESENTATION_CREDENTIALS: usize = 16;
+const MAX_PRESENTATION_CREDENTIALS: usize = 16;
 /// The most proofs a credential may carry, as many as a presentation may.
 const MAX_CREDENTIAL_PROOFS: usize = super::vp_replay::MAX_PRESENTATION_PROOFS;
 /// The most `credentialStatus` entries a credential may carry.
@@ -3331,6 +3365,37 @@ mod tests {
             .err()
             .expect("a mutated JCS credential must fail verification");
         assert!(err.contains("verification failed") || err.contains("InvalidSignature"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_jcs_presentation_whose_credentials_leave_no_room_to_pass_them_on_still_verifies() {
+        let f = fixture().await;
+        let (issuer_key, issuer_did, issuer_vm) = did_key_identity();
+        let (holder_key, holder_did, holder_vm) = did_key_identity();
+        let mut unsigned_vc = unsigned_agent_vc(&holder_did, &issuer_did);
+        unsigned_vc["credentialSubject"]["identityFields"]["notes"] = json!("x".repeat(225 * 1024));
+        let vc = sign_jcs(unsigned_vc, &issuer_key, &issuer_did, &issuer_vm, "assertionMethod").await;
+        let unsigned_vp = json!({
+            "@context": ["https://www.w3.org/ns/credentials/v2"],
+            "type": ["VerifiablePresentation"],
+            "holder": holder_did,
+            "verifiableCredential": [vc],
+            "id": "urn:uuid:7a7a0000-0000-4000-8000-000000000003",
+        });
+        let vp = sign_jcs(unsigned_vp, &holder_key, &holder_did, &holder_vm, "authentication").await;
+
+        verify(&f, &vp)
+            .await
+            .expect("a presentation within 256 KiB verifies");
+        let refusal = check_credentials_to_pass_on(std::slice::from_ref(&vp["verifiableCredential"][0]))
+            .expect_err("the gateway's own credential would not fit beside it");
+
+        assert!(
+            refusal
+                .to_string()
+                .contains("224 KiB"),
+            "{refusal}"
+        );
     }
 
     /// A JCS presentation is what an agent whose key lives in a VTA makes — the holder proof moves to the
