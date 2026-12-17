@@ -1826,12 +1826,14 @@ before any DID is resolved or signature checked. A document `ssi` canonicalises 
 JSON-LD context it uses by its URL; one that defines a context of its own, at any depth, is refused
 before it is expanded. A value under a term the gateway's own contexts declare a JSON literal
 (`"@type": "@json"`, such as `identityFields` or a workload binding's caller `fields`) is data that
-is signed as written, so an `@context` key inside it is not a context and is accepted.
+is signed as written, so an `@context` key inside it is not a context and is accepted. That holds
+only for a term every one of the gateway's contexts that defines it declares a JSON literal, and
+not below a context the gateway does not carry, whose terms it cannot know.
 Canonicalisation tells apart blank nodes that look alike by trying the orderings of their relations,
 so its work grows with the factorial of how many there are, and its work also grows with the size
 of what it hashes. A step is one statement or 64 bytes hashed. One presentation,
 its credentials included, may take 10,000 steps; one that would take more is refused before `ssi`
-canonicalises it, like a bad signature. A presentation the gateway signs takes about 90, and one
+canonicalises it, like a bad signature. A presentation the gateway signs takes about 100, and one
 with 16 delegation credentials for different providers about 2,000. Credentials that share a nested object of
 many properties cost more: 2 delegation credentials for one provider with the same 3 scopes, or 8
 with the same 2, exceed the budget. Canonicalisation may go at most 32 levels deep. A document

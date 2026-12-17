@@ -26,7 +26,7 @@ changes:
         counting its steps and the bytes it hashes, and refuses a
         presentation that would take more than 10,000 steps, like a bad
         signature. It also refuses a document that names a blank node like a
-        canonical label. Presentations the gateway signs take no steps.
+        canonical label. A presentation the gateway signs takes about 100 steps.
     - timestamp: '2026-12-15T17:00:00Z'
       title: Limit a presentation's size, credentials, proofs and status entries
       description: >-
@@ -68,7 +68,9 @@ changes:
         URL; one that defines a context itself, at any depth, is refused
         before it is expanded, like a bad signature. An `@context` key inside
         a value the gateway's own contexts declare a JSON literal, such as
-        identity fields, is data and is still accepted.
+        identity fields, is data and is still accepted, as long as every one
+        of the gateway's contexts that defines the term agrees and no context
+        the gateway does not carry is named above it.
     - timestamp: '2026-12-16T16:10:00Z'
       title: Count every graph's canonicalisation before checking any signature
       description: >-

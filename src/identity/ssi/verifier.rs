@@ -548,20 +548,21 @@ fn ensure_contexts_are_named(
 }
 
 /// Whether every `@context` JSON-LD processes in `json` is a URL or a list of URLs. A value under a
-/// term that a context `json` names declares a JSON literal (`"@type": "@json"`) is data JSON-LD does
-/// not expand, so an `@context` key inside it is not one.
+/// term that the contexts `json` names declare a JSON literal (`"@type": "@json"`) is data JSON-LD
+/// does not expand, so an `@context` key inside it is not one. Below a context the gateway does not
+/// carry, whose terms are unknown, no value counts as data.
 fn names_its_contexts_only(json: &Value) -> bool {
-    names_contexts_only_under(json, &super::context::JsonLiteralTerms::new())
+    names_contexts_only_under(json, Some(&super::context::JsonLiteralTerms::new()))
 }
 
 fn names_contexts_only_under(
     json: &Value,
-    literal_terms: &super::context::JsonLiteralTerms,
+    literal_terms: Option<&super::context::JsonLiteralTerms>,
 ) -> bool {
     use super::context::TermValue;
     match json {
         Value::Object(object) => {
-            let mut active = std::borrow::Cow::Borrowed(literal_terms);
+            let mut active = literal_terms.map(std::borrow::Cow::Borrowed);
             if let Some(contexts) = object.get("@context") {
                 let urls = match contexts {
                     Value::String(url) => vec![url.as_str()],
@@ -575,26 +576,34 @@ fn names_contexts_only_under(
                     },
                     _ => return false,
                 };
-                for terms in urls
-                    .into_iter()
-                    .filter_map(super::context::json_literal_terms)
-                {
-                    active
-                        .to_mut()
-                        .extend(terms.clone());
+                for url in urls {
+                    active = match (active, super::context::json_literal_terms(url)) {
+                        (Some(mut terms), Some(named)) => {
+                            terms
+                                .to_mut()
+                                .extend(named.clone());
+                            Some(terms)
+                        }
+                        _ => None,
+                    };
                 }
             }
             object
                 .iter()
                 .filter(|(key, _)| key.as_str() != "@context")
-                .all(|(key, value)| match active.get(key) {
-                    Some(TermValue::JsonLiteral) => true,
-                    Some(TermValue::Scoped(scoped)) => {
-                        let mut inner = active.clone().into_owned();
-                        inner.extend(scoped.clone());
-                        names_contexts_only_under(value, &inner)
+                .all(|(key, value)| {
+                    let Some(active) = active.as_deref() else {
+                        return names_contexts_only_under(value, None);
+                    };
+                    match active.get(key) {
+                        Some(TermValue::JsonLiteral) => true,
+                        Some(TermValue::Scoped(scoped)) => {
+                            let mut inner = active.clone();
+                            inner.extend(scoped.clone());
+                            names_contexts_only_under(value, Some(&inner))
+                        }
+                        None => names_contexts_only_under(value, Some(active)),
                     }
-                    None => names_contexts_only_under(value, &active),
                 })
         }
         Value::Array(values) => values
@@ -914,7 +923,7 @@ fn check_document_limits(credentials: &[&Value]) -> Result<()> {
 
 /// The steps canonicalising one presentation may take, across every graph of the presentation and
 /// its credentials (see [`super::canonicalisation_budget`]). A presentation the gateway signs takes
-/// none, and one with 16 delegation credentials for different providers about 700; a document whose
+/// about 100, and one with 16 delegation credentials for different providers about 2,000; a document whose
 /// look-alike blank nodes are related to each other takes a number of steps that grows with the
 /// factorial of how many there are.
 const CANONICALISATION_BUDGET: u64 = 10_000;
@@ -2947,6 +2956,44 @@ mod tests {
             !names_its_contexts_only(&named(identity, json!({ "ai:identityFields": inline }))),
             "only the term itself is data"
         );
+    }
+
+    #[test]
+    fn a_context_under_a_term_another_named_context_does_not_declare_a_json_literal_counts() {
+        let inline = json!({ "@context": { "term": "https://vocab.example/term" } });
+        let v2 = "https://www.w3.org/ns/credentials/v2";
+        let delegation_v1 = crate::identity::ssi::context::CTX_DELEGATION_V1_URL;
+        let delegation = crate::identity::ssi::context::CTX_AGENT_DELEGATION_URL;
+
+        assert!(
+            !names_its_contexts_only(&json!({
+                "@context": [v2, delegation_v1, delegation],
+                "credentialSubject": { "delegatedBy": inline },
+            })),
+            "a later context in the same list redefines the term"
+        );
+        assert!(
+            !names_its_contexts_only(&json!({
+                "@context": [v2, delegation_v1],
+                "credentialSubject": { "@context": delegation, "resource": inline },
+            })),
+            "a context named on a nested node redefines the term"
+        );
+    }
+
+    #[test]
+    fn a_context_under_a_json_term_counts_below_a_context_the_gateway_does_not_carry() {
+        let inline = json!({ "@context": { "term": "https://vocab.example/term" } });
+        let identity = crate::identity::ssi::context::CTX_AGENT_IDENTITY_URL;
+
+        assert!(!names_its_contexts_only(&json!({
+            "@context": ["https://www.w3.org/ns/credentials/v2", identity, "https://w3id.org/security/data-integrity/v2"],
+            "identityFields": inline,
+        })));
+        assert!(!names_its_contexts_only(&json!({
+            "@context": ["https://w3id.org/security/data-integrity/v2"],
+            "credentialSubject": { "@context": identity, "identityFields": inline },
+        })));
     }
 
     #[tokio::test]
