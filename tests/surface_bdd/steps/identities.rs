@@ -513,7 +513,7 @@ fn agent_identity_fields() -> Value {
     serde_json::json!({ "identity_fields": { "agentIdentity.role": "shopper" } })
 }
 
-#[when("a caller without a dashboard session onboards an agent through the agent onboarding endpoint")]
+#[when("a caller without a dashboard session onboards an agent")]
 async fn caller_without_session_onboards_an_agent(world: &mut SurfaceWorld) {
     ensure_gateway_running(world).await;
     let url = crate::steps::sign_in_browser::gateway_url(world, &format!("/api{AGENT_ONBOARDING_PATH}"));
@@ -530,7 +530,7 @@ async fn caller_without_session_onboards_an_agent(world: &mut SurfaceWorld) {
     );
 }
 
-#[when(expr = "operator {string} onboards an agent through the agent onboarding endpoint")]
+#[when(expr = "operator {string} onboards an agent")]
 async fn operator_onboards_an_agent(
     world: &mut SurfaceWorld,
     operator: String,
@@ -546,7 +546,7 @@ async fn operator_onboards_an_agent(
     world.admin_response = Some(response);
 }
 
-#[when("the personal access token onboards an agent through the agent onboarding endpoint")]
+#[when("the personal access token onboards an agent")]
 async fn personal_access_token_onboards_an_agent(world: &mut SurfaceWorld) {
     let response = management_routes::send(
         world,
@@ -559,7 +559,7 @@ async fn personal_access_token_onboards_an_agent(world: &mut SurfaceWorld) {
     world.admin_response = Some(response);
 }
 
-#[then("the Identities dashboard lists the DID the agent onboarding endpoint returned")]
+#[then("the Identities dashboard lists the onboarded agent's DID")]
 async fn dashboard_lists_onboarded_did(world: &mut SurfaceWorld) {
     let did = world
         .admin_response
@@ -567,7 +567,7 @@ async fn dashboard_lists_onboarded_did(world: &mut SurfaceWorld) {
         .expect("an agent must have been onboarded")
         .body["did"]
         .as_str()
-        .expect("the agent onboarding endpoint should return the agent's DID")
+        .expect("onboarding should return the agent's DID")
         .to_owned();
     operator_reads_identities_dashboard(world).await;
     let listed: Vec<&str> = dashboard_identities(world)

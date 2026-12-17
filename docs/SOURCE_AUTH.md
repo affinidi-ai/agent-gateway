@@ -1731,7 +1731,8 @@ slot on the surface, and a Transit Point may override it for its own outbound le
 Surfaces issue identities for their agents and callers through these rules. No management endpoint
 issues an agent identity without the `identity.issue` permission, which only administrators hold
 by default; `POST /v1/identity/issue` and `POST /agents-api/v1/onboard` both need it, from a
-session or a management token.
+session or a management token. Neither limits how many identities it issues, and on a gateway
+with no sign-in backend neither route is served, so both answer `404`.
 
 | Mode | Derives the DID from | Counts in policy as |
 | --- | --- | --- |
