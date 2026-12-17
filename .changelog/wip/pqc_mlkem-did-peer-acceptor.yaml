@@ -2,16 +2,7 @@ branch: pqc/mlkem-did-peer-acceptor
 changes:
   added: []
   changed: []
-  fixed:
-    - timestamp: '2026-12-16T00:00:00Z'
-      title: Report a did:peer connection point from an accepted invitation as unsupported
-      description: >-
-        The connection point a gateway creates when it accepts a did:peer invitation is
-        stored without its DID method. POST /v1/gateways/{id}/didcomm/ml-kem therefore
-        answered upgraded for it and wrote ML-KEM keys no peer can read, and the gateway
-        list showed post_quantum. A did:peer connection point is now unsupported and
-        needs_webvh_domain whatever its stored DID method, as ML-KEM is not yet supported
-        for did:peer.
+  fixed: []
   removed: []
   security: []
   breaking: []

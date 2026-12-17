@@ -6,7 +6,8 @@ Feature: Moving a gateway connection to ML-KEM key agreement
   not yet supported for a gateway connected only through did:peer or did:key, and a
   gateway with none, or this gateway itself, has nothing to update. The
   gateway list and record report each remote gateway's DIDComm key agreement.
-  Updating the documents themselves is covered by unit tests, since a
+  A Connection Point is judged by the method of its DID, whatever method its
+  record stores. Updating the documents themselves is covered by unit tests, since a
   Connection Point of a remote gateway is only made by pairing through a live
   mediator.
 
@@ -27,6 +28,13 @@ Feature: Moving a gateway connection to ML-KEM key agreement
     Then the admin API response status is 422
     And the admin API response body contains "ML-KEM is not yet supported for did:peer and did:key"
     And gateway "charlie" is listed with DIDComm key agreement "needs_webvh_domain"
+
+  Scenario: A did:peer Connection Point stored with another DID method has no ML-KEM support yet
+    Given remote gateway "foxtrot" is connected through a "peer" Connection Point stored as "web"
+    When the operator makes the DIDComm of gateway "foxtrot" post-quantum safe
+    Then the admin API response status is 422
+    And the admin API response body contains "ML-KEM is not yet supported for did:peer and did:key"
+    And gateway "foxtrot" is listed with DIDComm key agreement "needs_webvh_domain"
 
   Scenario: A gateway whose only Connection Point cannot be updated answers an error with the per-point failure
     Given remote gateway "echo" is connected through a "web" Connection Point
