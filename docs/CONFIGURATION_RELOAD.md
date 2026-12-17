@@ -193,6 +193,12 @@ A request admitted before the delete has already read the surface, so it can sti
 Transit Point's target, with its credentials, until it completes or times out. A `tools/call` to
 a Transit Point configured with MCP tool gating whose gating was evicted meanwhile is refused.
 
+## DID Auth throttle on reload
+
+The DID Auth session store is built once at startup with the `didauth_throttle` the gateway
+started with. A reload keeps it, and every load of `gateway.json` while the file holds another
+value logs a `WARN` saying a restart is needed.
+
 ## Transit token lifetime on reload
 
 A reload keeps the `transit_token_max_lifetime_secs` the gateway started with. A change to it

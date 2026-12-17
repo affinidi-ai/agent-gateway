@@ -49,6 +49,13 @@ pub fn receiver_domain_for(endpoint: &str) -> Option<String> {
     vp_domain_for_endpoint(endpoint)
 }
 
+/// The gateway holds no key for an agent DID and no trust agent signs for it,
+/// such as a static or legacy caller DID, so no presentation can be made as
+/// that agent. Every other signing failure is a failure to sign.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct NoHolderKey(String);
+
 /// The `domain` of a request-path presentation for `endpoint`: its receiver
 /// (see [`receiver_domain_for`]) when the presentation is `injected` into
 /// the request sent there, [`AUDIT_ONLY_VP_DOMAIN`] when it is minted only for
@@ -805,10 +812,11 @@ impl VCIssuer {
                         error = %e.log_detail(),
                         "the signing key this surface maps could not be resolved; refusing to sign with another",
                     );
-                    return Err(anyhow::anyhow!(
+                    let context = format!(
                         "the trust agent key this surface signs with is not available ({e}); \
                          it is not replaced by the appliance key"
-                    ));
+                    );
+                    return Err(anyhow::Error::new(e).context(context));
                 }
                 warn!(
                     target: "vta_audit",
@@ -930,6 +938,269 @@ impl VCIssuer {
     /// Get a reference to the identity store
     pub fn get_identity_store(&self) -> Arc<dyn IdentityStore> {
         Arc::clone(&self.identity_store)
+    }
+
+    /// The hash an identity read from a payload is stored under, for `origin` on the surface
+    /// `surface_id` of tenant `tenant_id`.
+    ///
+    /// A surface owned by a tenant stores its payload identities, managed and caller alike, under
+    /// a hash scoped to the tenant, so neither a caller of the appliance's or of another tenant's
+    /// surface nor an upstream answering one can take that tenant's agent DID, or the other way
+    /// round, by sending the same fields. A surface that has no tenant keeps the bare payload hash.
+    ///
+    /// A record that exists under the bare payload hash keeps being used by a tenant surface only
+    /// when it was created in the same role, this surface already uses it in that role, and every
+    /// other surface using it belongs to the same tenant. A record a surface of another tenant or
+    /// of the appliance also uses, or one the issuer cannot check, is not kept, so a takeover that
+    /// already happened does not carry over. A tenant surface that keeps a record is recorded as
+    /// its owner.
+    ///
+    /// A surface that has no tenant keeps the bare hash, except for a record a tenant owns, or
+    /// that a surface of a tenant would keep, when this surface does not already use it in that
+    /// role: it then gets a record of its own under the appliance-scoped hash. The tenant stays
+    /// the owner after its surface is deleted.
+    pub async fn scoped_payload_hash(
+        &self,
+        payload_hash: String,
+        origin: crate::identity::IdentityOrigin,
+        tenant_id: Option<&str>,
+        surface_id: Option<&str>,
+    ) -> Result<String> {
+        let Some(surface_id) = surface_id else {
+            return Ok(payload_hash);
+        };
+        let Some(record) = self
+            .identity_store
+            .find_by_hash(&payload_hash)
+            .await?
+        else {
+            return Ok(match tenant_id {
+                Some(tenant_id) => {
+                    crate::identity::identity_hash::scope_caller_hash_to_tenant(&payload_hash, tenant_id)
+                }
+                None => payload_hash,
+            });
+        };
+        match tenant_id {
+            Some(tenant_id) => {
+                if self
+                    .tenant_surface_holds(&record, origin, tenant_id, surface_id)
+                    .await
+                {
+                    self.record_tenant_owner(&record, tenant_id)
+                        .await;
+                    Ok(payload_hash)
+                } else {
+                    Ok(crate::identity::identity_hash::scope_caller_hash_to_tenant(&payload_hash, tenant_id))
+                }
+            }
+            None => {
+                if self
+                    .tenant_owns_record(&record, origin, surface_id)
+                    .await
+                {
+                    Ok(crate::identity::identity_hash::scope_caller_hash_to_appliance(&payload_hash))
+                } else {
+                    Ok(payload_hash)
+                }
+            }
+        }
+    }
+
+    /// Whether a tenant keeps `record` under the bare payload hash, so that an appliance surface
+    /// that does not already use it in this role must not take it: a tenant owns it (recorded when
+    /// its surface kept it, and still so once that surface is deleted), or a surface of some tenant
+    /// would keep it. The tenant found this way is recorded as its owner.
+    async fn tenant_owns_record(
+        &self,
+        record: &AgentIdentityRecord,
+        origin: crate::identity::IdentityOrigin,
+        surface_id: &str,
+    ) -> bool {
+        if record.tenant_id.is_some() {
+            return true;
+        }
+        if record
+            .channel_usage
+            .iter()
+            .any(|usage| {
+                usage.channel_config_id == surface_id
+                    && usage
+                        .role
+                        .is_none_or(|role| role == origin)
+            })
+        {
+            return false;
+        }
+        let Some(surfaces) = self.surface_store() else {
+            return false;
+        };
+        for usage in &record.channel_usage {
+            match surfaces
+                .get(&usage.channel_config_id)
+                .await
+            {
+                Ok(Some(surface)) => {
+                    if let Some(tenant_id) = surface.tenant_id.as_deref()
+                        && self
+                            .tenant_surface_holds(
+                                record,
+                                record
+                                    .origin
+                                    .unwrap_or(origin),
+                                tenant_id,
+                                &usage.channel_config_id,
+                            )
+                            .await
+                    {
+                        self.record_tenant_owner(record, tenant_id)
+                            .await;
+                        return true;
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(%error, "Could not read a surface that uses a payload identity record");
+                }
+            }
+        }
+        false
+    }
+
+    /// The tenant of the surface creating a record: a tenant surface only creates records under its
+    /// own tenant-scoped hash, so the record is the tenant's from the start and stays so once the
+    /// surface is deleted.
+    async fn creating_surface_tenant(
+        &self,
+        surface_id: Option<&str>,
+    ) -> Option<String> {
+        let surface = self
+            .surface_store()?
+            .get(surface_id?)
+            .await
+            .ok()??;
+        surface.tenant_id
+    }
+
+    async fn record_tenant_owner(
+        &self,
+        record: &AgentIdentityRecord,
+        tenant_id: &str,
+    ) {
+        if record.tenant_id.is_some() {
+            return;
+        }
+        if let Err(error) = self
+            .identity_store
+            .set_tenant_owner(&record.identity_hash, tenant_id)
+            .await
+        {
+            tracing::warn!(%error, "Could not record the tenant that owns a payload identity record");
+        }
+    }
+
+    /// Whether an upstream answering the surface `surface_id` of tenant `tenant_id` may name `did`
+    /// as its own: only when the surface already uses that managed identity and no surface of
+    /// another tenant or of the appliance does, as for [`Self::scoped_payload_hash`]. A DID the
+    /// issuer cannot check is refused.
+    /// The record's creating role is ignored: a tenant's callers and managed agents share one record
+    /// under a tenant-scoped hash, so what counts is the surface's recorded managed use.
+    pub async fn tenant_surface_may_assert_did(
+        &self,
+        did: &str,
+        tenant_id: &str,
+        surface_id: &str,
+    ) -> bool {
+        let Ok(Some(mut record)) = self
+            .identity_store
+            .find_by_did(did)
+            .await
+        else {
+            return false;
+        };
+        record.origin = None;
+        self.tenant_surface_holds(&record, crate::identity::IdentityOrigin::Managed, tenant_id, surface_id)
+            .await
+    }
+
+    /// Whether an appliance-wide surface may take `did`, which an upstream named in a Fabric response, as its
+    /// managed agent: any DID but one a tenant owns.
+    pub async fn appliance_surface_may_assert_did(
+        &self,
+        did: &str,
+        surface_id: &str,
+    ) -> bool {
+        match self
+            .identity_store
+            .find_by_did(did)
+            .await
+        {
+            Ok(Some(record)) => {
+                !self
+                    .tenant_owns_record(&record, crate::identity::IdentityOrigin::Managed, surface_id)
+                    .await
+            }
+            Ok(None) => true,
+            Err(_) => false,
+        }
+    }
+
+    async fn tenant_surface_holds(
+        &self,
+        record: &AgentIdentityRecord,
+        origin: crate::identity::IdentityOrigin,
+        tenant_id: &str,
+        surface_id: &str,
+    ) -> bool {
+        if record
+            .tenant_id
+            .as_deref()
+            .is_some_and(|owner| owner != tenant_id)
+        {
+            return false;
+        }
+        if record
+            .origin
+            .is_some_and(|created_as| created_as != origin)
+        {
+            return false;
+        }
+        let held_here = record
+            .channel_usage
+            .iter()
+            .any(|usage| {
+                usage.channel_config_id == surface_id
+                    && usage
+                        .role
+                        .is_none_or(|role| role == origin)
+            });
+        if !held_here {
+            return false;
+        }
+        let others: Vec<&str> = record
+            .channel_usage
+            .iter()
+            .map(|usage| {
+                usage
+                    .channel_config_id
+                    .as_str()
+            })
+            .filter(|other| *other != surface_id)
+            .collect();
+        if others.is_empty() {
+            return true;
+        }
+        let Some(surfaces) = self.surface_store() else {
+            return false;
+        };
+        for other in others {
+            match surfaces.get(other).await {
+                Ok(Some(surface)) if surface.tenant_id.as_deref() != Some(tenant_id) => return false,
+                Ok(_) => {}
+                Err(_) => return false,
+            }
+        }
+        true
     }
 
     /// Get a VC signer that can sign arbitrary VC payloads with the gateway's Ed25519 key
@@ -2172,6 +2443,7 @@ impl VCIssuer {
                     credential_updated_at: None,
                     rotations: Vec::new(),
                     rotation_count: 0,
+                    tenant_id: None,
                 };
                 (provisioned.did, record)
             }
@@ -2201,6 +2473,11 @@ impl VCIssuer {
         record.identity_fields = identity_fields.clone();
         record.channel_config_id = channel_config_id.clone();
         record.origin = origin;
+        if record.tenant_id.is_none() {
+            record.tenant_id = self
+                .creating_surface_tenant(channel_config_id.as_deref())
+                .await;
+        }
         if let Some(source) = managed_source {
             record.apply_managed_source(source, &identity_fields);
         }
@@ -2498,11 +2775,13 @@ impl VCIssuer {
             .identity_store
             .find_by_did(did)
             .await?
-            .ok_or_else(|| anyhow::anyhow!("Agent DID not found: {}", did))?;
+            .ok_or_else(|| NoHolderKey(format!("Agent DID not found: {did}")))?;
 
         let key_json = record
             .private_key
-            .ok_or_else(|| anyhow::anyhow!("agent {did} has no key on this gateway and no trust agent signs for it"))?;
+            .ok_or_else(|| {
+                NoHolderKey(format!("agent {did} has no key on this gateway and no trust agent signs for it"))
+            })?;
 
         let key: JWK = serde_json::from_value(key_json).context("Failed to deserialize agent private key")?;
 
@@ -2785,10 +3064,11 @@ impl VCIssuer {
             // through to whatever the appliance signs with.
             crate::vta::key_directory::ScopedDiIssuer::Local => Arc::clone(&self.vc_issuer),
             crate::vta::key_directory::ScopedDiIssuer::Unavailable(reason) => {
-                anyhow::bail!(
+                let context = format!(
                     "the trust agent that issues this surface's credentials is not available ({reason}); \
                      it is not replaced by another issuer"
-                )
+                );
+                return Err(anyhow::Error::new(crate::vta::VtaError::Config(reason.to_string())).context(context));
             }
             crate::vta::key_directory::ScopedDiIssuer::Inherit => match self
                 .di_vc_issuer

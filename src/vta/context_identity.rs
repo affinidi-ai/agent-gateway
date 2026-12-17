@@ -454,7 +454,10 @@ impl ContextIdentityResolver {
             }
             let entries = crate::vta::context_did::webvh_log_entries(&self.client, &identity.did)
                 .await
-                .map_err(|e| anyhow!("checking the log of `{}`: {}", identity.did, e.log_detail()))?;
+                .map_err(|e| {
+                    let context = format!("checking the log of `{}`: {}", identity.did, e.log_detail());
+                    anyhow::Error::new(e).context(context)
+                })?;
             if *self
                 .webvh_entries
                 .read()
@@ -469,7 +472,10 @@ impl ContextIdentityResolver {
             .client
             .dispatch_signed::<Value>(TASK_CONTEXTS_GET, json!({ "id": self.context_id }))
             .await
-            .map_err(|e| anyhow!("reading context `{}` to sign as it: {e}", self.context_id))?;
+            .map_err(|e| {
+                let context = format!("reading context `{}` to sign as it: {e}", self.context_id);
+                anyhow::Error::new(e).context(context)
+            })?;
         let keys = json!({ "keys": list_context_keys(&self.client, &self.context_id, Some("active")).await? });
 
         let record = payload_of(&context);
@@ -483,7 +489,10 @@ impl ContextIdentityResolver {
                 .then_some(did),
             None => crate::vta::context_did::context_webvh(&self.client, &self.context_id)
                 .await
-                .map_err(|e| anyhow!("finding the did:webvh of context `{}`: {}", self.context_id, e.log_detail()))?,
+                .map_err(|e| {
+                    let context = format!("finding the did:webvh of context `{}`: {}", self.context_id, e.log_detail());
+                    anyhow::Error::new(e).context(context)
+                })?,
         };
         let identity = match webvh {
             Some(did) => {
@@ -507,7 +516,10 @@ impl ContextIdentityResolver {
     ) -> Result<ContextIdentity> {
         let log = crate::vta::context_did::webvh_log(&self.client, did)
             .await
-            .map_err(|e| anyhow!("reading the log of `{did}`: {}", e.log_detail()))?;
+            .map_err(|e| {
+                let context = format!("reading the log of `{did}`: {}", e.log_detail());
+                anyhow::Error::new(e).context(context)
+            })?;
         let entries: Vec<String> = log
             .lines()
             .filter(|line| !line.trim().is_empty())
@@ -604,7 +616,10 @@ impl ContextIdentityResolver {
             .client
             .dispatch_signed(identity.sign_document_task(), request)
             .await
-            .map_err(|e| anyhow!("signing a document as context `{}`: {e}", self.context_id))?;
+            .map_err(|e| {
+                let context = format!("signing a document as context `{}`: {e}", self.context_id);
+                anyhow::Error::new(e).context(context)
+            })?;
         verify_signed_document(&identity, &document, purpose, challenge, domain, &result)
             .map_err(|e| anyhow!("signing a document as context `{}`: {e}", self.context_id))?;
         Ok(result.document)
@@ -649,7 +664,10 @@ impl ContextIdentityResolver {
             .client
             .dispatch_signed(identity.sign_jws_task(), request)
             .await
-            .map_err(|e| anyhow!("signing as context `{}`: {e}", self.context_id))?;
+            .map_err(|e| {
+                let context = format!("signing as context `{}`: {e}", self.context_id);
+                anyhow::Error::new(e).context(context)
+            })?;
         // Fail closed on attribution: a verifier resolves the claimed DID and
         // demands the signing key be declared there, so the token must be the
         // one asked for, signed by exactly the key this context designates.

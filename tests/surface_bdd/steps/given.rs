@@ -26,9 +26,9 @@ use crate::bdd_support::policies::{
 };
 use crate::world::{
     ApiKeyProviderSourceAuthConfig, ApiKeySourceAuthConfig, CallerKeyFixture, CredentialProviderKind,
-    DelegatedCredentialInjection, JwtSourceAuthConfig, MIRROR_COLLABORATOR_KEY, RequestPolicyFixture,
-    SurfaceCredentialDelegationConfig, SurfaceSourceAuthConfig, SurfaceTargetAuthConfig, SurfaceTransitPointConfig,
-    SurfaceWorld, TransitPointHeaderMetadataMappingRow, TransitPointManagedIdentityConfig,
+    DelegatedCredentialInjection, DidAuthSourceAuthConfig, JwtSourceAuthConfig, MIRROR_COLLABORATOR_KEY,
+    RequestPolicyFixture, SurfaceCredentialDelegationConfig, SurfaceSourceAuthConfig, SurfaceTargetAuthConfig,
+    SurfaceTransitPointConfig, SurfaceWorld, TransitPointHeaderMetadataMappingRow, TransitPointManagedIdentityConfig,
     mcp_identity_schema_with_field, select_identity_schema_field,
 };
 use tracing::log::Level;
@@ -2922,6 +2922,9 @@ fn source_auth_fixture(auth_type: &str) -> SurfaceSourceAuthConfig {
             key_id: "bdd-provider-key".to_string(),
             client_id: "bdd-client".to_string(),
             valid_key: "bdd-valid-api-key".to_string(),
+        }),
+        "DID Auth" => SurfaceSourceAuthConfig::DidAuth(DidAuthSourceAuthConfig {
+            header_name: "X-DID-Session".to_string(),
         }),
         other => panic!("unsupported auth type: {}", other),
     }

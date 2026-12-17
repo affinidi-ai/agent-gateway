@@ -1018,6 +1018,7 @@ fn build_bootstrap_config(
         pinned_external_consent_resource_origins: None,
         pinned_external_consent_issuers: None,
         pinned_external_consent_issuer_patterns: None,
+        pinned_didauth_throttle: None,
         audit: Default::default(),
     }
 }

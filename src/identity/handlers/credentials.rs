@@ -1349,6 +1349,7 @@ mod tests {
                 credential_updated_at: None,
                 rotations: Vec::new(),
                 rotation_count: 0,
+                tenant_id: None,
             })
             .await
             .unwrap();
@@ -1424,6 +1425,7 @@ mod tests {
                 credential_updated_at: None,
                 rotations: Vec::new(),
                 rotation_count: 0,
+                tenant_id: None,
             })
             .await
             .unwrap();
@@ -1474,6 +1476,7 @@ mod tests {
                 credential_updated_at: None,
                 rotations: Vec::new(),
                 rotation_count: 0,
+                tenant_id: None,
             })
             .await
             .unwrap();

@@ -174,7 +174,10 @@ impl crate::vta::vp_issuer::VtaClients for RegistryVtaClients {
         registry
             .client(connection_id)
             .await
-            .map_err(|e| anyhow!("reaching trust agent `{connection_id}`: {}", e.log_detail()))
+            .map_err(|e| {
+                let context = format!("reaching trust agent `{connection_id}`: {}", e.log_detail());
+                anyhow::Error::new(e).context(context)
+            })
     }
 }
 
@@ -270,6 +273,7 @@ mod tests {
             credential_updated_at: None,
             rotations: Vec::new(),
             rotation_count: 0,
+            tenant_id: None,
         };
         crate::identity::store::IdentityStore::create(&*store, record)
             .await
@@ -330,6 +334,7 @@ mod tests {
             credential_updated_at: None,
             rotations: Vec::new(),
             rotation_count: 0,
+            tenant_id: None,
         };
         crate::identity::store::IdentityStore::create(&*store, record)
             .await

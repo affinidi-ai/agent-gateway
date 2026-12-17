@@ -316,6 +316,16 @@ impl TaskVersionAge {
     }
 }
 
+/// Whether a trust agent failure is among the causes of `error`: the trust agent
+/// could not be used, which is worth retrying, rather than a fault of the request.
+pub(crate) fn is_trust_agent_failure(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<VtaError>()
+            .is_some()
+    })
+}
+
 /// A Trust Task type URI as a short name (`keys/list/0.2`), keeping only the
 /// characters a type URI is made of and at most 80 of them.
 fn task_name(type_uri: &str) -> String {
