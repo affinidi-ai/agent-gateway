@@ -1055,9 +1055,9 @@ Reasons are fixed codes; no record carries a credential, token or validator mess
     [`CREDENTIAL_DELEGATION.md`](CREDENTIAL_DELEGATION.md#the-caller-on-a-transit-point)).
   - `forward`: `ssrf_blocked` (egress policy refuses the target address),
     `identity_presentation_unavailable` (the identity presentation the Target or the peer
-    gateway should get could not be signed by its trust agent, `503`, or could not be put in the
-    request body, `500`, so the request was not sent; on the direct path and on Fabric send,
-    before any payment is taken),
+    gateway should get could not be signed by its trust agent, `503`, or could not be signed for
+    another reason or put in the request body, `500`, so the request was not sent; on the direct
+    path and on Fabric send, before any payment is taken),
     `fabric_chain_too_long` (`508`) from a Transit Point to a `fabric://` target whose call would
     pass 8 Fabric crossings, recorded against its surface with the call's trace id, and on Fabric
     receive `transit_token_unavailable` (the peer is answered `503`): the managed agent should

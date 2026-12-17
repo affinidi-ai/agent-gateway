@@ -124,14 +124,17 @@ no DID, a connection that is revoked, disabled or gone, or a used-up signing quo
 - a request whose presentation for the Target, or for the peer gateway of a `fabric://` Target,
   cannot be signed is refused with `503` (`identity_did_failed`) and not sent, before any payment
   is taken, recorded as `request_rejected` at the `forward` stage with reason
-  `identity_presentation_unavailable`. A presentation that cannot be put in the request body is
-  refused the same way with `500`, on every protocol.
+  `identity_presentation_unavailable`. A presentation that cannot be signed for another reason, or
+  cannot be put in the request body (a body that is not JSON, or an A2A message whose `metadata`
+  or `extensions` has the wrong type), is refused the same way with `500`, on every protocol.
 
 No `vp_injected` record is written for a request that was not sent. A presentation the gateway
 signs only for the audit trail (`inject_vp` off and no Workload Binding) refuses nothing: the
 request is sent and its delegation records go out without a presentation. Neither does a caller
 DID the gateway holds no key for and no trust agent signs for, such as a `static` one: no
-presentation can be made for it, so the request is sent without one, as before. The identity credential
+presentation can be made for it, so the request is sent without one, as before. A request with
+no place for a presentation, such as an A2A `tasks/get` with no message, is sent as it is, and no
+`vp_injected` record says a presentation went with it. The identity credential
 the gateway puts in an A2A response or stream is left out when it cannot be signed and the response
 is still answered; an MCP response whose presentation cannot be signed is answered `502`, and a
 served agent card `502`.

@@ -238,6 +238,11 @@ async fn trust_agent_no_longer_grants_signing(world: &mut SurfaceWorld) {
     agent(world).withdraw_grant();
 }
 
+#[given("the trust agent no longer grants the gateway document signing")]
+async fn trust_agent_no_longer_grants_document_signing(world: &mut SurfaceWorld) {
+    agent(world).withdraw_document_signing();
+}
+
 #[given("the trust agent can no longer be reached")]
 async fn trust_agent_can_no_longer_be_reached(world: &mut SurfaceWorld) {
     agent(world).stop();

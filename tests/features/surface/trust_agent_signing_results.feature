@@ -234,3 +234,18 @@ Feature: What the gateway signs through a trust agent verifies against the trust
     And MCP server "bravo" was not called
     And the response body does not contain "orders"
     And the response body does not contain "not available"
+
+  Scenario: A request whose presentation the trust agent refuses to sign is not sent
+    Given an A2A surface targeting managed agent "bravo"
+    And the VP Audit Log keeps every audit event
+    And the surface requires "API Key" source authentication
+    And the surface derives the inbound identity from the API key the caller presents
+    And the operator has created the surface for route "/example"
+    And the surface presents the caller's identity to its Target
+    And the operator has connected a trust agent that signs as its context "orders" with key "orders-key"
+    And the surface signs through that trust agent
+    And the trust agent no longer grants the gateway document signing
+    When the caller sends a request to the surface with a valid API key
+    Then the response status is 503
+    And managed agent "bravo" was not called
+    And the VP Audit Log records a request refusal for "a request whose identity presentation could not be signed"
