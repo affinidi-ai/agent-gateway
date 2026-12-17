@@ -113,6 +113,29 @@ the gateway's key is never substituted. A caller whose identity needs that crede
 `503` (`identity_did_failed`), which is worth retrying; a payload the identity schema refuses is
 still `422`.
 
+A request is never sent without the presentation its surface puts in it. When the trust agent
+cannot be used for it (unreachable, a grant without `sign-jws` and `sign-document`, a context with
+no DID, a connection that is revoked, disabled or gone, or a used-up signing quota):
+
+- a caller whose DID the gateway derives (from its API key, client certificate, a static
+  credential or a JWT claim) and cannot issue is refused before policy with `503` and the body
+  `Caller identity could not be resolved`, recorded as `request_rejected` with reason
+  `caller_identity_unresolved`;
+- a request whose presentation for the Target, or for the peer gateway of a `fabric://` Target,
+  cannot be signed is refused with `503` (`identity_did_failed`) and not sent, before any payment
+  is taken, recorded as `request_rejected` at the `forward` stage with reason
+  `identity_presentation_unavailable`. A presentation that cannot be put in the request body is
+  refused the same way with `500`, on every protocol.
+
+No `vp_injected` record is written for a request that was not sent. A presentation the gateway
+signs only for the audit trail (`inject_vp` off and no Workload Binding) refuses nothing: the
+request is sent and its delegation records go out without a presentation. Neither does a caller
+DID the gateway holds no key for and no trust agent signs for, such as a `static` one: no
+presentation can be made for it, so the request is sent without one, as before. The identity credential
+the gateway puts in an A2A response or stream is left out when it cannot be signed and the response
+is still answered; an MCP response whose presentation cannot be signed is answered `502`, and a
+served agent card `502`.
+
 When Gateway signing names a trust agent that cannot be used (no connection or context, or a
 connection that is disabled, unpaired, revoked or unreachable), the agent identity credential is
 not issued; the gateway's own key never stands in for it.
@@ -912,6 +935,7 @@ the agents created while connected.
 | `proofInvalid` on pairing | The trust agent cannot resolve the control `did:webvh` (a private address, or the path not exposed). Development trust agents need `VTA_ALLOW_PRIVATE_ENDPOINTS=1` |
 | Pairing verifies, then every signature fails | The grant lacks `sign-jws` or `sign-document`; `sign` substitutes for neither. Grant again with both |
 | `context … has no DID, so it cannot sign as itself` | The gateway could not give the context a DID; check the grant carries `context-create` |
+| A request answered `503` with `Caller identity could not be resolved`, or `503` `identity_did_failed`, and not sent to the Target | The trust agent the surface signs through cannot be used for the caller's DID or presentation: check it is reachable, the grant carries `sign-jws` and `sign-document`, and the connection is connected; the VP Audit Log records `caller_identity_unresolved` or `identity_presentation_unavailable` |
 | `unknown capability context-create` when running the grant | `pnm` is older than 0.58.0, or the trust agent older than 0.79.0; upgrade both |
 | `the trust agent does not serve keys/list/0.2 …; this gateway needs VTA 0.79.0 or later` in the gateway log, and the agent card answers `502` | The trust agent is older than the gateway supports; upgrade it |
 | `the trust agent does not serve … ; the trust agent is newer than this gateway, so upgrade the gateway` in the gateway log | The trust agent no longer serves a task version this gateway sends; upgrade the gateway |

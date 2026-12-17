@@ -992,6 +992,7 @@ fn audited_refusal_reason(refusal: &str) -> &'static str {
         "a path outside the Target base path" => "target_path_refused",
         "an unidentified caller's body with keys that read differently" => "invalid_request_shape",
         "a Target response that is not authenticated" => "target_response_auth_failed",
+        "a caller whose identity could not be resolved" => "caller_identity_unresolved",
         other => panic!("no audited reason for the request refusal '{other}'"),
     }
 }

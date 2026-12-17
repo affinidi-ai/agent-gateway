@@ -2110,6 +2110,23 @@ fn record_extension_refusal(
     );
 }
 
+/// Records in the VP Audit Log that a request was refused because the caller's
+/// configured identity (from its API key, client certificate, a static
+/// credential or a JWT claim) could not be resolved, with the status it was
+/// answered.
+fn record_caller_identity_refusal(
+    response: &Response,
+    facts: &crate::audit::request_events::RequestFacts<'_>,
+) {
+    crate::audit::request_events::request_rejected(
+        facts,
+        crate::audit::request_events::RejectionStage::Admission,
+        crate::audit::request_events::RejectionReason::CallerIdentityUnresolved,
+        response.status().as_u16(),
+        None,
+    );
+}
+
 /// The recorded `422` a request is refused with when an identity
 /// presentation it carries refuses it.
 fn refuse_presentation(facts: &crate::audit::request_events::RequestFacts<'_>) -> Response {
@@ -5635,6 +5652,7 @@ async fn proxy_charged_request(
                 identity_result = resolved;
             }
             Err(response) => {
+                record_caller_identity_refusal(&response, &audit_facts);
                 connection_guard
                     .decrement()
                     .await;
@@ -5769,10 +5787,12 @@ async fn proxy_charged_request(
                         connection_guard
                             .decrement()
                             .await;
-                        return Err(create_error_response(
-                            StatusCode::BAD_GATEWAY,
+                        let response = create_error_response(
+                            did_issuance_failure_status(&e),
                             &format!("VCIssuer failure during from_jwt_claim resolution: {e}"),
-                        ));
+                        );
+                        record_caller_identity_refusal(&response, &audit_facts);
+                        return Err(response);
                     }
                 }
             }
@@ -8120,29 +8140,38 @@ async fn proxy_charged_request(
                             warn!(
                                 channel = channel_name,
                                 error = %e,
-                                "Failed to inject identity binding VP into request"
+                                "Failed to inject identity binding VP into request; the request is not sent"
                             );
-                            if state
-                                .surface
-                                .channel_protocol()
-                                == crate::config::ChannelProtocol::Mcp
-                            {
-                                return Err(create_error_response(
-                                    StatusCode::INTERNAL_SERVER_ERROR,
-                                    "MCP identity binding injection failed",
-                                ));
-                            }
+                            deferred_audit.flush();
+                            admitted.release();
+                            connection_guard
+                                .decrement()
+                                .await;
+                            return Err(refuse_without_target_presentation(&e, &audit_facts, &channel_name));
                         }
                     }
                 }
 
                 signed_vp = Some(final_vp_jwt);
             }
+            Err(e) if inject_vp && names_a_trust_agent_failure(&e) => {
+                error!(
+                    channel = channel_name,
+                    error = %e,
+                    "Failed to sign the identity binding VP for the Target; the request is not sent"
+                );
+                deferred_audit.flush();
+                admitted.release();
+                connection_guard
+                    .decrement()
+                    .await;
+                return Err(refuse_without_target_presentation(&e, &audit_facts, &channel_name));
+            }
             Err(e) => {
                 warn!(
                     channel = channel_name,
                     error = %e,
-                    "Failed to mint deferred request-path identity VP"
+                    "Failed to mint the audit copy of the request-path identity VP"
                 );
                 // Submit the deferred per-binding events without a VP.
                 deferred_audit.flush();
@@ -11461,8 +11490,13 @@ async fn resolve_configured_caller_identity(
             let response = match issued {
                 Ok(response) => response,
                 Err(e) => {
-                    warn!(channel = channel_name, leg, error = %e, "Failed to issue DID for inbound credential-based identity");
-                    return Ok(None);
+                    warn!(
+                        channel = channel_name,
+                        leg,
+                        error = %e,
+                        "Failed to issue DID for inbound credential-based identity; the request is refused"
+                    );
+                    return Err(create_error_response(did_issuance_failure_status(&e), CALLER_IDENTITY_UNRESOLVED));
                 }
             };
             if response.is_new {
@@ -11527,6 +11561,26 @@ fn configured_identity_slot(
 }
 
 pub(crate) const CALLER_IDENTITY_UNRESOLVED: &str = "Caller identity could not be resolved";
+
+/// The status of a request refused because the caller's DID could not be
+/// issued: `503` when the trust agent that issues it could not be used, which is
+/// worth retrying, and `502` for any other issuer failure.
+fn did_issuance_failure_status(error: &anyhow::Error) -> StatusCode {
+    if names_a_trust_agent_failure(error) {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::BAD_GATEWAY
+    }
+}
+
+/// Whether a trust agent failure is among the causes of `error`.
+fn names_a_trust_agent_failure(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<crate::vta::VtaError>()
+            .is_some()
+    })
+}
 const CALLER_IDENTITY_NEEDS_API_KEY: &str = "Caller identity requires API key authentication";
 
 /// Whether the configured caller identity runs on this request. It fills in
@@ -12041,9 +12095,14 @@ async fn resolve_presented_api_key_identity(
     {
         Ok(response) => response,
         Err(e) => {
-            warn!(channel = channel_name, leg, error = %e, "Failed to issue DID for the presented API key");
+            warn!(
+                channel = channel_name,
+                leg,
+                error = %e,
+                "Failed to issue DID for the presented API key; the request is refused"
+            );
             track("vc_issuer_error");
-            return Ok(None);
+            return Err(create_error_response(did_issuance_failure_status(&e), CALLER_IDENTITY_UNRESOLVED));
         }
     };
     track(if response.is_new {
@@ -12582,6 +12641,15 @@ async fn handle_fabric_request_inner(
         {
             Ok(resolved) => identity_result = resolved,
             Err(response) => {
+                record_caller_identity_refusal(
+                    &response,
+                    &crate::audit::request_events::RequestFacts {
+                        surface_id: config_id,
+                        channel_name,
+                        trace_id: Some(&trace_id),
+                        via_fabric: false,
+                    },
+                );
                 connection_guard
                     .decrement()
                     .await;
@@ -12715,10 +12783,20 @@ async fn handle_fabric_request_inner(
                         connection_guard
                             .decrement()
                             .await;
-                        return Err(create_error_response(
-                            StatusCode::BAD_GATEWAY,
+                        let response = create_error_response(
+                            did_issuance_failure_status(&e),
                             &format!("VCIssuer failure during from_jwt_claim resolution: {e}"),
-                        ));
+                        );
+                        record_caller_identity_refusal(
+                            &response,
+                            &crate::audit::request_events::RequestFacts {
+                                surface_id: config_id,
+                                channel_name,
+                                trace_id: Some(&trace_id),
+                                via_fabric: false,
+                            },
+                        );
+                        return Err(response);
                     }
                 }
             }
@@ -13996,6 +14074,70 @@ async fn handle_fabric_request_inner(
             return Err(response);
         }
     };
+    // ── Create the identity binding VP the request carries to the peer ─────
+    // Signed only for an admitted request, so a refused or replayed one costs
+    // no signature, and before the charge, so a request refused for want of it
+    // is never charged.
+    let fabric_binding_vp_jwt = if carries && let Some(ref result) = identity_result {
+        let selector = state
+            .identity_selector
+            .as_ref();
+        if let Some(selector) = selector {
+            let vc_issuer = selector.get_vc_issuer();
+            let chained_credentials = identity_binding
+                .as_ref()
+                .map(|b| b.inbound_credentials.clone())
+                .unwrap_or_default();
+            let chain_len = chained_credentials.len();
+            let fabric_vp = match crate::identity::VpDomain::did(&remote_gateway_did) {
+                Some(peer) => {
+                    vc_issuer
+                        .create_agent_identity_presentation_chained(
+                            &result.did,
+                            &result.identity_fields,
+                            fabric_workload_binding,
+                            None,
+                            Some(peer.as_str()),
+                            chained_credentials,
+                            &state.key_scope(),
+                        )
+                        .await
+                }
+                None => Err(anyhow::anyhow!("the peer's Connection Point address {remote_gateway_did} is not a DID")),
+            };
+            match fabric_vp {
+                Ok(vp_jwt) => {
+                    channel_info!(
+                        config_id,
+                        "Created identity binding VP for fabric forwarding did={} chained_vcs={}",
+                        result.did,
+                        chain_len
+                    );
+                    Some(vp_jwt)
+                }
+                Err(e) if !names_a_trust_agent_failure(&e) => {
+                    channel_warn!(config_id, "Failed to create identity binding VP for fabric forwarding error={}", e);
+                    None
+                }
+                Err(e) => {
+                    channel_error!(
+                        config_id,
+                        "Failed to sign the identity binding VP for the peer gateway; the request is not sent error={}",
+                        e
+                    );
+                    admitted.release();
+                    connection_guard
+                        .decrement()
+                        .await;
+                    return Err(refuse_without_target_presentation(&e, &fabric_send_facts, channel_name));
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     match inbound_payment
         .charge(
             &state,
@@ -14036,57 +14178,6 @@ async fn handle_fabric_request_inner(
             return Ok(answer.into_response());
         }
     }
-    // ── Create the identity binding VP the request carries to the peer ─────
-    // Signed only for an admitted request, so a refused or replayed one costs
-    // no signature.
-    let fabric_binding_vp_jwt = if carries && let Some(ref result) = identity_result {
-        let selector = state
-            .identity_selector
-            .as_ref();
-        if let Some(selector) = selector {
-            let vc_issuer = selector.get_vc_issuer();
-            let chained_credentials = identity_binding
-                .as_ref()
-                .map(|b| b.inbound_credentials.clone())
-                .unwrap_or_default();
-            let chain_len = chained_credentials.len();
-            let fabric_vp = match crate::identity::VpDomain::did(&remote_gateway_did) {
-                Some(peer) => {
-                    vc_issuer
-                        .create_agent_identity_presentation_chained(
-                            &result.did,
-                            &result.identity_fields,
-                            fabric_workload_binding,
-                            None,
-                            Some(peer.as_str()),
-                            chained_credentials,
-                            &state.key_scope(),
-                        )
-                        .await
-                }
-                None => Err(anyhow::anyhow!("the peer's Connection Point address {remote_gateway_did} is not a DID")),
-            };
-            match fabric_vp {
-                Ok(vp_jwt) => {
-                    channel_info!(
-                        config_id,
-                        "Created identity binding VP for fabric forwarding did={} chained_vcs={}",
-                        result.did,
-                        chain_len
-                    );
-                    Some(vp_jwt)
-                }
-                Err(e) => {
-                    channel_warn!(config_id, "Failed to create identity binding VP for fabric forwarding error={}", e);
-                    None
-                }
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    };
 
     if carries
         && state
@@ -18669,6 +18760,45 @@ impl TargetPresentation<'_> {
             _ => body,
         };
         Ok((vp_jwt, body))
+    }
+}
+
+/// The answer to a request whose Target should get an identity presentation its
+/// trust agent could not sign, or that could not be put in its body. The request
+/// is never sent without it: `503` (`identity_did_failed`) when the trust agent
+/// could not be used, which is worth retrying, and `500` otherwise. A DID the
+/// gateway holds no key for, such as a static one, is not refused here: no
+/// presentation can be made for it, and the request goes without one. The refusal is recorded at the forward
+/// stage; the body names no cause, which stays in the log.
+pub(crate) fn refuse_without_target_presentation(
+    error: &anyhow::Error,
+    facts: &crate::audit::request_events::RequestFacts<'_>,
+    channel: &str,
+) -> Response {
+    let status = target_presentation_failure_status(error);
+    crate::audit::request_events::request_rejected(
+        facts,
+        crate::audit::request_events::RejectionStage::Forward,
+        crate::audit::request_events::RejectionReason::IdentityPresentationUnavailable,
+        status.as_u16(),
+        None,
+    );
+    crate::a2a::create_identity_error_response(
+        status,
+        crate::a2a::ERR_IDENTITY_DID_FAILED,
+        "target_presentation",
+        channel,
+        "The request was not sent without the identity presentation its Target needs",
+    )
+}
+
+/// `503` when a trust agent could not be used for the presentation, `500` for
+/// any other failure.
+fn target_presentation_failure_status(error: &anyhow::Error) -> StatusCode {
+    if names_a_trust_agent_failure(error) {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
     }
 }
 
@@ -26210,13 +26340,14 @@ allow if {
         }
 
         #[tokio::test]
-        async fn issuance_error_resolves_no_identity() {
+        async fn issuance_error_refuses_the_request() {
             let (issuer, _dir) = test_vc_issuer_with(Arc::new(FailingIdentityStore)).await;
             let state = state_with(inbound_from_api_key("pak-issuer-error"), Some(issuer));
 
             let result = resolve(&state, Some(&provider_key("atgk_pak_issuer_error")), false).await;
 
-            assert!(matches!(result, Ok(None)));
+            let refused = result.expect_err("a DID the gateway cannot issue refuses the request");
+            assert_eq!(refused.status(), axum::http::StatusCode::BAD_GATEWAY);
             assert_eq!(resolve_count("pak-issuer-error", "vc_issuer_error"), 1);
         }
 
@@ -30750,6 +30881,146 @@ mod fabric_send_tests {
         assert_eq!(retrying.bodies().len(), 1, "the retry is signed after the backoff");
     }
 
+    /// The forward-stage refusals among `events`.
+    fn forward_refusals(
+        events: &[crate::delegation_vault::audit::DelegationAuditEvent]
+    ) -> Vec<(crate::audit::events::RejectionReason, Option<u16>)> {
+        events
+            .iter()
+            .filter_map(|event| match &event.event {
+                crate::delegation_vault::audit::DelegationAuditAction::RequestRejected {
+                    stage: crate::audit::events::RejectionStage::Forward,
+                    reason,
+                    http_status,
+                    ..
+                } => Some((*reason, *http_status)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Whether `events` record a presentation as injected.
+    fn records_an_injected_presentation(events: &[crate::delegation_vault::audit::DelegationAuditEvent]) -> bool {
+        events
+            .iter()
+            .any(|event| matches!(event.event, crate::delegation_vault::audit::DelegationAuditAction::VpInjected))
+    }
+
+    /// A request whose presentation for the Target cannot be signed, because
+    /// the surface's trust agent cannot be used, is refused with `503` and never
+    /// sent without it, and the refusal is recorded.
+    #[test]
+    fn a_request_whose_presentation_cannot_be_signed_is_refused_and_not_sent() {
+        run_on_large_stack(request_whose_presentation_cannot_be_signed_is_refused_and_not_sent());
+    }
+
+    async fn request_whose_presentation_cannot_be_signed_is_refused_and_not_sent() {
+        let retrying = RetryingTarget::new(target_answered_after_a_retry(), true).await;
+        let issuer = retrying
+            .peer
+            .state
+            .vc_issuer
+            .clone()
+            .unwrap();
+        issuer
+            .set_di_vp_issuer(Arc::new(UnreachableVpIssuer))
+            .await;
+
+        let (status, events) = crate::audit::producer::capture(retrying.send()).await;
+
+        assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert!(retrying.bodies().is_empty(), "the request is not sent without its presentation");
+        assert_eq!(
+            forward_refusals(&events),
+            vec![(crate::audit::events::RejectionReason::IdentityPresentationUnavailable, Some(503))]
+        );
+        assert!(!records_an_injected_presentation(&events));
+    }
+
+    /// A caller whose identity credential the surface's trust agent cannot
+    /// issue is answered `503`, worth retrying, and its request is not sent.
+    #[test]
+    fn a_caller_whose_identity_the_surfaces_trust_agent_cannot_issue_is_answered_503() {
+        run_on_large_stack(caller_whose_identity_the_surfaces_trust_agent_cannot_issue_is_answered_503());
+    }
+
+    async fn caller_whose_identity_the_surfaces_trust_agent_cannot_issue_is_answered_503() {
+        let retrying = RetryingTarget::new(target_answered_after_a_retry(), true).await;
+        let issuer = retrying
+            .peer
+            .state
+            .vc_issuer
+            .clone()
+            .unwrap();
+        crate::identity::test_helpers::map_surface_to_unusable_trust_agent(
+            &issuer,
+            retrying
+                .issuer_dir
+                .as_ref()
+                .unwrap()
+                .path(),
+            "retrying-a2a",
+        )
+        .await;
+
+        assert_eq!(retrying.send().await, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert!(retrying.bodies().is_empty(), "the request is not sent");
+    }
+
+    /// An MCP request whose presentation for the Target cannot be signed is
+    /// refused the same way.
+    #[test]
+    fn an_mcp_request_whose_presentation_cannot_be_signed_is_refused_and_not_sent() {
+        run_on_large_stack(mcp_request_whose_presentation_cannot_be_signed_is_refused_and_not_sent());
+    }
+
+    async fn mcp_request_whose_presentation_cannot_be_signed_is_refused_and_not_sent() {
+        let retrying = RetryingTarget::mcp(target_answered_after_a_retry()).await;
+        let issuer = retrying
+            .peer
+            .state
+            .vc_issuer
+            .clone()
+            .unwrap();
+        issuer
+            .set_di_vp_issuer(Arc::new(UnreachableVpIssuer))
+            .await;
+        let request = json!({"jsonrpc": "2.0", "id": "m-1", "method": "tools/list", "params": {"_meta": {
+            "agentIdentity": {"cloudProvider": "local", "model": "gpt-4"}
+        }}});
+
+        let (status, events) = crate::audit::producer::capture(retrying.send_mcp(&request)).await;
+
+        assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert!(retrying.bodies().is_empty(), "the request is not sent without its presentation");
+        assert_eq!(
+            forward_refusals(&events),
+            vec![(crate::audit::events::RejectionReason::IdentityPresentationUnavailable, Some(503))]
+        );
+        assert!(!records_an_injected_presentation(&events));
+    }
+
+    /// The status of a request refused for want of its presentation: `503`
+    /// when a trust agent could not be used, `500` for anything else.
+    #[test]
+    fn a_presentation_refusal_is_503_only_for_a_trust_agent_failure() {
+        let unreachable = anyhow::Error::new(crate::vta::VtaError::Transport("connection refused".to_string()))
+            .context("signing the presentation");
+        assert_eq!(
+            super::target_presentation_failure_status(&unreachable),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            super::target_presentation_failure_status(&anyhow::anyhow!("the body is not JSON")),
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(super::did_issuance_failure_status(&unreachable), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            super::did_issuance_failure_status(&anyhow::anyhow!("identity store unavailable")),
+            axum::http::StatusCode::BAD_GATEWAY
+        );
+    }
+
     /// Asserts the Target received `expected` requests, each carrying its own
     /// newly signed presentation naming the Target's origin, in the body the
     /// first attempt carried.
@@ -31090,6 +31361,19 @@ mod fabric_send_tests {
         }
     }
 
+    /// A presentation signer whose trust agent cannot be reached.
+    struct UnreachableVpIssuer;
+
+    #[async_trait::async_trait]
+    impl crate::identity::ssi::vp_issuer::VpIssuer for UnreachableVpIssuer {
+        async fn issue<'a>(
+            &self,
+            _payload: crate::identity::ssi::vp_issuer::VpIssuerPayload<'a>,
+        ) -> anyhow::Result<serde_json::Value> {
+            Err(crate::vta::VtaError::Transport("connection refused".to_string()).into())
+        }
+    }
+
     /// A replayed presentation is refused before anything is signed for the
     /// Target, while its first use signs one.
     #[test]
@@ -31329,6 +31613,36 @@ mod fabric_send_tests {
             "{}",
             forwarded[0]
         );
+    }
+
+    /// A request whose presentation for the peer cannot be signed is refused
+    /// with `503` and never sent over the Fabric, and the refusal is recorded.
+    #[tokio::test]
+    async fn a_fabric_request_whose_presentation_cannot_be_signed_is_refused_and_not_sent() {
+        let (vc_issuer, issuer_dir) = crate::identity::test_helpers::test_vc_issuer().await;
+        let vc_issuer = Arc::new(vc_issuer);
+        let (vc_issuer, _issuer_dir) = (vc_issuer, issuer_dir);
+        vc_issuer
+            .set_di_vp_issuer(Arc::new(UnreachableVpIssuer))
+            .await;
+        let peer = identity_injecting_peer(vc_issuer).await;
+
+        let (sent, events) = send_over_fabric(&peer, &identified_message(), None).await;
+
+        let refused = sent.expect_err("the request is refused");
+        assert_eq!(refused.status(), axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            peer.forwards
+                .lock()
+                .unwrap()
+                .is_empty(),
+            "nothing is sent to the peer"
+        );
+        assert_eq!(
+            forward_refusals(&events),
+            vec![(crate::audit::events::RejectionReason::IdentityPresentationUnavailable, Some(503))]
+        );
+        assert!(!records_an_injected_presentation(&events));
     }
 
     /// A Fabric peer speaking MCP whose surface reads the caller's agent

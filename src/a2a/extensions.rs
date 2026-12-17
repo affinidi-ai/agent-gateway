@@ -287,7 +287,10 @@ pub async fn inject_identity_credential_extension(
             scope,
         )
         .await
-        .map_err(|e| anyhow::anyhow!("Failed to create identity presentation: {}", e))?;
+        .map_err(|e| {
+            let context = format!("Failed to create identity presentation: {e}");
+            e.context(context)
+        })?;
 
     info!(channel = channel_name, did = agent_did, "Created identity credential VP for forwarding");
 
@@ -487,7 +490,10 @@ pub async fn inject_identity_credential_into_response(
             scope,
         )
         .await
-        .map_err(|e| anyhow::anyhow!("Failed to create identity presentation: {}", e))?;
+        .map_err(|e| {
+            let context = format!("Failed to create identity presentation: {e}");
+            e.context(context)
+        })?;
 
     info!(channel = channel_name, did = agent_did, "Created identity credential VP for outbound response");
 
@@ -903,7 +909,10 @@ pub async fn inject_vp_into_a2a_response(
             scope,
         )
         .await
-        .map_err(|e| anyhow::anyhow!("Failed to create identity presentation: {}", e))?;
+        .map_err(|e| {
+            let context = format!("Failed to create identity presentation: {e}");
+            e.context(context)
+        })?;
     info!(
         channel = channel_name,
         did = agent_did,

@@ -805,10 +805,11 @@ impl VCIssuer {
                         error = %e.log_detail(),
                         "the signing key this surface maps could not be resolved; refusing to sign with another",
                     );
-                    return Err(anyhow::anyhow!(
+                    let context = format!(
                         "the trust agent key this surface signs with is not available ({e}); \
                          it is not replaced by the appliance key"
-                    ));
+                    );
+                    return Err(anyhow::Error::new(e).context(context));
                 }
                 warn!(
                     target: "vta_audit",
@@ -3054,10 +3055,11 @@ impl VCIssuer {
             // through to whatever the appliance signs with.
             crate::vta::key_directory::ScopedDiIssuer::Local => Arc::clone(&self.vc_issuer),
             crate::vta::key_directory::ScopedDiIssuer::Unavailable(reason) => {
-                anyhow::bail!(
+                let context = format!(
                     "the trust agent that issues this surface's credentials is not available ({reason}); \
                      it is not replaced by another issuer"
-                )
+                );
+                return Err(anyhow::Error::new(crate::vta::VtaError::Config(reason.to_string())).context(context));
             }
             crate::vta::key_directory::ScopedDiIssuer::Inherit => match self
                 .di_vc_issuer

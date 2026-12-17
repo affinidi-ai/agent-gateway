@@ -81,6 +81,13 @@ pub enum RejectionReason {
     TargetAuthFailed,
     /// The Target's response failed `target.response_auth`, so nothing used it.
     TargetResponseAuthFailed,
+    /// The caller's configured identity (from its API key, client certificate,
+    /// a static credential or a JWT claim) could not be resolved, so the request
+    /// was refused before policy.
+    CallerIdentityUnresolved,
+    /// The identity presentation the request's Target or peer gateway should
+    /// get could not be signed or put in the request, so it was not sent.
+    IdentityPresentationUnavailable,
 }
 
 /// What `target.auth.fallback` did with a request whose Target credential was not sent.

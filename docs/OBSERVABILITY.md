@@ -1027,6 +1027,10 @@ Reasons are fixed codes; no record carries a credential, token or validator mess
     `mcp_admission` (MCP transport rules: Origin, header size, mirrored method or protocol
     headers, HTTP method, per-request capabilities, `_meta`), `extension_rejected` (request
     extension rules, and an inbound identity that is missing or invalid),
+    `caller_identity_unresolved` (the caller's configured identity, from its API key, client
+    certificate, a static credential or a JWT claim, could not be resolved: `503` when its trust
+    agent cannot be used, `502` for another issuer failure, `500` for a misconfigured surface;
+    on the direct path and on Fabric send),
     `consent_identity_required` (credential delegation for an anonymous caller, and on Fabric
     receive for a request whose caller the receiving surface did not verify),
     `access_point_not_ready` (a closed Access Point without source authentication, logged with
@@ -1050,6 +1054,10 @@ Reasons are fixed codes; no record carries a credential, token or validator mess
     and answers the agent `403` with that reason (see
     [`CREDENTIAL_DELEGATION.md`](CREDENTIAL_DELEGATION.md#the-caller-on-a-transit-point)).
   - `forward`: `ssrf_blocked` (egress policy refuses the target address),
+    `identity_presentation_unavailable` (the identity presentation the Target or the peer
+    gateway should get could not be signed by its trust agent, `503`, or could not be put in the
+    request body, `500`, so the request was not sent; on the direct path and on Fabric send,
+    before any payment is taken),
     `fabric_chain_too_long` (`508`) from a Transit Point to a `fabric://` target whose call would
     pass 8 Fabric crossings, recorded against its surface with the call's trace id, and on Fabric
     receive `transit_token_unavailable` (the peer is answered `503`): the managed agent should

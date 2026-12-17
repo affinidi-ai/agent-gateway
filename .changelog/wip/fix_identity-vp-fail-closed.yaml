@@ -1,0 +1,30 @@
+branch: fix/identity-vp-fail-closed
+changes:
+  added: []
+  changed: []
+  fixed:
+    - timestamp: '2026-12-17T09:00:00Z'
+      title: Answer 503 when a trust agent cannot be used for a caller's identity
+      description: >-
+        A caller whose identity the trust agent could not sign was answered 422 on the inbound
+        identity check, or 502 for a JWT claim identity, because the trust agent's error was lost
+        on the way. Both are now 503, which says the failure is worth retrying, as the trust agent
+        signing documentation already promised; a payload the identity schema refuses is still 422.
+  removed: []
+  security:
+    - timestamp: '2026-12-17T09:00:00Z'
+      title: ⭐ Never send a request without the identity presentation its surface adds
+      description: >-
+        When the trust agent a surface signs through could not be used (unreachable, a grant
+        without the signing capabilities, a context with no DID, a revoked or missing connection,
+        or a used-up quota), the gateway logged a warning and forwarded the request to the Target
+        or the peer gateway without the caller's identity presentation, and wrote no refusal.
+        A caller whose DID comes from its API key, client certificate or a static credential was
+        forwarded with no identity at all. Such requests are now refused before they are sent:
+        503 with "Caller identity could not be resolved" when the caller's DID cannot be issued,
+        recorded as request_rejected with reason caller_identity_unresolved, and 503
+        identity_did_failed when the presentation for the Target cannot be signed, recorded with
+        reason identity_presentation_unavailable, before any payment is taken. A presentation that
+        cannot be put in the request body is refused on every protocol, not only MCP. A caller DID
+        the gateway holds no key for, such as a static one, is still sent without a presentation.
+  breaking: []

@@ -206,6 +206,23 @@ async fn surface_signs_through_the_trust_agent(world: &mut SurfaceWorld) {
     assert_eq!(saved.status, 200, "saving the surface signing through the trust agent: {}", saved.body);
 }
 
+#[given("the surface presents the caller's identity to its Target")]
+async fn surface_presents_the_callers_identity(world: &mut SurfaceWorld) {
+    let name = world
+        .surface_config
+        .surface_name
+        .clone()
+        .unwrap_or_default();
+    let id = crate::steps::given::tracked_surface_id(world, &name);
+    let path = format!("/v1/surfaces/{id}");
+    let stored = send(world, Method::GET, &path, None).await;
+    assert_eq!(stored.status, 200, "reading the surface: {}", stored.body);
+    let mut surface = stored.body;
+    surface["target"]["identity_injection"] = json!({ "inject_vp": true });
+    let saved = send(world, Method::PUT, &path, Some(&surface)).await;
+    assert_eq!(saved.status, 200, "saving the surface with identity injection: {}", saved.body);
+}
+
 #[given("that trust agent is a release older than the gateway supports")]
 async fn trust_agent_is_an_older_release(world: &mut SurfaceWorld) {
     agent(world).become_older_release();
@@ -214,6 +231,11 @@ async fn trust_agent_is_an_older_release(world: &mut SurfaceWorld) {
 #[given("that trust agent is a released trust agent that serves keys/list 0.2 and keys/show 0.1")]
 async fn trust_agent_is_a_released_trust_agent(world: &mut SurfaceWorld) {
     agent(world).become_released_trust_agent();
+}
+
+#[given("the trust agent no longer grants the gateway signing")]
+async fn trust_agent_no_longer_grants_signing(world: &mut SurfaceWorld) {
+    agent(world).withdraw_grant();
 }
 
 #[given("the trust agent can no longer be reached")]
@@ -364,6 +386,21 @@ async fn mcp_server_received_credential_issued_by_the_context(
     server_name: String,
 ) {
     let credential = forwarded_credential(world, &server_name);
+    assert_issued_by_the_trust_agent_context(world, &credential);
+}
+
+#[then(expr = "managed agent {string} received a presentation whose credential the trust agent context issued")]
+async fn managed_agent_received_credential_issued_by_the_context(
+    world: &mut SurfaceWorld,
+    agent_name: String,
+) {
+    let request = crate::steps::then::get_observed_request_for_actor(
+        world,
+        &agent_name,
+        crate::bdd_support::actors::TargetActorKind::ManagedAgent,
+    );
+    let binding = crate::steps::then::get_a2a_binding_extension(request, &format!("managed agent '{agent_name}'"));
+    let credential = first_credential(&binding["verifiablePresentation"]);
     assert_issued_by_the_trust_agent_context(world, &credential);
 }
 
