@@ -37,6 +37,62 @@ pub const PUBLISHED_CONTEXTS: [(&str, &str); 3] = [
 const VERIFY_ONLY_CONTEXTS: [(&str, &str); 2] =
     [(CTX_AGENT_IDENTITY_V1_URL, CTX_AGENT_IDENTITY_V1), (CTX_DELEGATION_V1_URL, CTX_DELEGATION_V1)];
 
+/// What a term a context defines does to the value under it, for finding the contexts JSON-LD
+/// processes: the value is a JSON literal, which JSON-LD keeps as data and does not expand, or it is
+/// read under the terms of the term's own scoped context.
+#[derive(Debug, Clone)]
+pub(crate) enum TermValue {
+    JsonLiteral,
+    Scoped(JsonLiteralTerms),
+}
+
+/// The terms of a context whose values are JSON literals, directly or inside a term's scoped
+/// context.
+pub(crate) type JsonLiteralTerms = HashMap<String, TermValue>;
+
+fn json_literal_terms_of(context: &serde_json::Map<String, serde_json::Value>) -> JsonLiteralTerms {
+    context
+        .iter()
+        .filter_map(|(term, definition)| {
+            let definition = definition.as_object()?;
+            if definition
+                .get("@type")
+                .and_then(serde_json::Value::as_str)
+                == Some("@json")
+            {
+                return Some((term.clone(), TermValue::JsonLiteral));
+            }
+            let scoped = json_literal_terms_of(
+                definition
+                    .get("@context")?
+                    .as_object()?,
+            );
+            (!scoped.is_empty()).then(|| (term.clone(), TermValue::Scoped(scoped)))
+        })
+        .collect()
+}
+
+/// The JSON literal terms of the built-in context published at `url`, or `None` for a context the
+/// gateway does not carry.
+pub(crate) fn json_literal_terms(url: &str) -> Option<&'static JsonLiteralTerms> {
+    static TERMS: std::sync::LazyLock<HashMap<&'static str, JsonLiteralTerms>> = std::sync::LazyLock::new(|| {
+        PUBLISHED_CONTEXTS
+            .iter()
+            .chain(VERIFY_ONLY_CONTEXTS.iter())
+            .map(|(url, document)| {
+                let document: serde_json::Value = serde_json::from_str(document).expect("a built-in context is JSON");
+                let terms = document
+                    .get("@context")
+                    .and_then(serde_json::Value::as_object)
+                    .map(json_literal_terms_of)
+                    .unwrap_or_default();
+                (*url, terms)
+            })
+            .collect()
+    });
+    TERMS.get(url)
+}
+
 /// Contexts are built in and never fetched, so signing and verifying do not depend on the
 /// network. `_required_contexts` is unused.
 pub async fn create_signature_environment(

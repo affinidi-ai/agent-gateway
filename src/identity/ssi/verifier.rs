@@ -547,24 +547,59 @@ fn ensure_contexts_are_named(
     Ok(())
 }
 
-/// Whether every `@context` in `json`, at any depth, is a URL or a list of URLs.
+/// Whether every `@context` JSON-LD processes in `json` is a URL or a list of URLs. A value under a
+/// term that a context `json` names declares a JSON literal (`"@type": "@json"`) is data JSON-LD does
+/// not expand, so an `@context` key inside it is not one.
 fn names_its_contexts_only(json: &Value) -> bool {
+    names_contexts_only_under(json, &super::context::JsonLiteralTerms::new())
+}
+
+fn names_contexts_only_under(
+    json: &Value,
+    literal_terms: &super::context::JsonLiteralTerms,
+) -> bool {
+    use super::context::TermValue;
     match json {
-        Value::Object(object) => object
-            .iter()
-            .all(|(key, value)| match key.as_str() {
-                "@context" => match value {
-                    Value::String(_) => true,
-                    Value::Array(contexts) => contexts
+        Value::Object(object) => {
+            let mut active = std::borrow::Cow::Borrowed(literal_terms);
+            if let Some(contexts) = object.get("@context") {
+                let urls = match contexts {
+                    Value::String(url) => vec![url.as_str()],
+                    Value::Array(contexts) => match contexts
                         .iter()
-                        .all(Value::is_string),
-                    _ => false,
-                },
-                _ => names_its_contexts_only(value),
-            }),
+                        .map(Value::as_str)
+                        .collect::<Option<Vec<_>>>()
+                    {
+                        Some(urls) => urls,
+                        None => return false,
+                    },
+                    _ => return false,
+                };
+                for terms in urls
+                    .into_iter()
+                    .filter_map(super::context::json_literal_terms)
+                {
+                    active
+                        .to_mut()
+                        .extend(terms.clone());
+                }
+            }
+            object
+                .iter()
+                .filter(|(key, _)| key.as_str() != "@context")
+                .all(|(key, value)| match active.get(key) {
+                    Some(TermValue::JsonLiteral) => true,
+                    Some(TermValue::Scoped(scoped)) => {
+                        let mut inner = active.clone().into_owned();
+                        inner.extend(scoped.clone());
+                        names_contexts_only_under(value, &inner)
+                    }
+                    None => names_contexts_only_under(value, &active),
+                })
+        }
         Value::Array(values) => values
             .iter()
-            .all(names_its_contexts_only),
+            .all(|value| names_contexts_only_under(value, literal_terms)),
         _ => true,
     }
 }
@@ -2814,6 +2849,70 @@ mod tests {
             .expect("four proofs hash 200 KB four times, more than the budget allows");
 
         assert!(refusal.contains("more work to canonicalise than the gateway allows"), "{refusal}");
+    }
+
+    #[tokio::test]
+    async fn verifies_json_data_that_holds_a_context_key() {
+        let f = fixture().await;
+        let signer = Arc::new(LocalVcSigner::new(f.issuer_config.clone()));
+        let mut binding = sample_workload_binding();
+        binding["caller"]["fields"]["claims"] = json!({ "@context": { "source": "https://idp.example.test" } });
+        binding["intent"] = json!({ "@context": "https://intent.example.test", "action": "buy" });
+        let vc = LocalVcIssuer::new(f.issuer_config.clone(), signer)
+            .with_contexts(crate::identity::ssi::vc_issuer::CredentialContexts::Published)
+            .issue(IssueVcPayload::AgentIdentity(AgentIdentity {
+                did: Cow::Borrowed(&f.holder_did),
+                identity_fields: Cow::Owned(HashMap::from([(
+                    "profile".to_string(),
+                    json!({ "@context": { "name": "https://schema.example.test/name" } }),
+                )])),
+                workload_binding: Some(binding),
+                display_name: None,
+            }))
+            .await
+            .expect("issuance succeeds");
+        let vp = present(&f.holder_key, &f.holder_did, vec![vc]).await;
+
+        verify(&f, &vp)
+            .await
+            .expect("a context key inside JSON data is data, not a context");
+    }
+
+    #[test]
+    fn a_context_under_a_json_term_counts_only_where_a_named_context_declares_the_term() {
+        let inline = json!({ "@context": { "term": "https://vocab.example/term" } });
+        let named = |context: &str, body: Value| {
+            let mut document = json!({ "@context": ["https://www.w3.org/ns/credentials/v2", context] });
+            document
+                .as_object_mut()
+                .unwrap()
+                .extend(
+                    body.as_object()
+                        .unwrap()
+                        .clone(),
+                );
+            document
+        };
+        let identity = crate::identity::ssi::context::CTX_AGENT_IDENTITY_URL;
+        let workload = crate::identity::ssi::context::CTX_WORKLOAD_ATTESTATION_URL;
+
+        assert!(names_its_contexts_only(&named(identity, json!({ "identityFields": inline }))));
+        assert!(names_its_contexts_only(&named(
+            workload,
+            json!({ "workloadBinding": { "caller": { "fields": inline } } })
+        )));
+        assert!(
+            !names_its_contexts_only(&named(workload, json!({ "identityFields": inline }))),
+            "no named context makes it data"
+        );
+        assert!(
+            !names_its_contexts_only(&named(workload, json!({ "fields": inline }))),
+            "fields is data only inside a caller"
+        );
+        assert!(
+            !names_its_contexts_only(&named(identity, json!({ "ai:identityFields": inline }))),
+            "only the term itself is data"
+        );
     }
 
     #[tokio::test]

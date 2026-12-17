@@ -1822,7 +1822,9 @@ proofs, which for a presentation holds its credentials, once for each proof `ssi
 proof's configuration on its own. Every graph of the presentation and its credentials is counted
 before any DID is resolved or signature checked. A document `ssi` canonicalises must name each
 JSON-LD context it uses by its URL; one that defines a context of its own, at any depth, is refused
-before it is expanded.
+before it is expanded. A value under a term the gateway's own contexts declare a JSON literal
+(`"@type": "@json"`, such as `identityFields` or a workload binding's caller `fields`) is data that
+is signed as written, so an `@context` key inside it is not a context and is accepted.
 Canonicalisation tells apart blank nodes that look alike by trying the orderings of their relations,
 so its work grows with the factorial of how many there are, and its work also grows with the size
 of what it hashes. A step is one statement or 64 bytes hashed. One presentation,

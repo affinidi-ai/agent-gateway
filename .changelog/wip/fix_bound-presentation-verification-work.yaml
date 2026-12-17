@@ -66,7 +66,9 @@ changes:
         expand into hundreds of megabytes of statements before any signature
         was checked. Such a document must now name each context it uses by its
         URL; one that defines a context itself, at any depth, is refused
-        before it is expanded, like a bad signature.
+        before it is expanded, like a bad signature. An `@context` key inside
+        a value the gateway's own contexts declare a JSON literal, such as
+        identity fields, is data and is still accepted.
     - timestamp: '2026-12-16T16:10:00Z'
       title: Count every graph's canonicalisation before checking any signature
       description: >-
