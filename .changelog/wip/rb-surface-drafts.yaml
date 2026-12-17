@@ -12,8 +12,8 @@ changes:
         draft from its first change until it is created, and its address continues it after a
         reload. The editor no longer shows the browser's Leave site? dialog or the Undo toast,
         unless the changes are not kept, because the browser refuses the draft or another tab of
-        the same browser replaced it: then closing the tab, Back and the sidebar ask first. A
-        header above the canvas shows the surface
+        the same browser replaced it: then the header says Lost if you leave, and closing the
+        tab, Back and the sidebar ask first. A header above the canvas shows the surface
         name with its saved state (Ready, Draft or Disabled), how many changes are unsaved, that
         they are kept in this browser only, Discard changes, and Save and apply, which replaces
         the Save and Create icons in the sidebar. While a banner about the draft shows, its own

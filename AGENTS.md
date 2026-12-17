@@ -202,8 +202,9 @@ _Surface Builder_ in [`www/default/AGENTS.md`](www/default/AGENTS.md#surface-bui
 The surface editor keeps unsaved changes as a draft in this browser, per signed-in user, until
 **Save and apply** or **Discard changes**; the gateway serves the last saved version meanwhile.
 The editor header and the Surfaces list's Status column show the saved state (Ready, Draft or
-Disabled) with the count of unsaved changes, the list shows each never-saved surface as a Draft
-row, and Sign Out first warns how many drafts it deletes. See
+Disabled) with the count of unsaved changes, the header says "Lost if you leave" while the changes
+are kept nowhere, the list shows each never-saved surface as a Draft row, and Sign Out first warns
+how many drafts it deletes. See
 _Drafts_ in [`www/default/AGENTS.md`](www/default/AGENTS.md#drafts).
 
 The Surface Builder's inbound Identity **From API Key** shows no key picker, since each caller is

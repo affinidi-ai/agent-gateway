@@ -1193,6 +1193,7 @@ describe('SurfaceDetailPage drafts', () => {
     await waitFor(() => expect(leavePrompted()).toBe(true));
     expect(screen.queryByTestId('surface-draft-banner')).toBeNull();
     expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByTestId('surface-editor-lost')).toHaveTextContent(/^Lost if you leave$/);
   });
 
   it('asks before Back when the browser refuses the draft, and leaves only on Discard', async () => {
@@ -1288,6 +1289,7 @@ describe('SurfaceDetailPage drafts', () => {
     fireEvent.click(screen.getByText('Clear the Target authentication secret'));
 
     await waitFor(() => expect(screen.queryByTestId('surface-editor-kept')).toBeNull());
+    expect(screen.getByTestId('surface-editor-lost')).toHaveTextContent(/^Lost if you leave$/);
     expect(leavePrompted()).toBe(true);
     fireEvent.click(screen.getByTitle('Back to surfaces'));
     expect(await screen.findByTestId('surface-draft-discard-confirm')).toBeInTheDocument();
@@ -1305,6 +1307,7 @@ describe('SurfaceDetailPage drafts', () => {
 
     await waitFor(() => expect(keptTargetAuth()).toBeUndefined());
     expect(screen.getByTestId('surface-editor-kept')).toBeInTheDocument();
+    expect(screen.queryByTestId('surface-editor-lost')).toBeNull();
     expect(leavePrompted()).toBe(false);
   });
 
@@ -1374,6 +1377,7 @@ describe('SurfaceDetailPage drafts', () => {
 
       expect(leavePrompted()).toBe(true);
       expect(screen.queryByTestId('surface-editor-kept')).toBeNull();
+      expect(screen.getByTestId('surface-editor-lost')).toHaveTextContent(/^Lost if you leave$/);
       let allowed = true;
       act(() => {
         allowed = runNavGuard({ to: '/secrets', anchor: document.body });
@@ -1398,6 +1402,7 @@ describe('SurfaceDetailPage drafts', () => {
 
       expect(leavePrompted()).toBe(false);
       expect(screen.getByTestId('surface-editor-kept')).toBeInTheDocument();
+      expect(screen.queryByTestId('surface-editor-lost')).toBeNull();
     });
 
     it('leaves the draft another tab wrote when its own changes are undone', async () => {
@@ -1428,6 +1433,7 @@ describe('SurfaceDetailPage drafts', () => {
       await waitFor(() => expect(readDraft('user-1', 's1')).not.toBeNull());
       expect(leavePrompted()).toBe(false);
       expect(screen.getByTestId('surface-editor-kept')).toBeInTheDocument();
+      expect(screen.queryByTestId('surface-editor-lost')).toBeNull();
     });
   });
 
@@ -1616,6 +1622,7 @@ describe('SurfaceDetailPage drafts', () => {
       expect(screen.getByTestId('surface-save-button')).toHaveTextContent('Save and apply');
       expect(screen.queryByTestId('surface-editor-change-count')).toBeNull();
       expect(screen.queryByTestId('surface-editor-kept')).toBeNull();
+      expect(screen.queryByTestId('surface-editor-lost')).toBeNull();
       expect(screen.queryByTestId('surface-editor-discard-button')).toBeNull();
       expect(screen.getAllByRole('button', { name: /save/i })).toHaveLength(1);
     });
@@ -1631,6 +1638,7 @@ describe('SurfaceDetailPage drafts', () => {
       expect(screen.getByTestId('surface-editor-kept')).toHaveTextContent(
         'Kept in this browser only'
       );
+      expect(screen.queryByTestId('surface-editor-lost')).toBeNull();
       expect(readDraft('user-1', 's1')?.changeCount).toBe(1);
     });
 
@@ -1686,15 +1694,18 @@ describe('SurfaceDetailPage drafts', () => {
       expect(screen.queryByTestId('surface-editor-change-count')).toBeNull();
     });
 
-    it('does not say the changes are kept when no draft can be kept', async () => {
+    it('says the changes are lost if you leave when no draft can be kept', async () => {
       renderDraftPage(null);
+      await header();
+      expect(screen.queryByTestId('surface-editor-lost')).toBeNull();
 
-      fireEvent.click(await screen.findByText('Turn on Public access'));
+      fireEvent.click(screen.getByText('Turn on Public access'));
 
       expect(await screen.findByTestId('surface-editor-change-count')).toHaveTextContent(
         '1 unsaved change'
       );
       expect(screen.queryByTestId('surface-editor-kept')).toBeNull();
+      expect(screen.getByTestId('surface-editor-lost')).toHaveTextContent(/^Lost if you leave$/);
     });
 
     it.each([
@@ -1718,7 +1729,12 @@ describe('SurfaceDetailPage drafts', () => {
       await editAndKeep();
 
       fireEvent.click(screen.getByTestId('surface-editor-discard-button'));
-      fireEvent.click(await screen.findByTestId('surface-draft-discard-confirm-confirm'));
+      const question = await screen.findByTestId('surface-draft-discard-confirm');
+      expect(question).toHaveTextContent('Discard changes?');
+      expect(question).toHaveTextContent(
+        'Your unsaved changes are deleted. The surface stays as it was last saved.'
+      );
+      fireEvent.click(screen.getByTestId('surface-draft-discard-confirm-confirm'));
 
       await waitFor(() =>
         expect(screen.getByTestId('access-point-public')).toHaveTextContent('undefined')

@@ -1890,7 +1890,7 @@ const SurfaceDetailPage: React.FC = () => {
     >
       {surface && savedSince?.kind !== 'deleted' ? (
         <p className="mb-0">
-          Your unsaved changes are deleted, and the surface returns to its last saved version.
+          Your unsaved changes are deleted. The surface stays as it was last saved.
         </p>
       ) : null}
     </ConfirmPopover>
@@ -2037,6 +2037,7 @@ const SurfaceDetailPage: React.FC = () => {
               state={surfaceState(surface)}
               changeCount={changeCount}
               kept={draft.hasDraft && draft.kept}
+              lost={!draft.kept && changeCount > 0}
               busy={saving || deleting}
               onDiscard={changeCount > 0 && !draftBannerShown ? toggleDiscard : undefined}
               save={

@@ -3,6 +3,7 @@ import SurfaceStateBadge from './SurfaceStateBadge';
 import {
   DISCARD_CHANGES,
   KEPT_IN_THIS_BROWSER,
+  LOST_IF_YOU_LEAVE,
   type SurfaceState,
   unsavedChangesText,
 } from './surfaceState';
@@ -19,6 +20,8 @@ export interface SurfaceEditorHeaderProps {
   changeCount: number;
   /** A draft of the surface is kept in this browser. */
   kept: boolean;
+  /** The changes are kept nowhere, so leaving loses them. */
+  lost?: boolean;
   /** Shows Discard changes, which passes its button to anchor the confirmation. */
   onDiscard?: (anchor: HTMLElement) => void;
   /** Shows Save and apply. */
@@ -39,6 +42,7 @@ const SurfaceEditorHeader: React.FC<SurfaceEditorHeaderProps> = ({
   state,
   changeCount,
   kept,
+  lost = false,
   onDiscard,
   save,
   busy,
@@ -54,8 +58,13 @@ const SurfaceEditorHeader: React.FC<SurfaceEditorHeaderProps> = ({
       {changeCount > 0 && (
         <span data-testid="surface-editor-change-count">{unsavedChangesText(changeCount)}</span>
       )}
-      {changeCount > 0 && kept && <span aria-hidden="true">·</span>}
+      {changeCount > 0 && (kept || lost) && <span aria-hidden="true">·</span>}
       {kept && <span data-testid="surface-editor-kept">{KEPT_IN_THIS_BROWSER}</span>}
+      {lost && (
+        <span className="surface-editor-header__lost" data-testid="surface-editor-lost">
+          {LOST_IF_YOU_LEAVE}
+        </span>
+      )}
     </div>
     <div className="surface-editor-header__actions">
       {onDiscard && (

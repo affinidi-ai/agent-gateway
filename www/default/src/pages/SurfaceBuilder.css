@@ -2471,6 +2471,10 @@ body.dark-theme .surface-editor-header {
   white-space: nowrap;
 }
 
+.surface-editor-header__lost {
+  color: var(--warning-text);
+}
+
 .surface-editor-header__actions {
   display: flex;
   gap: 8px;

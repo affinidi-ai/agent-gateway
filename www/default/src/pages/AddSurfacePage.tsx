@@ -953,7 +953,7 @@ const AddSurfacePage: React.FC = () => {
           anchor={discardAnchor}
           testId="add-surface-discard-confirm"
           icon="fa-triangle-exclamation"
-          title="Discard changes?"
+          title="Discard this unsaved surface?"
           confirmLabel={DISCARD_CHANGES}
           confirmVariant="danger"
           onConfirm={handleDiscardDraft}
@@ -1013,6 +1013,7 @@ const AddSurfacePage: React.FC = () => {
             state={surfaceState(null)}
             changeCount={0}
             kept={draft.hasDraft && draft.kept}
+            lost={!draft.kept && hasChanges()}
             busy={saving}
             onDiscard={draft.hasDraft ? anchor => askDiscard(anchor) : undefined}
             save={{

@@ -482,7 +482,7 @@ describe('AddSurfacePage drafts', () => {
     return <output data-testid="url">{`${location.pathname}${location.search}`}</output>;
   }
 
-  const renderDraftPage = (url = '/surfaces/new?protocol=a2a', owner = 'user-1') =>
+  const renderDraftPage = (url = '/surfaces/new?protocol=a2a', owner: string | null = 'user-1') =>
     render(
       <DraftOwnerProvider value={owner}>
         <MemoryRouter initialEntries={[url]}>
@@ -636,6 +636,7 @@ describe('AddSurfacePage drafts', () => {
     await routeSeeded();
     editDescription();
     await waitFor(() => expect(isDirty()).toBe(true));
+    expect(screen.getByTestId('surface-editor-lost')).toHaveTextContent(/^Lost if you leave$/);
 
     fireEvent.click(screen.getByTestId('add-surface-back-button'));
     fireEvent.click(await screen.findByTestId('add-surface-discard-confirm-cancel'));
@@ -660,6 +661,7 @@ describe('AddSurfacePage drafts', () => {
     expect(await screen.findByTestId('add-surface-discard-confirm')).toBeInTheDocument();
     expect(screen.queryByTestId('surfaces-list')).toBeNull();
     expect(screen.queryByTestId('surface-editor-kept')).toBeNull();
+    expect(screen.getByTestId('surface-editor-lost')).toHaveTextContent(/^Lost if you leave$/);
     expect(listDrafts('user-1')).toEqual([]);
   });
 
@@ -805,11 +807,13 @@ describe('AddSurfacePage drafts', () => {
 
     fromAnotherTab(`${key}0`, '{}');
     expect(screen.getByTestId('surface-editor-kept')).toBeInTheDocument();
+    expect(screen.queryByTestId('surface-editor-lost')).toBeNull();
     expect(isDirty()).toBe(false);
 
     fromAnotherTab(key, localStorage.getItem(key));
 
     expect(screen.queryByTestId('surface-editor-kept')).toBeNull();
+    expect(screen.getByTestId('surface-editor-lost')).toHaveTextContent(/^Lost if you leave$/);
     expect(isDirty()).toBe(true);
     fireEvent.click(screen.getByTestId('add-surface-back-button'));
     fireEvent.click(await screen.findByTestId('add-surface-discard-confirm-cancel'));
@@ -818,6 +822,7 @@ describe('AddSurfacePage drafts', () => {
     fireEvent.change(screen.getByLabelText('Description'), { target: { value: 'edited again' } });
 
     expect(await screen.findByTestId('surface-editor-kept')).toBeInTheDocument();
+    expect(screen.queryByTestId('surface-editor-lost')).toBeNull();
     expect(isDirty()).toBe(false);
   });
 
@@ -831,6 +836,7 @@ describe('AddSurfacePage drafts', () => {
       expect(screen.getByTestId('surface-editor-state')).toHaveTextContent('Draft');
       expect(screen.getByTestId('add-surface-create-button')).toHaveTextContent('Save and apply');
       expect(screen.queryByTestId('surface-editor-kept')).toBeNull();
+      expect(screen.queryByTestId('surface-editor-lost')).toBeNull();
       expect(screen.queryByTestId('surface-editor-discard-button')).toBeNull();
     });
 
@@ -843,7 +849,22 @@ describe('AddSurfacePage drafts', () => {
       expect(await screen.findByTestId('surface-editor-kept')).toHaveTextContent(
         'Kept in this browser only'
       );
+      expect(screen.queryByTestId('surface-editor-lost')).toBeNull();
       expect(screen.queryByTestId('surface-editor-change-count')).toBeNull();
+    });
+
+    it('says the changes are lost if you leave when no draft can be kept', async () => {
+      renderDraftPage(undefined, null);
+      await routeSeeded();
+      expect(screen.queryByTestId('surface-editor-lost')).toBeNull();
+
+      editDescription();
+
+      await waitFor(() =>
+        expect(screen.getByTestId('surface-editor-lost')).toHaveTextContent(/^Lost if you leave$/)
+      );
+      expect(screen.queryByTestId('surface-editor-kept')).toBeNull();
+      expect(listDrafts('user-1')).toEqual([]);
     });
 
     it('keeps the draft when Discard changes is cancelled', async () => {
@@ -864,7 +885,12 @@ describe('AddSurfacePage drafts', () => {
       editDescription();
 
       fireEvent.click(await screen.findByTestId('surface-editor-discard-button'));
-      const confirm = await screen.findByTestId('add-surface-discard-confirm-confirm');
+      const question = await screen.findByTestId('add-surface-discard-confirm');
+      expect(question).toHaveAccessibleName('Discard this unsaved surface?');
+      expect(question).toHaveTextContent(
+        /^Discard this unsaved surface\?\s*Cancel\s*Discard changes$/
+      );
+      const confirm = screen.getByTestId('add-surface-discard-confirm-confirm');
       expect(confirm).toHaveTextContent(/^Discard changes$/);
       fireEvent.click(confirm);
 

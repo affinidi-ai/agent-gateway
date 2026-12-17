@@ -183,6 +183,7 @@ test.describe('Surface drafts: a saved surface', () => {
 
         await expect(page.getByTestId('surface-editor-change-count')).toHaveText('1 unsaved change');
         await expect(page.getByTestId('surface-editor-kept')).toHaveText('Kept in this browser only');
+        await expect(page.getByTestId('surface-editor-lost')).toHaveCount(0);
         await expect(page.getByTestId('surface-editor-state')).toHaveText('Ready');
         await expect(
             page.getByTestId('surface-node-access-point').getByTestId('surface-node-change-mark'),
@@ -234,6 +235,9 @@ test.describe('Surface drafts: a saved surface', () => {
         await page.getByTestId('surface-draft-discard-button').click();
         const question = page.getByTestId('surface-draft-discard-confirm');
         await expect(question).toContainText('Discard changes?');
+        await expect(question).toContainText(
+            'Your unsaved changes are deleted. The surface stays as it was last saved.',
+        );
         await expect(page.getByTestId('surface-draft-discard-confirm-cancel')).toBeFocused();
         await page.getByTestId('surface-draft-discard-confirm-cancel').click();
 
@@ -365,7 +369,7 @@ test.describe('Surface drafts: a new surface', () => {
         await startNewSurfaceDraft(page);
 
         await page.getByTestId('surface-editor-discard-button').click();
-        await expect(page.getByTestId('add-surface-discard-confirm')).toContainText('Discard changes?');
+        await expect(page.getByTestId('add-surface-discard-confirm')).toContainText('Discard this unsaved surface?');
         await page.getByTestId('add-surface-discard-confirm-confirm').click();
 
         await expect(page).toHaveURL(/\/surfaces$/);
@@ -440,7 +444,7 @@ test.describe('Surface drafts: closing the tab', () => {
 });
 
 test.describe('Surface drafts: two tabs on one surface', () => {
-    test('a tab whose draft another tab deleted no longer says it is kept, and asks before it closes', async ({
+    test('a tab whose draft another tab deleted says its changes are lost if it leaves, and asks before it closes', async ({
         page,
     }) => {
         await mockSurfaceApi(page);
@@ -455,6 +459,7 @@ test.describe('Surface drafts: two tabs on one surface', () => {
 
         await expect.poll(() => draftKeys(page)).toEqual([]);
         await expect(page.getByTestId('surface-editor-kept')).toHaveCount(0);
+        await expect(page.getByTestId('surface-editor-lost')).toHaveText('Lost if you leave');
         await expect(page.getByTestId('surface-editor-change-count')).toHaveText('1 unsaved change');
         const dialog = page.waitForEvent('dialog');
         await page.close({runBeforeUnload: true});
@@ -465,7 +470,7 @@ test.describe('Surface drafts: two tabs on one surface', () => {
 });
 
 test.describe('Surface drafts: while the browser refuses the draft', () => {
-    test('the header does not say it is kept, and Back asks before leaving', async ({page}) => {
+    test('the header says the changes are lost if you leave, and Back asks before leaving', async ({page}) => {
         await refuseDraftStorage(page);
         await mockSurfaceApi(page);
         await openSurface(page);
@@ -473,6 +478,7 @@ test.describe('Surface drafts: while the browser refuses the draft', () => {
 
         await expect(page.getByTestId('surface-editor-change-count')).toHaveText('1 unsaved change');
         await expect(page.getByTestId('surface-editor-kept')).toHaveCount(0);
+        await expect(page.getByTestId('surface-editor-lost')).toHaveText('Lost if you leave');
 
         await page.getByTestId('surface-back-button').click();
 

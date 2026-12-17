@@ -1122,10 +1122,11 @@ version until the draft is saved.
 - **Tabs.** Tabs of one browser share a surface's draft. The editor listens for the `storage`
   events the browser sends the other tabs (`changesDraft`, which reads only the key): once
   another tab writes or deletes the draft, or clears the storage, this tab's changes count as not
-  kept, so the header drops "Kept in this browser only" and leaving asks as below, until its next
-  change is kept. That write replaces the stored draft, and the other tab learns of it the same
-  way. The edits of two tabs are not merged, and a tab whose changes are undone does not delete a
-  draft another tab wrote. No message says why; its wording waits for the designer.
+  kept, so the header says "Lost if you leave" in place of "Kept in this browser only" and leaving
+  asks as below, until its next change is kept. That write replaces the stored draft, and the
+  other tab learns of it the same way. The edits of two tabs are not merged, and a tab whose
+  changes are undone does not delete a draft another tab wrote. Nothing says which tab changed
+  the draft.
 - **Saved surfaces.** `useSurfaceDraft` (`hooks/useSurfaceDraft.ts`) drives `/surfaces/<id>`:
   - After the surface loads and the page captures its baseline, a draft kept for it is put back
     and shown in `surface-draft-banner`: "You have unsaved changes from [date, time]. They
@@ -1154,7 +1155,9 @@ version until the draft is saved.
     (`surface-draft-discard-confirm`), then delete the draft and read the saved surface again from
     the gateway. The question's confirm button repeats the button pressed (**Discard changes** or
     **Discard my changes**, `DISCARD_CHANGES` and `DISCARD_MY_CHANGES` in `surfaceState.ts`);
-    no button is a plain "Discard". The question's text waits for the designer's wording.
+    no button is a plain "Discard". The question's title is "Discard changes?", and its body,
+    "Your unsaved changes are deleted. The surface stays as it was last saved.", shows unless the
+    surface was deleted since.
   - Back (`surface-back-button`) leaves without a question and keeps the draft. The page shows no
     "Leave site?" dialog and no Undo toast, unless the changes are not kept: the browser refuses
     the draft, nobody is signed in with an id, a credential setting waits for a secret or
@@ -1163,8 +1166,8 @@ version until the draft is saved.
     logo with changes asks the same Discard question (`surface-draft-discard-confirm`, anchored to
     the control pressed), leaving for where it was going only on **Discard changes**, as the
     changes are kept nowhere else. The sidebar asks through `utils/navGuard.ts`, which tells the
-    page's guard where the link goes and which link was clicked (`onLeaveUnkept` on the hook). No
-    banner says so; its wording waits for the designer.
+    page's guard where the link goes and which link was clicked (`onLeaveUnkept` on the hook).
+    Meanwhile the header says "Lost if you leave" (**Editor header** below); no banner shows.
   - The page stays mounted when the route moves to another surface; each surface keeps its own
     draft, looked up after that surface loads.
 - **New surfaces.** `/surfaces/new` uses the same hook with `isNew`:
@@ -1188,9 +1191,9 @@ version until the draft is saved.
     (`putPayloadOnCanvas`), so a draft whose listeners share a path comes back to be corrected.
   - No banner shows on reopening: the banner speaks of a last saved version, which a new surface
     does not have.
-  - **Discard changes** asks first (`add-surface-discard-confirm`, the title "Discard changes?"
-    with no body and the confirm button **Discard changes**; its wording waits for the designer),
-    then deletes the draft and returns to `/surfaces`.
+  - **Discard changes** asks first (`add-surface-discard-confirm`, the title "Discard this unsaved
+    surface?" with no body and the confirm button **Discard changes**; leaving while the changes
+    are not kept asks the same question), then deletes the draft and returns to `/surfaces`.
 - **Editor header.** `SurfaceEditorHeader` fills the shell's `editorHeader` slot, one slim row
   above the banners and the canvas (`surface-editor-header`), so it stays with the sidebar
   collapsed and in fullscreen. It holds the only Save button; the sidebar's Manage section keeps
@@ -1208,7 +1211,11 @@ version until the draft is saved.
     (`surface-editor-kept`) while a draft is kept. A new surface shows only "Kept in this browser
     only" once its draft starts, no count. "Kept in this browser only"
     does not show while the changes are not kept: the browser refuses the draft, nobody is
-    signed in with an id, or a credential setting waits for a secret or provider.
+    signed in with an id, a credential setting waits for a secret or provider, or another tab
+    wrote or deleted the draft since. While there are unsaved changes then, the header says "Lost
+    if you leave" in its place (`surface-editor-lost`, in `--warning-text`, `LOST_IF_YOU_LEAVE` in
+    `surfaceState.ts`), with no tooltip and no reason given; a new surface shows it with no count
+    too.
   - **Discard changes** (`surface-editor-discard-button`) while there is something to discard,
     then **Save and apply** (`surface-save-button` or `add-surface-create-button`, `btn-primary`
     with `fa-save`, a spinner while saving), shown with `surfaces.edit`. Its title is the reason

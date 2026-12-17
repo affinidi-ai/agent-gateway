@@ -20,6 +20,8 @@ export function unsavedChangesText(count: number): string {
 }
 
 export const KEPT_IN_THIS_BROWSER = 'Kept in this browser only';
+/** Shown instead while the changes are kept nowhere, so leaving loses them. */
+export const LOST_IF_YOU_LEAVE = 'Lost if you leave';
 
 /** The buttons that discard a draft; the Discard question's confirm button repeats the one pressed. */
 export const DISCARD_CHANGES = 'Discard changes';
