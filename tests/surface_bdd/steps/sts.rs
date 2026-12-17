@@ -830,13 +830,7 @@ async fn exchange_presentation_with_blank_nodes_told_apart_by_its_proof(
         .expect("the caller must have published its DID")
         .present_own_credential_addressed_to(&receiver)
         .await;
-    presentation["https://vocab.example/nodes"] =
-        crate::bdd_support::presentation_signer::indistinguishable_blank_nodes(count);
-    let proof = match &mut presentation["proof"] {
-        Value::Array(proofs) => &mut proofs[0],
-        proof => proof,
-    };
-    proof["https://vocab.example/tags"] = crate::bdd_support::presentation_signer::blank_node_tags(count);
+    crate::bdd_support::presentation_signer::add_blank_nodes_only_its_proof_tells_apart(&mut presentation, count);
     let sent = std::time::Instant::now();
     exchange_presentation(world, &agent, &presentation, &audience).await;
     world.presentation_answer_time = Some(sent.elapsed());

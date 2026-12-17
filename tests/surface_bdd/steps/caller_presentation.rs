@@ -5,7 +5,7 @@ use crate::bdd_support::actors::TargetActorKind;
 use crate::bdd_support::json_rpc::build_mcp_tool_call_with_meta;
 use crate::bdd_support::mock_server::MockResponse;
 use crate::bdd_support::presentation_signer::{
-    PresentationSigner, ProofTimes, blank_node_tags, indistinguishable_blank_nodes,
+    PresentationSigner, ProofTimes, add_blank_nodes_only_its_proof_tells_apart, indistinguishable_blank_nodes,
 };
 use crate::steps::when::send_json_request_and_record;
 use crate::world::{RequestPolicyFixture, SurfaceWorld};
@@ -578,12 +578,7 @@ async fn caller_sends_presentation_with_blank_nodes_told_apart_by_its_proof(
     let mut presentation = presentation_signer(world)
         .present_own_credential_addressed_to(&receiver)
         .await;
-    presentation["https://vocab.example/nodes"] = indistinguishable_blank_nodes(count);
-    let proof = match &mut presentation["proof"] {
-        Value::Array(proofs) => &mut proofs[0],
-        proof => proof,
-    };
-    proof["https://vocab.example/tags"] = blank_node_tags(count);
+    add_blank_nodes_only_its_proof_tells_apart(&mut presentation, count);
     send_timed_presentation(world, presentation).await;
 }
 

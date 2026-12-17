@@ -627,10 +627,24 @@ pub fn indistinguishable_blank_nodes(count: usize) -> Value {
 
 /// A statement of its own for each of the blank nodes `_:b0` to `_:b{count-1}`, which tells them
 /// apart.
-pub fn blank_node_tags(count: usize) -> Value {
+fn blank_node_tags(count: usize) -> Value {
     Value::Array(
         (0..count)
             .map(|i| json!({ "@id": format!("_:b{i}"), "https://vocab.example/tag": i.to_string() }))
             .collect(),
     )
+}
+
+/// Adds `count` unsigned blank nodes that cannot be told apart to `presentation`, and a statement for
+/// each in its first proof that tells them apart there.
+pub fn add_blank_nodes_only_its_proof_tells_apart(
+    presentation: &mut Value,
+    count: usize,
+) {
+    presentation["https://vocab.example/nodes"] = indistinguishable_blank_nodes(count);
+    let proof = match &mut presentation["proof"] {
+        Value::Array(proofs) => &mut proofs[0],
+        proof => proof,
+    };
+    proof["https://vocab.example/tags"] = blank_node_tags(count);
 }
