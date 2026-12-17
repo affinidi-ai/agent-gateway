@@ -5787,10 +5787,13 @@ async fn proxy_charged_request(
                         connection_guard
                             .decrement()
                             .await;
-                        let response = create_error_response(
-                            did_issuance_failure_status(&e),
-                            &format!("VCIssuer failure during from_jwt_claim resolution: {e}"),
+                        warn!(
+                            channel = channel_name,
+                            error = %e,
+                            "Failed to issue DID for the caller's JWT claim; the request is refused"
                         );
+                        let response =
+                            create_error_response(did_issuance_failure_status(&e), VC_ISSUER_FAILED_FOR_JWT_CLAIM);
                         record_caller_identity_refusal(&response, &audit_facts);
                         return Err(response);
                     }
@@ -11537,10 +11540,7 @@ async fn resolve_configured_caller_identity(
         }
         Err(e) => {
             warn!(channel = channel_name, leg, error = %e, "Failed to derive inbound credential-based identity");
-            return Err(create_error_response(
-                StatusCode::BAD_GATEWAY,
-                &format!("VCIssuer failure during identity resolution: {e}"),
-            ));
+            return Err(create_error_response(StatusCode::BAD_GATEWAY, VC_ISSUER_FAILED));
         }
     };
     Ok(Some(identity))
@@ -11561,6 +11561,11 @@ fn configured_identity_slot(
 }
 
 pub(crate) const CALLER_IDENTITY_UNRESOLVED: &str = "Caller identity could not be resolved";
+/// The body of a refusal whose caller DID the VC issuer could not issue; the
+/// cause is logged, never sent.
+const VC_ISSUER_FAILED: &str = "VCIssuer failure during identity resolution";
+/// [`VC_ISSUER_FAILED`] for a caller identified by a JWT claim.
+const VC_ISSUER_FAILED_FOR_JWT_CLAIM: &str = "VCIssuer failure during from_jwt_claim resolution";
 
 /// The status of a request refused because the caller's DID could not be
 /// issued: `503` when the trust agent that issues it could not be used, which is
@@ -12783,10 +12788,13 @@ async fn handle_fabric_request_inner(
                         connection_guard
                             .decrement()
                             .await;
-                        let response = create_error_response(
-                            did_issuance_failure_status(&e),
-                            &format!("VCIssuer failure during from_jwt_claim resolution: {e}"),
+                        channel_warn!(
+                            config_id,
+                            "Failed to issue DID for the caller's JWT claim on the fabric path; the request is refused error={}",
+                            e
                         );
+                        let response =
+                            create_error_response(did_issuance_failure_status(&e), VC_ISSUER_FAILED_FOR_JWT_CLAIM);
                         record_caller_identity_refusal(
                             &response,
                             &crate::audit::request_events::RequestFacts {

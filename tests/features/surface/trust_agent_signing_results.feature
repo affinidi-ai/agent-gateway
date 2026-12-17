@@ -232,3 +232,5 @@ Feature: What the gateway signs through a trust agent verifies against the trust
     When the caller asks the MCP surface for available tools with a valid token
     Then the response status is 503
     And MCP server "bravo" was not called
+    And the response body does not contain "orders"
+    And the response body does not contain "not available"

@@ -27,4 +27,6 @@ changes:
         reason identity_presentation_unavailable, before any payment is taken. A presentation that
         cannot be put in the request body is refused on every protocol, not only MCP. A caller DID
         the gateway holds no key for, such as a static one, is still sent without a presentation.
+        A refusal because the caller's DID could not be issued no longer carries the issuer's
+        error in its body, which could name the trust agent's context; the cause is logged.
   breaking: []
