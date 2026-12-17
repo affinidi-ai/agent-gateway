@@ -22,6 +22,11 @@ Feature: Credentials an identity binding presentation passes on
     Then the response status is 200
     And the identity presentation in the response carries 1 credential
 
+  Scenario: A binding presentation of 16 credentials that names another gateway is refused as misaddressed
+    When the caller sends a request with an identity binding presentation of 16 credentials it issued itself that names another gateway
+    Then the response status is 422
+    And managed agent "bravo" was not called
+
   Scenario: The credential of a binding presentation of just over 200 KiB is passed on in the answer
     When the caller sends a request with an identity binding presentation signed in eddsa-jcs-2022 of a credential it issued itself larger than 200 KiB
     Then the response status is 200

@@ -662,6 +662,20 @@ async fn caller_sends_binding_presentation_of_own_credentials(
 }
 
 #[when(
+    expr = "the caller sends a request with an identity binding presentation of {int} credentials it issued itself that names another gateway"
+)]
+async fn caller_sends_binding_presentation_of_own_credentials_naming_another_gateway(
+    world: &mut SurfaceWorld,
+    count: usize,
+) {
+    crate::steps::when::ensure_gateway_running(world).await;
+    let presentation = presentation_signer(world)
+        .present_own_credentials_addressed_to(count, "https://another-gateway.example")
+        .await;
+    send_binding_presentation(world, presentation).await;
+}
+
+#[when(
     expr = "the caller sends a request with an identity binding presentation signed in eddsa-jcs-2022 of a credential it issued itself larger than {int} KiB"
 )]
 async fn caller_sends_binding_presentation_of_large_credential(

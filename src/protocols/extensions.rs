@@ -1346,7 +1346,14 @@ async fn verify_identity_binding_presentation(
         }
     };
 
-    if let Ok(presentation) = serde_json::from_str::<serde_json::Value>(vp_jwt) {
+    // A presentation addressed elsewhere is left to verification, which refuses it as misaddressed.
+    if let Ok(presentation) = serde_json::from_str::<serde_json::Value>(vp_jwt)
+        && !crate::identity::ssi::verifier::presentation_domains(&presentation).is_ok_and(|domains| {
+            receivers
+                .check(&domains)
+                .is_err()
+        })
+    {
         match presentation.get("verifiableCredential") {
             Some(serde_json::Value::Array(credentials)) => {
                 refuse_credentials_the_gateway_cannot_pass_on(credentials, channel_name)?
