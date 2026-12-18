@@ -203,20 +203,21 @@ version() {
 # Cargo.lock, CHANGELOG.md and .changelog/. Approving a release PR then never approves code,
 # dependencies or build settings with it. Run on the PR merged into its base branch, BASE_REF.
 check_release_diff() {
-  local range="origin/${BASE_REF}...HEAD" files lines
-  files="$(git diff --name-only --no-renames "${range}" \
+  local base files manifests
+  base="$(git merge-base "origin/${BASE_REF}" HEAD)"
+  files="$(git diff --name-only --no-renames "${base}" HEAD \
     | awk 'NF && !/^(Cargo\.toml|Cargo\.lock|CHANGELOG\.md|\.changelog\/.*)$/ { print "  " $0 }')"
-  lines="$(git diff --unified=0 --no-renames "${range}" -- Cargo.toml Cargo.lock \
-    | awk '/^[-+]/ && !/^(---|\+\+\+) / && !/^[-+]version = "[0-9]+\.[0-9]+\.[0-9]+"$/ { print "  " $0 }')"
-  if [[ -z "${files}" && -z "${lines}" ]]; then
+  # Compared as parsed TOML: only the root package's version may differ.
+  manifests="$(python3 "${here}/release_manifest.py" "${base}" HEAD)"
+  if [[ -z "${files}" && -z "${manifests}" ]]; then
     return 0
   fi
   echo "::error::A release PR may change only the package version, CHANGELOG.md and .changelog/, and this one changes more. Close it; the next release run prepares a new one."
   if [[ -n "${files}" ]]; then
     printf 'Other files:\n%s\n' "${files}"
   fi
-  if [[ -n "${lines}" ]]; then
-    printf 'Other Cargo.toml or Cargo.lock lines:\n%s\n' "${lines}"
+  if [[ -n "${manifests}" ]]; then
+    printf '%s\n' "${manifests}"
   fi
   return 1
 }

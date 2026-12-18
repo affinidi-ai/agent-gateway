@@ -67,11 +67,22 @@ esac
 """
 
 
-CARGO_TOML = '[package]\nname = "agent-gateway"\nversion = "{version}"\n\n[dependencies]\nserde = "1"\n'
-CARGO_LOCK = (
-    'version = 4\n\n[[package]]\nname = "agent-gateway"\nversion = "{version}"\n\n'
-    '[[package]]\nname = "serde"\nversion = "1.0.0"\nchecksum = "{checksum}"\n'
-)
+def cargo_toml(version: str = "1.0.11", local: str = "0.1.0", workspace: str = "0.1.0") -> str:
+    return (
+        f'[package]\nname = "agent-gateway"\nversion = "{version}"\n\n'
+        f'[workspace.package]\nversion = "{workspace}"\n\n'
+        f'[dependencies]\nserde = "1"\n\n[dependencies.local-crate]\npath = "local"\nversion = "{local}"\n'
+    )
+
+
+def cargo_lock(version: str = "1.0.11", checksum: str = "aaaa", local: str = "0.1.0") -> str:
+    return (
+        f'version = 4\n\n[[package]]\nname = "agent-gateway"\nversion = "{version}"\n'
+        'dependencies = [\n "local-crate",\n "serde",\n]\n\n'
+        f'[[package]]\nname = "local-crate"\nversion = "{local}"\n\n'
+        '[[package]]\nname = "serde"\nversion = "1.0.0"\n'
+        f'source = "registry+https://github.com/rust-lang/crates.io-index"\nchecksum = "{checksum}"\n'
+    )
 
 
 def fragment(branch: str, section: str | None = "fixed") -> dict:
@@ -148,7 +159,8 @@ class ReleasePlanTests(unittest.TestCase):
                        env=self.env, check=True, capture_output=True)
         scripts = self.work / ".github" / "scripts"
         scripts.mkdir(parents=True)
-        for name in ("release_plan.sh", "changelog.py", "check_changelog_fragments.py"):
+        for name in ("release_plan.sh", "release_manifest.py", "changelog.py",
+                     "check_changelog_fragments.py"):
             shutil.copy(SCRIPTS / name, scripts / name)
         wip = self.work / ".changelog" / "wip"
         wip.mkdir(parents=True)
@@ -533,8 +545,8 @@ class ReleasePlanTests(unittest.TestCase):
         """main holds a package and its changelog; release/v1.0.12 then writes `changes` (None deletes)."""
         self.make_repo(fragment("fix/one"))
         files = {
-            "Cargo.toml": CARGO_TOML.format(version="1.0.11"),
-            "Cargo.lock": CARGO_LOCK.format(version="1.0.11", checksum="aaaa"),
+            "Cargo.toml": cargo_toml(),
+            "Cargo.lock": cargo_lock(),
             "CHANGELOG.md": "# Changelog\n",
             "src/lib.rs": "",
         }
@@ -558,8 +570,8 @@ class ReleasePlanTests(unittest.TestCase):
     def prepared_release(self) -> dict[str, str | None]:
         wip = ".changelog/wip/" + changelog.fragment_name("fix/one")
         return {
-            "Cargo.toml": CARGO_TOML.format(version="1.0.12"),
-            "Cargo.lock": CARGO_LOCK.format(version="1.0.12", checksum="aaaa"),
+            "Cargo.toml": cargo_toml(version="1.0.12"),
+            "Cargo.lock": cargo_lock(version="1.0.12"),
             "CHANGELOG.md": "# Changelog\n\n## [1.0.12] - 2026-12-21\n",
             wip: None,
             wip.replace("/wip/", "/history/1.0.12/"): (self.work / wip).read_text(),
@@ -580,18 +592,33 @@ class ReleasePlanTests(unittest.TestCase):
         self.assertIn("  src/lib.rs", result.stdout)
         self.assertNotIn("CHANGELOG.md\n", result.stdout)
 
-    def test_check_release_diff_refuses_other_manifest_lines(self) -> None:
+    def test_check_release_diff_refuses_other_manifest_changes(self) -> None:
+        # Each also bumps the package version, as a release does; only the other change is refused.
         cases = {
-            "Cargo.toml": (CARGO_TOML.format(version="1.0.12") + 'tokio = "1"\n', '+tokio = "1"'),
-            "Cargo.lock": (CARGO_LOCK.format(version="1.0.11", checksum="bbbb"), '+checksum = "bbbb"'),
+            "new dependency": ("Cargo.toml", cargo_toml(version="1.0.12").replace(
+                'serde = "1"', 'serde = "1"\ntokio = "1"'), "Cargo.toml: more than the package version changed, in dependencies"),
+            "dependency table version": ("Cargo.toml", cargo_toml(version="1.0.12", local="0.2.0"),
+                                         "in dependencies"),
+            "workspace version": ("Cargo.toml", cargo_toml(version="1.0.12", workspace="0.2.0"),
+                                  "in workspace"),
+            "registry checksum": ("Cargo.lock", cargo_lock(version="1.0.12", checksum="bbbb"),
+                                  "Cargo.lock: more than the agent-gateway version changed, in serde 1.0.0"),
+            "path crate version": ("Cargo.lock", cargo_lock(version="1.0.12", local="0.2.0"),
+                                   "in local-crate 0.1.0, local-crate 0.2.0"),
         }
-        for name, (text, line) in cases.items():
-            with self.subTest(name=name):
+        for case, (name, text, message) in cases.items():
+            with self.subTest(case=case):
                 self.reset()
                 self.release_branch({name: text})
                 result = self.run_script("check-release-diff", BASE_REF="main")
                 self.assert_fails(result, "may change only the package version")
-                self.assertIn(f"  {line}", result.stdout)
+                self.assertIn(message, result.stdout)
+
+    def test_check_release_diff_fails_when_it_cannot_read_a_manifest(self) -> None:
+        self.release_branch({"Cargo.toml": "[package\n"})
+        result = self.run_script("check-release-diff", BASE_REF="main")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("TOMLDecodeError", result.stderr)
 
     def test_check_release_diff_fails_without_the_base_branch(self) -> None:
         self.release_branch({})
