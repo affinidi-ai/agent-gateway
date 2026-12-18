@@ -15,6 +15,7 @@ use ssi::dids::resolution::{self, Options};
 use ssi::dids::{AnyDidMethod, DID, DIDResolver, DIDURL, VerificationMethodDIDResolver};
 use ssi::verification_methods::{AnyMethod, ControllerProvider, ProofPurpose};
 
+use super::canonicalisation_budget::ensure_canonicalisation_is_bounded;
 use super::context::create_signature_environment;
 use super::vp_issuer::VP_LIFETIME_MINUTES;
 
@@ -279,6 +280,25 @@ fn proof_domains(proof: &Value) -> Result<Vec<String>> {
     }
 }
 
+/// The receivers a presentation's proofs name in `domain`, as [`Verifier::verify_vp`] reports
+/// them, read without verifying anything, so a site can refuse a presentation addressed elsewhere
+/// before the work of verifying it.
+pub fn presentation_domains(presentation: &Value) -> Result<Vec<String>> {
+    receivers_of_proofs(&proofs_of(presentation, "VP")?)
+}
+
+/// The holder proof's receivers, which every later proof must name too.
+fn receivers_of_proofs(proofs: &[Value]) -> Result<Vec<String>> {
+    let Some((holder_proof, later)) = proofs.split_first() else {
+        anyhow::bail!("VP has no proof");
+    };
+    let domains = proof_domains(holder_proof)?;
+    for proof in later {
+        check_same_receivers(&domains, &proof_domains(proof)?)?;
+    }
+    Ok(domains)
+}
+
 /// Refuses a later proof whose `domain` names other receivers than the holder
 /// proof's `holder_domains`, in any order: [`crate::identity::VpDomainRefusal::Missing`]
 /// when it names none, `Label` when it names a label, `Wrong` otherwise.
@@ -305,66 +325,82 @@ fn check_same_receivers(
     Err(anyhow::Error::new(refusal).context("VP proofs name different receivers"))
 }
 
+/// Checks one credential proof's dates: its `expires`, when present, must not have passed, and
+/// its `created`, when present, must not be later than the gateway's clock plus clock skew.
+/// Unlike a presentation proof, a credential proof may live as long as its issuer chose.
+fn verify_vc_proof_dates(
+    proof: &Value,
+    what: &str,
+) -> Result<()> {
+    let now = Utc::now();
+    if let Some(expires) = proof_date(proof, "expires", what)?
+        && now > expires
+    {
+        anyhow::bail!("{what} proof has expired (expires: {expires})");
+    }
+    if let Some(created) = proof_date(proof, "created", what)?
+        && created > now + Duration::seconds(VP_CLOCK_SKEW_SECONDS)
+    {
+        anyhow::bail!("{what} proof is created in the future (created: {created})");
+    }
+    Ok(())
+}
+
+/// The date a proof gives as `name`, refusing one that is not a date in text.
+fn proof_date(
+    proof: &Value,
+    name: &str,
+    what: &str,
+) -> Result<Option<DateTime<Utc>>> {
+    match proof.get(name) {
+        None => Ok(None),
+        Some(Value::String(text)) => text
+            .parse()
+            .map(Some)
+            .with_context(|| format!("{what} proof {name} is not a date")),
+        Some(_) => anyhow::bail!("{what} proof {name} is not a date"),
+    }
+}
+
 /// Checks one VP proof's lifetime: its `expires`, or its `created` plus the VP lifetime when it
 /// has none, must not have passed.
 fn verify_vp_proof_lifetime(proof: &Value) -> Result<()> {
     let now = Utc::now();
     let skew = Duration::seconds(VP_CLOCK_SKEW_SECONDS);
-
-    if let Some(expires) = proof
-        .get("expires")
-        .and_then(|v| v.as_str())
+    let lifetime = Duration::minutes(VP_LIFETIME_MINUTES);
+    let created = proof_date(proof, "created", "VP")?;
+    if let Some(created) = created
+        && created > now + skew
     {
-        let expires_dt: DateTime<Utc> = expires
-            .parse()
-            .context("Invalid proof expires date format")?;
-        if now > expires_dt {
-            anyhow::bail!("VP proof has expired (expires: {})", expires);
+        anyhow::bail!("VP proof is created in the future (created: {created})");
+    }
+
+    if let Some(expires) = proof_date(proof, "expires", "VP")? {
+        if now > expires {
+            anyhow::bail!("VP proof has expired (expires: {expires})");
         }
-        if expires_dt > now + Duration::minutes(VP_LIFETIME_MINUTES) + skew {
+        if expires > now + lifetime + skew {
             anyhow::bail!(
-                "VP proof expires too far ahead (expires: {}, at most {} minutes allowed)",
-                expires,
-                VP_LIFETIME_MINUTES
+                "VP proof expires too far ahead (expires: {expires}, at most {VP_LIFETIME_MINUTES} minutes allowed)"
             );
         }
         // A signed created bounds the whole window, so a long-lived proof
         // does not become acceptable once enough of it has elapsed.
-        if let Some(created) = proof
-            .get("created")
-            .and_then(|v| v.as_str())
+        if let Some(created) = created
+            && expires - created > lifetime + skew
         {
-            let created_dt: DateTime<Utc> = created
-                .parse()
-                .context("Invalid proof created date format")?;
-            if created_dt > now + skew {
-                anyhow::bail!("VP proof is created in the future (created: {})", created);
-            }
-            if expires_dt - created_dt > Duration::minutes(VP_LIFETIME_MINUTES) + skew {
-                anyhow::bail!(
-                    "VP proof lifetime is too long (created: {}, expires: {}, at most {} minutes allowed)",
-                    created,
-                    expires,
-                    VP_LIFETIME_MINUTES
-                );
-            }
+            anyhow::bail!(
+                "VP proof lifetime is too long (created: {created}, expires: {expires}, at most \
+                 {VP_LIFETIME_MINUTES} minutes allowed)"
+            );
         }
         return Ok(());
     }
 
     // Proofs without expires are bounded by their signed created timestamp instead.
-    let created = proof
-        .get("created")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow::anyhow!("VP proof has neither expires nor created"))?;
-    let created_dt: DateTime<Utc> = created
-        .parse()
-        .context("Invalid proof created date format")?;
-    if created_dt > now + skew {
-        anyhow::bail!("VP proof is created in the future (created: {})", created);
-    }
-    if now > created_dt + Duration::minutes(VP_LIFETIME_MINUTES) {
-        anyhow::bail!("VP proof has expired (created: {}, no expires)", created);
+    let created = created.ok_or_else(|| anyhow::anyhow!("VP proof has neither expires nor created"))?;
+    if now > created + lifetime {
+        anyhow::bail!("VP proof has expired (created: {created}, no expires)");
     }
     Ok(())
 }
@@ -439,8 +475,7 @@ fn without_proof(document: &Value) -> Value {
 }
 
 /// Check every proof on `document` against `expected_controller`, and verify
-/// any `eddsa-jcs-2022` or `mldsa87-jcs-2024` proofs. Returns whether the
-/// document carried one.
+/// any `eddsa-jcs-2022` or `mldsa87-jcs-2024` proofs.
 ///
 /// This is the **only** place the binding decision is made, for every
 /// cryptosuite. That the proof's `verificationMethod` must be a method of the
@@ -455,10 +490,10 @@ fn without_proof(document: &Value) -> Value {
 ///   the legacy suites and whose JSON-LD loader carries this gateway's own
 ///   contexts.
 ///
-/// Returning `true` tells the caller to **skip** the `ssi` pass: `ssi` cannot
-/// parse the JCS suite and would reject the document for the wrong reason. The
-/// signature has already been checked here, and the bindings for every proof
-/// on the document were checked above regardless.
+/// A document [`carries_jcs_proofs`] skips the `ssi` pass: `ssi` cannot parse
+/// the JCS suite and would reject the document for the wrong reason. Its
+/// signature is checked here, and the bindings for every proof on the document
+/// are checked here regardless.
 ///
 /// A document that mixes a JCS suite with any other suite is refused:
 /// skipping the `ssi` pass would leave its other proofs with only their binding
@@ -470,18 +505,10 @@ async fn check_bindings_and_jcs_proofs(
     allowed: &[ProofPurpose],
     what: &str,
     did_cache: &Arc<DIDCacheClient>,
-) -> Result<bool> {
+) -> Result<()> {
+    let any_jcs = carries_jcs_proofs(document, what)?;
     let proofs = proofs_of(document, what)?;
     let unsigned = without_proof(document);
-    let is_jcs = |proof: &Value| super::di_jcs::JcsSuite::of(proof).is_some();
-    let jcs_proofs = proofs
-        .iter()
-        .filter(|proof| is_jcs(proof))
-        .count();
-    if jcs_proofs > 0 && jcs_proofs != proofs.len() {
-        anyhow::bail!("{what} mixes {JCS_CRYPTOSUITES} proofs with other cryptosuites");
-    }
-    let mut any_jcs = false;
 
     for proof in &proofs {
         let controller = proof_controller(proof).with_context(|| format!("{} proof binding failed", what))?;
@@ -498,8 +525,7 @@ async fn check_bindings_and_jcs_proofs(
             );
         }
 
-        if is_jcs(proof) {
-            any_jcs = true;
+        if any_jcs {
             ensure_jcs_proof_purpose(proof, allowed, role, what)?;
             super::di_jcs::verify_jcs_proof(&unsigned, proof, did_cache.clone())
                 .await
@@ -507,7 +533,101 @@ async fn check_bindings_and_jcs_proofs(
         }
     }
 
-    Ok(any_jcs)
+    Ok(())
+}
+
+/// Refuses `document`, which `ssi` expands as JSON-LD, when it defines a JSON-LD context of its own
+/// anywhere rather than naming one by its URL, so expanding it uses only the terms of the contexts
+/// the gateway knows.
+fn ensure_contexts_are_named(
+    document: &Value,
+    what: &str,
+) -> Result<()> {
+    anyhow::ensure!(names_its_contexts_only(document), "{what} defines a JSON-LD context of its own");
+    Ok(())
+}
+
+/// Whether every `@context` JSON-LD processes in `json` is a URL or a list of URLs. A value under a
+/// term that the contexts `json` names declare a JSON literal (`"@type": "@json"`) is data JSON-LD
+/// does not expand, so an `@context` key inside it is not one. Below a context the gateway does not
+/// carry, whose terms are unknown, no value counts as data.
+fn names_its_contexts_only(json: &Value) -> bool {
+    names_contexts_only_under(json, Some(&super::context::JsonLiteralTerms::new()))
+}
+
+fn names_contexts_only_under(
+    json: &Value,
+    literal_terms: Option<&super::context::JsonLiteralTerms>,
+) -> bool {
+    use super::context::TermValue;
+    match json {
+        Value::Object(object) => {
+            let mut active = literal_terms.map(std::borrow::Cow::Borrowed);
+            if let Some(contexts) = object.get("@context") {
+                let urls = match contexts {
+                    Value::String(url) => vec![url.as_str()],
+                    Value::Array(contexts) => match contexts
+                        .iter()
+                        .map(Value::as_str)
+                        .collect::<Option<Vec<_>>>()
+                    {
+                        Some(urls) => urls,
+                        None => return false,
+                    },
+                    _ => return false,
+                };
+                for url in urls {
+                    active = match (active, super::context::json_literal_terms(url)) {
+                        (Some(mut terms), Some(named)) => {
+                            terms
+                                .to_mut()
+                                .extend(named.clone());
+                            Some(terms)
+                        }
+                        _ => None,
+                    };
+                }
+            }
+            object
+                .iter()
+                .filter(|(key, _)| key.as_str() != "@context")
+                .all(|(key, value)| {
+                    let Some(active) = active.as_deref() else {
+                        return names_contexts_only_under(value, None);
+                    };
+                    match active.get(key) {
+                        Some(TermValue::JsonLiteral) => true,
+                        Some(TermValue::Scoped(scoped)) => {
+                            let mut inner = active.clone();
+                            inner.extend(scoped.clone());
+                            names_contexts_only_under(value, Some(&inner))
+                        }
+                        None => names_contexts_only_under(value, Some(active)),
+                    }
+                })
+        }
+        Value::Array(values) => values
+            .iter()
+            .all(|value| names_contexts_only_under(value, literal_terms)),
+        _ => true,
+    }
+}
+
+/// Whether `document`'s proofs are of a JCS suite, which `ssi` does not verify, refusing a document
+/// that mixes a JCS suite with any other suite.
+fn carries_jcs_proofs(
+    document: &Value,
+    what: &str,
+) -> Result<bool> {
+    let proofs = proofs_of(document, what)?;
+    let jcs_proofs = proofs
+        .iter()
+        .filter(|proof| super::di_jcs::JcsSuite::of(proof).is_some())
+        .count();
+    if jcs_proofs > 0 && jcs_proofs != proofs.len() {
+        anyhow::bail!("{what} mixes {JCS_CRYPTOSUITES} proofs with other cryptosuites");
+    }
+    Ok(jcs_proofs > 0)
 }
 
 /// Refuses, and counts, a JCS proof that declares a purpose outside `allowed`; that
@@ -706,6 +826,199 @@ async fn ensure_proof_purpose(
     }
     Ok(())
 }
+
+/// The most bytes a presentation may take written as JSON. The gateway's own take 1 to 13 KB.
+const MAX_PRESENTATION_BYTES: usize = 256 * 1024;
+
+/// Refuses a presentation larger than [`MAX_PRESENTATION_BYTES`] written as JSON, before any of its
+/// work: expanding and canonicalising a document takes time and memory in proportion to its size.
+fn check_presentation_size(presentation: &Value) -> Result<()> {
+    anyhow::ensure!(
+        written_within(presentation, MAX_PRESENTATION_BYTES),
+        "VP is larger than the {} KiB the gateway verifies",
+        MAX_PRESENTATION_BYTES / 1024
+    );
+    Ok(())
+}
+
+/// Whether `value` takes at most `limit` bytes written as JSON, writing no more than that to find
+/// out.
+fn written_within(
+    value: &impl serde::Serialize,
+    limit: usize,
+) -> bool {
+    struct Counter {
+        written: usize,
+        limit: usize,
+    }
+    impl std::io::Write for Counter {
+        fn write(
+            &mut self,
+            bytes: &[u8],
+        ) -> std::io::Result<usize> {
+            self.written += bytes.len();
+            if self.written > self.limit {
+                return Err(std::io::Error::other("over the limit"));
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    serde_json::to_writer(Counter { written: 0, limit }, value).is_ok()
+}
+
+/// The room an identity binding's credentials leave in a presentation for the credential and the
+/// proofs the gateway adds when it passes them on. The gateway's own presentations take 1 to 13 KB.
+const PASSED_ON_HEADROOM_BYTES: usize = 32 * 1024;
+
+/// Refuses identity binding `credentials` the gateway could not pass on after its own credential
+/// in a presentation a verifier accepts: more than one fewer than [`MAX_PRESENTATION_CREDENTIALS`],
+/// or larger written as JSON than [`MAX_PRESENTATION_BYTES`] less [`PASSED_ON_HEADROOM_BYTES`].
+pub(crate) fn check_credentials_to_pass_on(credentials: &[Value]) -> Result<()> {
+    let max_credentials = MAX_PRESENTATION_CREDENTIALS - 1;
+    anyhow::ensure!(
+        credentials.len() <= max_credentials,
+        "carries more than {max_credentials} credentials, the most the gateway passes on with its own"
+    );
+    let max_bytes = MAX_PRESENTATION_BYTES - PASSED_ON_HEADROOM_BYTES;
+    anyhow::ensure!(
+        written_within(&credentials, max_bytes),
+        "carries credentials larger than the {} KiB the gateway passes on with its own",
+        max_bytes / 1024
+    );
+    Ok(())
+}
+
+/// The steps an identity binding's credentials leave of [`CANONICALISATION_BUDGET`] for the
+/// credential the gateway adds when it passes them on. The gateway's own credential adds about 100.
+const PASSED_ON_HEADROOM_STEPS: u64 = 200;
+
+/// Refuses identity binding `credentials` the gateway could not pass on in a presentation of its own
+/// that a verifier accepts: one where a credential defines a JSON-LD context of its own, or whose
+/// graphs take more than [`CANONICALISATION_BUDGET`] less [`PASSED_ON_HEADROOM_STEPS`] to
+/// canonicalise. The gateway signs that presentation with `eddsa-rdfc-2022`, so it canonicalises
+/// every credential it passes on, whatever suite signed it.
+pub(crate) async fn check_credentials_to_pass_on_are_bounded(credentials: &[Value]) -> Result<()> {
+    let mut budget = CANONICALISATION_BUDGET - PASSED_ON_HEADROOM_STEPS;
+    let refs: Vec<&Value> = credentials.iter().collect();
+    documents_for_ssi(&presentation_passing_on(credentials), &refs, &expansion_environment().await?, &mut budget)
+        .await?;
+    Ok(())
+}
+
+/// A presentation shaped as the one the gateway signs to pass `credentials` on, without its own
+/// credential, with a proof that is never checked.
+fn presentation_passing_on(credentials: &[Value]) -> Value {
+    let holder = "did:example:gateway-agent";
+    let mut presentation = super::vp_issuer::build_unsigned_presentation(holder, credentials);
+    presentation["proof"] = serde_json::json!({
+        "type": "DataIntegrityProof",
+        "cryptosuite": "eddsa-rdfc-2022",
+        "created": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "verificationMethod": format!("{holder}#key-1"),
+        "proofPurpose": "authentication",
+        "proofValue": "z1111111111111111111111111111111111111111111111111111111111111111",
+    });
+    presentation
+}
+
+/// What expanding a document as `ssi` does needs: the gateway's contexts, and no DID resolution.
+async fn expansion_environment()
+-> Result<VerificationParameters<VerificationMethodDIDResolver<AnyDidMethod, AnyMethod>, ssi::json_ld::ContextLoader>> {
+    let env = create_signature_environment(None).await?;
+    Ok(VerificationParameters::from_resolver(AnyDidMethod::default().into_vm_resolver::<AnyMethod>())
+        .with_json_ld_loader(env.json_ld_loader))
+}
+
+/// The presentation and the credentials `ssi` verifies, typed, and `None` for each document with
+/// JCS proofs, which [`check_bindings_and_jcs_proofs`] verifies. Every graph `ssi` will canonicalise,
+/// the presentation's and each credential's, is checked against one `budget` first, after refusing a
+/// document that defines a JSON-LD context of its own.
+async fn documents_for_ssi(
+    presentation: &Value,
+    vcs: &[&Value],
+    environment: &impl ssi::json_ld::JsonLdLoaderProvider,
+    budget: &mut u64,
+) -> Result<(Option<AnyDataIntegrity<JsonPresentation<Value>>>, Vec<Option<AnyDataIntegrity<JsonCredential>>>)> {
+    let vp_for_ssi = if carries_jcs_proofs(presentation, "VP")? {
+        None
+    } else {
+        ensure_contexts_are_named(presentation, "VP")?;
+        // Credentials are parsed as raw values, not as `AnyDataIntegrity`.
+        // During the migration a presentation legitimately mixes suites —
+        // VTA-signed JCS credentials inside a gateway-signed RDFC
+        // presentation — and typing them here would reject the whole VP
+        // because of one credential `ssi` has no suite for.
+        let vp: AnyDataIntegrity<JsonPresentation<Value>> = serde_json::from_value(presentation.clone())
+            .context("Failed to parse VP as Data Integrity presentation")?;
+        anyhow::ensure!(
+            vp.claims
+                .verifiable_credentials
+                .len()
+                == vcs.len(),
+            "VP credential count mismatch: {} parsed vs {} raw",
+            vp.claims
+                .verifiable_credentials
+                .len(),
+            vcs.len()
+        );
+        ensure_canonicalisation_is_bounded(&vp, environment, "VP", budget).await?;
+        Some(vp)
+    };
+    let mut vcs_for_ssi = Vec::with_capacity(vcs.len());
+    for (i, vc_json) in vcs.iter().enumerate() {
+        let what = format!("VC[{i}]");
+        if carries_jcs_proofs(vc_json, &what)? {
+            vcs_for_ssi.push(None);
+            continue;
+        }
+        ensure_contexts_are_named(vc_json, &what)?;
+        let vc: AnyDataIntegrity<JsonCredential> = serde_json::from_value((*vc_json).clone())
+            .with_context(|| format!("{} is not a Data Integrity credential", what))?;
+        ensure_canonicalisation_is_bounded(&vc, environment, &what, budget).await?;
+        vcs_for_ssi.push(Some(vc));
+    }
+    Ok((vp_for_ssi, vcs_for_ssi))
+}
+
+/// The most credentials a presentation may carry.
+const MAX_PRESENTATION_CREDENTIALS: usize = 16;
+/// The most proofs a credential may carry, as many as a presentation may.
+const MAX_CREDENTIAL_PROOFS: usize = super::vp_replay::MAX_PRESENTATION_PROOFS;
+/// The most `credentialStatus` entries a credential may carry.
+const MAX_CREDENTIAL_STATUS_ENTRIES: usize = 8;
+
+/// Refuses a presentation whose credentials, or any credential's proofs or status entries, are
+/// more than the gateway verifies, before any of them is resolved or verified.
+fn check_document_limits(credentials: &[&Value]) -> Result<()> {
+    let count = |value: Option<&Value>| match value {
+        None => 0,
+        Some(Value::Array(items)) => items.len(),
+        Some(_) => 1,
+    };
+    if credentials.len() > MAX_PRESENTATION_CREDENTIALS {
+        anyhow::bail!("VP carries more than {MAX_PRESENTATION_CREDENTIALS} credentials");
+    }
+    for (i, credential) in credentials.iter().enumerate() {
+        if count(credential.get("proof")) > MAX_CREDENTIAL_PROOFS {
+            anyhow::bail!("VC[{i}] carries more than {MAX_CREDENTIAL_PROOFS} proofs");
+        }
+        if count(credential.get("credentialStatus")) > MAX_CREDENTIAL_STATUS_ENTRIES {
+            anyhow::bail!("VC[{i}] carries more than {MAX_CREDENTIAL_STATUS_ENTRIES} status entries");
+        }
+    }
+    Ok(())
+}
+
+/// The steps canonicalising one presentation may take, across every graph of the presentation and
+/// its credentials (see [`super::canonicalisation_budget`]). A presentation the gateway signs takes
+/// about 100, and one with 16 delegation credentials for different providers about 2,000; a document whose
+/// look-alike blank nodes are related to each other takes a number of steps that grows with the
+/// factorial of how many there are.
+const CANONICALISATION_BUDGET: u64 = 10_000;
 
 fn ensure_verified(
     outcome: Result<Verification, ProofValidationError>,
@@ -945,6 +1258,7 @@ impl LocalVerifier {
         presentation: &Value,
         refreshed: &HashSet<String>,
     ) -> Result<VpVerificationResult> {
+        check_presentation_size(presentation)?;
         let holder_did = presentation
             .get("holder")
             .and_then(|h| h.as_str())
@@ -965,6 +1279,18 @@ impl LocalVerifier {
         } else {
             anyhow::bail!("VP verifiableCredential must be an object or array");
         };
+        check_document_limits(&vcs)?;
+        for (i, vc) in vcs.iter().enumerate() {
+            let what = format!("VC[{i}]");
+            let proofs = match vc.get("proof") {
+                Some(Value::Array(proofs)) => proofs.iter().collect(),
+                Some(proof) => vec![proof],
+                None => vec![],
+            };
+            for proof in proofs {
+                verify_vc_proof_dates(proof, &what)?;
+            }
+        }
 
         // Reject a stale or far-future presentation before doing any signature
         // work: the proof's own `expires`, falling back to its signed `created`
@@ -992,53 +1318,34 @@ impl LocalVerifier {
 
         let env = create_signature_environment(None).await?;
         let params = VerificationParameters::from_resolver(vm_resolver).with_json_ld_loader(env.json_ld_loader);
+        let mut canonicalisation_budget = CANONICALISATION_BUDGET;
+        let (vp_for_ssi, vcs_for_ssi) =
+            documents_for_ssi(presentation, &vcs, &params, &mut canonicalisation_budget).await?;
 
         // The VP's bindings are checked on raw JSON, and a JCS holder proof is
-        // verified there too. Only when it carries none is the `ssi` pass run —
-        // and the typed parse that pass needs is deferred until then, because
-        // `ssi` cannot deserialize a JCS proof and would fail on the shape
-        // rather than on the signature.
-        let vp_has_jcs = check_bindings_and_jcs_proofs(
-            presentation,
-            &holder_did,
-            "holder",
-            VP_PROOF_PURPOSES,
-            "VP",
-            &self.did_cache,
-        )
-        .await?;
+        // verified there too. Only when it carries none is the `ssi` pass run,
+        // on the presentation typed above, because `ssi` cannot deserialize a
+        // JCS proof and would fail on the shape rather than on the signature.
+        check_bindings_and_jcs_proofs(presentation, &holder_did, "holder", VP_PROOF_PURPOSES, "VP", &self.did_cache)
+            .await?;
 
-        if !vp_has_jcs {
-            // Credentials are parsed as raw values, not as `AnyDataIntegrity`.
-            // During the migration a presentation legitimately mixes suites —
-            // VTA-signed JCS credentials inside a gateway-signed RDFC
-            // presentation — and typing them here would reject the whole VP
-            // because of one credential `ssi` has no suite for.
-            let vp: AnyDataIntegrity<JsonPresentation<Value>> = serde_json::from_value(presentation.clone())
-                .context("Failed to parse VP as Data Integrity presentation")?;
-            anyhow::ensure!(
-                vp.claims
-                    .verifiable_credentials
-                    .len()
-                    == vcs.len(),
-                "VP credential count mismatch: {} parsed vs {} raw",
-                vp.claims
-                    .verifiable_credentials
-                    .len(),
-                vcs.len()
-            );
+        if let Some(vp) = &vp_for_ssi {
             ensure_verified(vp.verify(&params).await, "VP")?;
             ensure_proof_purpose(&vp.proofs, VP_PROOF_PURPOSES, &params.resolver, &cached, refreshed, "VP", "vp")
                 .await?;
         }
 
         let mut credentials = Vec::with_capacity(vcs.len());
-        for (i, vc_json) in vcs.iter().enumerate() {
+        for ((i, vc_json), vc_for_ssi) in vcs
+            .iter()
+            .enumerate()
+            .zip(&vcs_for_ssi)
+        {
             let what = format!("VC[{}]", i);
             let vc_result =
                 verify_vc_fields(vc_json, &holder_did).with_context(|| format!("{} validation failed", what))?;
 
-            let vc_has_jcs = check_bindings_and_jcs_proofs(
+            check_bindings_and_jcs_proofs(
                 vc_json,
                 &vc_result.issuer_did,
                 "issuer",
@@ -1048,9 +1355,7 @@ impl LocalVerifier {
             )
             .await?;
 
-            if !vc_has_jcs {
-                let vc: AnyDataIntegrity<JsonCredential> = serde_json::from_value((*vc_json).clone())
-                    .with_context(|| format!("{} is not a Data Integrity credential", what))?;
+            if let Some(vc) = vc_for_ssi {
                 ensure_verified(vc.verify(&params).await, &what)?;
                 ensure_proof_purpose(&vc.proofs, VC_PROOF_PURPOSES, &params.resolver, &cached, refreshed, &what, "vc")
                     .await?;
@@ -1067,10 +1372,7 @@ impl LocalVerifier {
         // as the first, so the caller's check of those domains covers them all.
         // The caller also refuses a challenge on any proof, since this gateway
         // issues none.
-        let domains = proof_domains(&proofs[0])?;
-        for proof in &proofs[1..] {
-            check_same_receivers(&domains, &proof_domains(proof)?)?;
-        }
+        let domains = receivers_of_proofs(&proofs)?;
         let challenge = proofs
             .iter()
             .find_map(|proof| proof.get("challenge"))
@@ -1117,6 +1419,7 @@ mod tests {
     use ssi::jwk::JWK;
     use tokio::sync::RwLock;
 
+    use super::super::canonicalisation_budget::graphs_ssi_canonicalises;
     use super::*;
     use crate::identity::VCIssuerConfig;
     use crate::identity::ssi::did_utils::create_signing_did_peer;
@@ -1328,29 +1631,31 @@ mod tests {
     #[tokio::test]
     async fn rejects_a_workload_attestation_reshaped_after_signing() {
         let f = fixture().await;
-        type Reshaping = (&'static str, fn(&mut Value));
+        type Reshaping = (&'static str, &'static str, fn(&mut Value));
         let reshapings: [Reshaping; 11] = [
-            ("delegated as an array", |vc| vc["credentialSubject"]["workloadBinding"]["delegated"] = json!([true])),
-            ("delegated as a value object", |vc| {
+            ("delegated as an array", "issued shape", |vc| {
+                vc["credentialSubject"]["workloadBinding"]["delegated"] = json!([true])
+            }),
+            ("delegated as a value object", "issued shape", |vc| {
                 vc["credentialSubject"]["workloadBinding"]["delegated"] = json!({ "@value": true })
             }),
-            ("target as an array", |vc| {
+            ("target as an array", "issued shape", |vc| {
                 vc["credentialSubject"]["workloadBinding"]["target"] = json!(["https://bravo.example.test/a2a"])
             }),
-            ("caller as an array", |vc| {
+            ("caller as an array", "issued shape", |vc| {
                 let binding = &mut vc["credentialSubject"]["workloadBinding"];
                 binding["caller"] = json!([binding["caller"].clone()])
             }),
-            ("assurance as an array", |vc| {
+            ("assurance as an array", "issued shape", |vc| {
                 vc["credentialSubject"]["workloadBinding"]["caller"]["assurance"] = json!(["gateway_attested"])
             }),
-            ("delegated under its compact IRI", |vc| {
+            ("delegated under its compact IRI", "issued shape", |vc| {
                 rename(&mut vc["credentialSubject"]["workloadBinding"], "delegated", "wa:delegated")
             }),
-            ("delegated under its IRI", |vc| {
+            ("delegated under its IRI", "issued shape", |vc| {
                 rename(&mut vc["credentialSubject"]["workloadBinding"], "delegated", WA_DELEGATED)
             }),
-            ("delegated nested under @nest", |vc| {
+            ("delegated nested under @nest", "issued shape", |vc| {
                 let binding = &mut vc["credentialSubject"]["workloadBinding"];
                 let delegated = binding
                     .as_object_mut()
@@ -1358,17 +1663,17 @@ mod tests {
                     .expect("delegated");
                 binding["@nest"] = json!({ "delegated": delegated });
             }),
-            ("user_hash under its compact IRI", |vc| {
+            ("user_hash under its compact IRI", "issued shape", |vc| {
                 rename(&mut vc["credentialSubject"]["workloadBinding"]["caller"], "user_hash", "wa:userHash")
             }),
-            ("delegated under a term an inline context defines", |vc| {
+            ("delegated under a term an inline context defines", "defines a JSON-LD context of its own", |vc| {
                 vc["@context"]
                     .as_array_mut()
                     .expect("the contexts")
                     .push(json!({ "flag": WA_DELEGATED }));
                 rename(&mut vc["credentialSubject"]["workloadBinding"], "delegated", "flag")
             }),
-            ("the binding moved into @included", |vc| {
+            ("the binding moved into @included", "issued shape", |vc| {
                 let subject = vc["credentialSubject"]
                     .as_object_mut()
                     .expect("the subject");
@@ -1379,7 +1684,7 @@ mod tests {
                 vc["@included"] = json!([{ "id": id, "workloadBinding": binding }]);
             }),
         ];
-        for (reshaping, reshape) in reshapings {
+        for (reshaping, refusal, reshape) in reshapings {
             let mut vc = issue_workload_vc(&f, &f.holder_did).await;
             reshape(&mut vc);
             let vp = present(&f.holder_key, &f.holder_did, vec![vc]).await;
@@ -1387,7 +1692,7 @@ mod tests {
             let Err(err) = verify(&f, &vp).await else {
                 panic!("{reshaping} verified");
             };
-            assert!(format!("{err:#}").contains("issued shape"), "{reshaping} refused for another reason: {err:#}");
+            assert!(format!("{err:#}").contains(refusal), "{reshaping} refused for another reason: {err:#}");
         }
     }
 
@@ -1704,6 +2009,11 @@ mod tests {
     }
 
     async fn mint_vp() -> (Value, String) {
+        mint_vp_over_credential_edited(|_| {}).await
+    }
+
+    /// A presentation the holder signs over its credential once `edit` has changed it.
+    async fn mint_vp_over_credential_edited(edit: impl FnOnce(&mut Value)) -> (Value, String) {
         let signing_key = JWK::generate_ed25519().unwrap();
         let issuer_did = two_key_peer_did(&signing_key);
         let holder_key = JWK::generate_ed25519().unwrap();
@@ -1723,6 +2033,8 @@ mod tests {
             }))
             .await
             .unwrap();
+        let mut vc = vc;
+        edit(&mut vc);
         let vp = LocalVpIssuer::new(Arc::new(LocalVpSigner::new()))
             .issue(VpIssuerPayload::Credentials(Credentials {
                 holder_key: Some(Cow::Owned(holder_key)),
@@ -2008,6 +2320,820 @@ mod tests {
         );
     }
 
+    /// `k` blank nodes, each linked to every other, so none can be told apart by the quads
+    /// that mention it.
+    fn indistinguishable_blank_nodes(k: usize) -> Value {
+        Value::Array(
+            (0..k)
+                .map(|i| {
+                    json!({
+                        "@id": format!("_:b{i}"),
+                        "https://vocab.example/link": (0..k)
+                            .filter(|j| *j != i)
+                            .map(|j| json!({ "@id": format!("_:b{j}") }))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    #[tokio::test]
+    async fn verify_vp_refuses_a_presentation_with_too_many_indistinguishable_blank_nodes() {
+        let (mut vp, _) = mint_vp().await;
+        vp["https://vocab.example/nodes"] = indistinguishable_blank_nodes(8);
+
+        let error = local_verifier()
+            .await
+            .verify_vp(&vp)
+            .await
+            .err()
+            .expect("refused");
+
+        assert!(format!("{error:#}").contains("more work to canonicalise than the gateway allows"), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn verify_vp_refuses_a_credential_with_too_many_indistinguishable_blank_nodes() {
+        let (mut vp, _) = mint_vp().await;
+        first_vc_mut(&mut vp)["credentialSubject"]["https://vocab.example/nodes"] = indistinguishable_blank_nodes(8);
+
+        let error = local_verifier()
+            .await
+            .verify_vp(&vp)
+            .await
+            .err()
+            .expect("refused");
+
+        assert!(format!("{error:#}").contains("more work to canonicalise than the gateway allows"), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn canonicalisation_bound_allows_a_few_linked_blank_nodes_and_refuses_more() {
+        let (mut vp, _) = mint_vp().await;
+
+        vp["https://vocab.example/nodes"] = indistinguishable_blank_nodes(4);
+        assert_eq!(bound_refusal(&vp).await, None, "4 linked blank nodes");
+
+        vp["https://vocab.example/nodes"] = indistinguishable_blank_nodes(6);
+        let refusal = bound_refusal(&vp)
+            .await
+            .expect("6 linked blank nodes");
+        assert!(refusal.contains("more work to canonicalise than the gateway allows"), "{refusal}");
+    }
+
+    #[tokio::test]
+    async fn canonicalisation_bound_allows_many_look_alike_blank_nodes_that_are_not_related() {
+        let (mut vp, _) = mint_vp().await;
+        vp["https://vocab.example/delegations"] = Value::Array(
+            (0..16)
+                .map(|_| json!({ "https://vocab.example/delegatedBy": { "https://vocab.example/hash": "same" } }))
+                .collect(),
+        );
+
+        assert_eq!(bound_refusal(&vp).await, None);
+    }
+
+    /// Gives each of the blank nodes `_:b0` to `_:b{k-1}` a quad of its own, which tells it apart.
+    fn blank_node_tags(k: usize) -> Value {
+        Value::Array(
+            (0..k)
+                .map(|i| json!({ "@id": format!("_:b{i}"), "https://vocab.example/tag": i.to_string() }))
+                .collect(),
+        )
+    }
+
+    /// Two graphs that cannot be told apart, each relating `times` subjects to the one blank
+    /// node `_:r`.
+    fn graphs_relating_one_blank_node(times: usize) -> Value {
+        Value::Array(
+            (0..2)
+                .map(|g| {
+                    json!({
+                        "@id": format!("_:g{g}"),
+                        "@graph": (0..times)
+                            .map(|i| json!({
+                                "@id": format!("https://subject.example/{i}"),
+                                "https://vocab.example/link": { "@id": "_:r" }
+                            }))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    fn first_proof_mut(document: &mut Value) -> &mut Value {
+        match &mut document["proof"] {
+            Value::Array(proofs) => &mut proofs[0],
+            proof => proof,
+        }
+    }
+
+    /// Verification parameters with the gateway's context loader, for expanding documents as `ssi`
+    /// does.
+    async fn expansion_parameters()
+    -> VerificationParameters<VerificationMethodDIDResolver<AnyDidMethod, AnyMethod>, ssi::json_ld::ContextLoader> {
+        expansion_environment()
+            .await
+            .unwrap()
+    }
+
+    /// Why the canonicalisation bound refuses `document`, a presentation or a credential, with a
+    /// whole budget, or `None` when it does not.
+    async fn bound_refusal(document: &Value) -> Option<String> {
+        let params = expansion_parameters().await;
+        let mut budget = CANONICALISATION_BUDGET;
+        let outcome = if document
+            .get("verifiableCredential")
+            .is_some()
+        {
+            let typed: AnyDataIntegrity<JsonPresentation<Value>> =
+                serde_json::from_value(document.clone()).expect("a Data Integrity presentation");
+            ensure_canonicalisation_is_bounded(&typed, &params, "VP", &mut budget).await
+        } else {
+            let typed: AnyDataIntegrity<JsonCredential> =
+                serde_json::from_value(document.clone()).expect("a Data Integrity credential");
+            ensure_canonicalisation_is_bounded(&typed, &params, "VC", &mut budget).await
+        };
+        outcome
+            .err()
+            .map(|error| format!("{error:#}"))
+    }
+
+    /// `count` graphs named by look-alike blank nodes in a ring: graph `i` holds `links`
+    /// statements pointing at the blank node naming graph `i + 1`.
+    fn ring_of_graphs(
+        count: usize,
+        links: usize,
+    ) -> Value {
+        Value::Array(
+            (0..count)
+                .map(|i| {
+                    json!({
+                        "@id": format!("_:n{i}"),
+                        "@graph": (0..links)
+                            .map(|j| json!({
+                                "@id": format!("https://subject.example/{j}"),
+                                "https://vocab.example/link": { "@id": format!("_:n{}", (i + 1) % count) }
+                            }))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    #[tokio::test]
+    async fn canonicalisation_bound_refuses_a_ring_whose_orderings_multiply_down_the_recursion() {
+        for (count, links) in [(3, 5), (3, 6)] {
+            let (mut vp, _) = mint_vp().await;
+            vp["https://vocab.example/graphs"] = ring_of_graphs(count, links);
+
+            let refusal = bound_refusal(&vp)
+                .await
+                .unwrap_or_else(|| panic!("a ring of {count} with {links} links must be refused"));
+
+            assert!(refusal.contains("more work to canonicalise than the gateway allows"), "{refusal}");
+        }
+    }
+
+    /// Two blank nodes that look alike, linked to each other by `links` predicates, each carrying
+    /// `text` bytes of text.
+    fn look_alike_nodes_with_large_text(
+        links: usize,
+        text: usize,
+    ) -> Value {
+        let node = |me: &str, other: &str| {
+            let mut node = serde_json::Map::new();
+            node.insert("@id".into(), json!(me));
+            node.insert("https://vocab.example/text".into(), json!("x".repeat(text)));
+            for i in 0..links {
+                node.insert(format!("https://vocab.example/link{i}"), json!({ "@id": other }));
+            }
+            Value::Object(node)
+        };
+        json!([node("_:y", "_:r"), node("_:r", "_:y")])
+    }
+
+    #[tokio::test]
+    async fn canonicalisation_bound_counts_the_size_of_what_canonicalisation_hashes_again() {
+        let (mut vp, _) = mint_vp().await;
+        vp["https://vocab.example/nodes"] = look_alike_nodes_with_large_text(100, 1_000);
+
+        let refusal = bound_refusal(&vp)
+            .await
+            .expect("hashing two large nodes hundreds of times is more work than the gateway allows");
+
+        assert!(refusal.contains("more work to canonicalise than the gateway allows"), "{refusal}");
+    }
+
+    #[tokio::test]
+    async fn canonicalisation_bound_refuses_a_blank_node_named_like_a_canonical_label() {
+        let (mut vp, _) = mint_vp().await;
+        vp["https://vocab.example/node"] = json!({ "@id": "_:c14n0", "https://vocab.example/tag": "a" });
+
+        let refusal = bound_refusal(&vp)
+            .await
+            .expect("a caller cannot choose the labels canonicalisation issues");
+
+        assert!(refusal.contains("names a blank node like a canonical label"), "{refusal}");
+    }
+
+    #[tokio::test]
+    async fn canonicalisation_bound_refuses_blank_nodes_told_apart_only_inside_the_proof() {
+        let (mut vp, _) = mint_vp().await;
+        vp["https://vocab.example/nodes"] = indistinguishable_blank_nodes(8);
+        first_proof_mut(&mut vp)["https://vocab.example/tags"] = blank_node_tags(8);
+
+        let refusal = bound_refusal(&vp)
+            .await
+            .expect("the presentation without its proof is what is canonicalised");
+
+        assert!(refusal.contains("more work to canonicalise than the gateway allows"), "{refusal}");
+    }
+
+    #[tokio::test]
+    async fn canonicalisation_bound_refuses_blank_nodes_in_the_proof_told_apart_only_outside_it() {
+        let (mut vp, _) = mint_vp().await;
+        first_proof_mut(&mut vp)["https://vocab.example/nodes"] = indistinguishable_blank_nodes(8);
+        vp["https://vocab.example/tags"] = blank_node_tags(8);
+
+        let refusal = bound_refusal(&vp)
+            .await
+            .expect("the proof is canonicalised on its own");
+
+        assert!(refusal.contains("more work to canonicalise than the gateway allows"), "{refusal}");
+    }
+
+    #[tokio::test]
+    async fn canonicalisation_bound_refuses_a_blank_node_related_to_another_too_many_times() {
+        let (mut vp, _) = mint_vp().await;
+        vp["https://vocab.example/graphs"] = graphs_relating_one_blank_node(7);
+
+        let refusal = bound_refusal(&vp)
+            .await
+            .expect("over the limit");
+
+        assert!(refusal.contains("more work to canonicalise than the gateway allows"), "{refusal}");
+    }
+
+    #[tokio::test]
+    async fn canonicalisation_bound_allows_a_blank_node_related_to_another_a_few_times() {
+        let (mut vp, _) = mint_vp().await;
+        vp["https://vocab.example/graphs"] = graphs_relating_one_blank_node(5);
+
+        assert_eq!(bound_refusal(&vp).await, None);
+    }
+
+    #[tokio::test]
+    async fn verify_vp_refuses_a_credential_whose_blank_nodes_only_its_own_proof_tells_apart() {
+        let (vp, _) = mint_vp_over_credential_edited(|vc| {
+            vc["credentialSubject"]["https://vocab.example/nodes"] = indistinguishable_blank_nodes(8);
+            first_proof_mut(vc)["https://vocab.example/tags"] = blank_node_tags(8);
+        })
+        .await;
+
+        let refusal = local_verifier()
+            .await
+            .verify_vp(&vp)
+            .await
+            .err()
+            .map(|error| format!("{error:#}"))
+            .expect("refused");
+
+        assert!(refusal.contains("VC[0]"), "{refusal}");
+        assert!(refusal.contains("more work to canonicalise than the gateway allows"), "{refusal}");
+    }
+
+    #[test]
+    fn proof_dates_refuse_a_date_that_is_not_text() {
+        for name in ["expires", "created"] {
+            let proof = json!({ name: 1_700_000_000 });
+
+            let credential = verify_vc_proof_dates(&proof, "VC[0]").expect_err("credential proof");
+            let presentation = verify_vp_proof_lifetime(&proof).expect_err("presentation proof");
+
+            assert!(format!("{credential:#}").contains(&format!("{name} is not a date")), "{credential:#}");
+            assert!(format!("{presentation:#}").contains(&format!("{name} is not a date")), "{presentation:#}");
+        }
+    }
+
+    async fn refusal_of(vp: &Value) -> String {
+        let error = local_verifier()
+            .await
+            .verify_vp(vp)
+            .await
+            .err()
+            .expect("refused");
+        format!("{error:#}")
+    }
+
+    #[tokio::test]
+    async fn verify_vp_refuses_a_presentation_with_more_credentials_than_the_limit() {
+        let (mut vp, _) = mint_vp().await;
+        let credential = first_vc_mut(&mut vp).clone();
+        vp["verifiableCredential"] = json!(vec![credential; MAX_PRESENTATION_CREDENTIALS + 1]);
+
+        let refusal = refusal_of(&vp).await;
+
+        assert!(refusal.contains("carries more than 16 credentials"), "{refusal}");
+    }
+
+    #[tokio::test]
+    async fn verify_vp_refuses_a_credential_with_more_proofs_than_the_limit() {
+        let (mut vp, _) = mint_vp().await;
+        let credential = first_vc_mut(&mut vp);
+        let proof = credential["proof"].clone();
+        credential["proof"] = json!(vec![proof; MAX_CREDENTIAL_PROOFS + 1]);
+
+        let refusal = refusal_of(&vp).await;
+
+        assert!(refusal.contains("VC[0] carries more than 4 proofs"), "{refusal}");
+    }
+
+    #[tokio::test]
+    async fn verify_vp_refuses_a_credential_with_more_status_entries_than_the_limit() {
+        let (mut vp, _) = mint_vp().await;
+        let entry = json!({ "type": "BitstringStatusListEntry", "statusPurpose": "revocation" });
+        first_vc_mut(&mut vp)["credentialStatus"] = json!(vec![entry; MAX_CREDENTIAL_STATUS_ENTRIES + 1]);
+
+        let refusal = refusal_of(&vp).await;
+
+        assert!(refusal.contains("VC[0] carries more than 8 status entries"), "{refusal}");
+    }
+
+    #[tokio::test]
+    async fn verify_vp_refuses_a_credential_whose_proof_has_expired() {
+        let (mut vp, _) = mint_vp().await;
+        first_vc_mut(&mut vp)["proof"]["expires"] = json!((Utc::now() - Duration::minutes(1)).to_rfc3339());
+
+        let refusal = refusal_of(&vp).await;
+
+        assert!(refusal.contains("VC[0] proof has expired"), "{refusal}");
+    }
+
+    #[tokio::test]
+    async fn verify_vp_refuses_a_credential_whose_proof_is_created_in_the_future() {
+        let (mut vp, _) = mint_vp().await;
+        first_vc_mut(&mut vp)["proof"]["created"] = json!((Utc::now() + Duration::minutes(10)).to_rfc3339());
+
+        let refusal = refusal_of(&vp).await;
+
+        assert!(refusal.contains("VC[0] proof is created in the future"), "{refusal}");
+    }
+
+    #[test]
+    fn credential_proof_dates_accept_a_long_lived_proof_created_within_clock_skew() {
+        let proof = json!({
+            "created": (Utc::now() + Duration::seconds(VP_CLOCK_SKEW_SECONDS - 10)).to_rfc3339(),
+            "expires": (Utc::now() + Duration::days(365)).to_rfc3339(),
+        });
+
+        verify_vc_proof_dates(&proof, "VC[0]").expect("a credential proof may live long");
+    }
+
+    #[test]
+    fn credential_proof_dates_accept_a_proof_without_dates() {
+        verify_vc_proof_dates(&json!({ "type": "DataIntegrityProof" }), "VC[0]").expect("no dates to check");
+    }
+
+    #[test]
+    fn credential_proof_dates_refuse_an_unreadable_date() {
+        verify_vc_proof_dates(&json!({ "expires": "tomorrow" }), "VC[0]").expect_err("an unreadable expires");
+    }
+
+    #[test]
+    fn presentation_size_accepts_the_limit_and_refuses_a_byte_more() {
+        let padding = MAX_PRESENTATION_BYTES - r#"{"p":""}"#.len();
+        let at_limit = json!({ "p": "x".repeat(padding) });
+        let over_limit = json!({ "p": "x".repeat(padding + 1) });
+
+        check_presentation_size(&at_limit).expect("at the limit");
+        let refusal = check_presentation_size(&over_limit).expect_err("over the limit");
+
+        assert!(format!("{refusal:#}").contains("larger than the 256 KiB the gateway verifies"), "{refusal:#}");
+    }
+
+    #[tokio::test]
+    async fn verify_vp_refuses_a_presentation_over_the_size_limit_before_reading_it() {
+        let (mut vp, _) = mint_vp().await;
+        vp["https://vocab.example/padding"] = json!("x".repeat(MAX_PRESENTATION_BYTES));
+
+        let refusal = local_verifier()
+            .await
+            .verify_vp(&vp)
+            .await
+            .err()
+            .map(|error| format!("{error:#}"))
+            .expect("refused");
+
+        assert!(refusal.contains("larger than the 256 KiB the gateway verifies"), "{refusal}");
+    }
+
+    #[test]
+    fn document_limits_accept_a_presentation_at_every_limit() {
+        let proof = json!({ "type": "DataIntegrityProof" });
+        let credential = json!({
+            "proof": vec![proof; MAX_CREDENTIAL_PROOFS],
+            "credentialStatus": vec![json!({}); MAX_CREDENTIAL_STATUS_ENTRIES],
+        });
+        let credentials = vec![&credential; MAX_PRESENTATION_CREDENTIALS];
+
+        check_document_limits(&credentials).expect("at every limit");
+    }
+
+    #[test]
+    fn document_limits_count_a_single_status_entry_as_one() {
+        let credential = json!({ "credentialStatus": { "type": "BitstringStatusListEntry" } });
+
+        check_document_limits(&[&credential]).expect("one status entry");
+    }
+
+    /// `quads` with each blank node replaced by its label in `labels`, sorted: the canonical form,
+    /// which does not depend on which of two interchangeable blank nodes got which label.
+    fn canonical_form(
+        quads: &[ssi::rdf::LexicalQuad],
+        labels: &[(ssi::json_ld::rdf_types::BlankIdBuf, ssi::json_ld::rdf_types::BlankIdBuf)],
+    ) -> Vec<String> {
+        use ssi::rdf::urdna2015::BlankNodeComponentsMut;
+        let labels: HashMap<_, _> = labels
+            .iter()
+            .cloned()
+            .collect();
+        let mut lines: Vec<String> = quads
+            .iter()
+            .map(|quad| {
+                let mut quad = quad.clone();
+                for blank_node in quad.blank_node_components_mut() {
+                    *blank_node = labels[&*blank_node].clone();
+                }
+                format!("{quad:?}")
+            })
+            .collect();
+        lines.sort();
+        lines.dedup();
+        lines
+    }
+
+    /// The copy of the algorithm the budget counts canonicalises a document as `ssi-rdf` does.
+    #[tokio::test]
+    async fn the_counted_canonicalisation_gives_the_canonical_form_ssi_gives() {
+        let params = expansion_parameters().await;
+        let same = Value::Array(
+            (0..16)
+                .map(|_| json!({ "https://vocab.example/delegatedBy": { "https://vocab.example/hash": "same" } }))
+                .collect(),
+        );
+        for (label, shape) in [
+            ("gateway presentation", None),
+            ("look-alike delegations", Some(same)),
+            ("4 linked blank nodes", Some(indistinguishable_blank_nodes(4))),
+            ("repeated links", Some(graphs_relating_one_blank_node(4))),
+            ("ring", Some(ring_of_graphs(3, 3))),
+        ] {
+            let (mut vp, _) = mint_vp().await;
+            if let Some(shape) = shape {
+                vp["https://vocab.example/nodes"] = shape;
+            }
+            let typed: AnyDataIntegrity<JsonPresentation<Value>> = serde_json::from_value(vp.clone()).unwrap();
+            let quads = graphs_ssi_canonicalises(&typed, &params, "VP")
+                .await
+                .unwrap()
+                .claims;
+
+            let ssi: Vec<_> = ssi::rdf::urdna2015::normalize(
+                quads
+                    .iter()
+                    .map(|quad| quad.as_lexical_quad_ref()),
+            )
+            .into_substitution()
+            .into_iter()
+            .collect();
+
+            let counted = super::super::canonicalisation_budget::canonical_labels(&quads);
+
+            assert_eq!(canonical_form(&quads, &counted), canonical_form(&quads, &ssi), "{label}");
+            for (counted, ssi) in super::super::canonicalisation_budget::n_degree_hashes(&quads) {
+                assert_eq!(counted, ssi, "{label}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn canonicalisation_bound_counts_a_statement_repeated_in_the_proof_once() {
+        let (mut vp, _) = mint_vp().await;
+        let nodes: Vec<Value> = (0..7)
+            .map(|i| {
+                json!({
+                    "@id": format!("_:b{i}"),
+                    "https://vocab.example/tag": vec!["same"; i + 1],
+                    "https://vocab.example/link": (0..7)
+                        .filter(|j| *j != i)
+                        .map(|j| json!({ "@id": format!("_:b{j}") }))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        first_proof_mut(&mut vp)["https://vocab.example/nodes"] = Value::Array(nodes);
+
+        let refusal = bound_refusal(&vp)
+            .await
+            .expect("a statement repeated in a proof tells no blank nodes apart");
+
+        assert!(refusal.contains("more work to canonicalise than the gateway allows"), "{refusal}");
+    }
+
+    #[tokio::test]
+    async fn canonicalisation_budget_is_shared_by_a_presentation_and_its_credentials() {
+        let (vp, _) = mint_vp_over_credential_edited(|vc| {
+            vc["credentialSubject"]["https://vocab.example/graphs"] = ring_of_graphs(3, 3);
+        })
+        .await;
+        let credential = match &vp["verifiableCredential"] {
+            Value::Array(credentials) => credentials[0].clone(),
+            credential => credential.clone(),
+        };
+        assert_eq!(bound_refusal(&vp).await, None, "the presentation alone is within the budget");
+        assert_eq!(bound_refusal(&credential).await, None, "the credential alone is within the budget");
+
+        let refusal = local_verifier()
+            .await
+            .verify_vp(&vp)
+            .await
+            .err()
+            .map(|error| format!("{error:#}"))
+            .expect("the presentation and its credential together spend more than one budget");
+
+        assert!(refusal.contains("VC[0]"), "{refusal}");
+        assert!(refusal.contains("more work to canonicalise than the gateway allows"), "{refusal}");
+    }
+
+    /// Gives `vp` a proof of a suite signed with `jws`, under a context that makes `proofValue` an
+    /// ordinary term, holding `nodes`. Such a suite canonicalises every property of its proof but
+    /// `jws`.
+    fn jws_proof_with_a_proof_value(
+        vp: &mut Value,
+        nodes: Value,
+    ) {
+        let key = JWK::generate_ed25519().unwrap();
+        let did = ssi::dids::DIDJWK::generate(&key.to_public());
+        vp["holder"] = json!(did.to_string());
+        let mut contexts = match vp["@context"].clone() {
+            Value::Array(contexts) => contexts,
+            context => vec![context],
+        };
+        contexts.push(json!({
+            "JsonWebSignature2020": "https://w3id.org/security#JsonWebSignature2020",
+            "jws": "https://w3id.org/security#jws",
+            "created": { "@id": "http://purl.org/dc/terms/created", "@type": "http://www.w3.org/2001/XMLSchema#dateTime" },
+            "verificationMethod": { "@id": "https://w3id.org/security#verificationMethod", "@type": "@id" },
+            "proofPurpose": { "@id": "https://w3id.org/security#proofPurpose", "@type": "@vocab" },
+            "authentication": "https://w3id.org/security#authenticationMethod",
+            "proofValue": "https://vocab.example/proofValue"
+        }));
+        vp["@context"] = Value::Array(contexts);
+        vp["proof"] = json!({
+            "type": "JsonWebSignature2020",
+            "created": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "verificationMethod": format!("{did}#0"),
+            "proofPurpose": "authentication",
+            "jws": "eyJhbGciOiJFZERTQSIsImI2NCI6ZmFsc2UsImNyaXQiOlsiYjY0Il19..AAAA",
+            "proofValue": nodes,
+        });
+    }
+
+    #[tokio::test]
+    async fn canonicalisation_bound_counts_a_proof_value_a_jws_proof_keeps() {
+        let (mut vp, _) = mint_vp().await;
+        jws_proof_with_a_proof_value(&mut vp, indistinguishable_blank_nodes(7));
+
+        let refusal = bound_refusal(&vp)
+            .await
+            .expect("a suite signed with jws canonicalises the proofValue of its proof");
+
+        assert!(refusal.contains("more work to canonicalise than the gateway allows"), "{refusal}");
+    }
+
+    #[tokio::test]
+    async fn canonicalisation_bound_charges_the_claims_once_for_each_proof() {
+        let (mut vp, _) = mint_vp().await;
+        vp["https://vocab.example/graphs"] = ring_of_graphs(3, 3);
+        assert_eq!(bound_refusal(&vp).await, None, "one proof checks the claims once");
+        let proof = first_proof_mut(&mut vp).clone();
+        vp["proof"] = json!([proof.clone(), proof]);
+
+        let refusal = bound_refusal(&vp)
+            .await
+            .expect("two proofs check the claims twice");
+
+        assert!(refusal.contains("more work to canonicalise than the gateway allows"), "{refusal}");
+    }
+
+    #[tokio::test]
+    async fn canonicalisation_bound_counts_hashing_a_large_node_that_stands_alone() {
+        let (mut vp, _) = mint_vp().await;
+        vp["https://vocab.example/node"] = json!({ "https://vocab.example/text": "a".repeat(200_000) });
+        assert_eq!(bound_refusal(&vp).await, None, "one proof hashes the node once");
+        let proof = first_proof_mut(&mut vp).clone();
+        vp["proof"] = json!([proof.clone(), proof.clone(), proof.clone(), proof]);
+
+        let refusal = bound_refusal(&vp)
+            .await
+            .expect("four proofs hash 200 KB four times, more than the budget allows");
+
+        assert!(refusal.contains("more work to canonicalise than the gateway allows"), "{refusal}");
+    }
+
+    #[tokio::test]
+    async fn verifies_json_data_that_holds_a_context_key() {
+        let f = fixture().await;
+        let signer = Arc::new(LocalVcSigner::new(f.issuer_config.clone()));
+        let mut binding = sample_workload_binding();
+        binding["caller"]["fields"]["claims"] = json!({ "@context": { "source": "https://idp.example.test" } });
+        binding["intent"] = json!({ "@context": "https://intent.example.test", "action": "buy" });
+        let vc = LocalVcIssuer::new(f.issuer_config.clone(), signer)
+            .with_contexts(crate::identity::ssi::vc_issuer::CredentialContexts::Published)
+            .issue(IssueVcPayload::AgentIdentity(AgentIdentity {
+                did: Cow::Borrowed(&f.holder_did),
+                identity_fields: Cow::Owned(HashMap::from([(
+                    "profile".to_string(),
+                    json!({ "@context": { "name": "https://schema.example.test/name" } }),
+                )])),
+                workload_binding: Some(binding),
+                display_name: None,
+            }))
+            .await
+            .expect("issuance succeeds");
+        let vp = present(&f.holder_key, &f.holder_did, vec![vc]).await;
+
+        verify(&f, &vp)
+            .await
+            .expect("a context key inside JSON data is data, not a context");
+    }
+
+    #[test]
+    fn a_context_under_a_json_term_counts_only_where_a_named_context_declares_the_term() {
+        let inline = json!({ "@context": { "term": "https://vocab.example/term" } });
+        let named = |context: &str, body: Value| {
+            let mut document = json!({ "@context": ["https://www.w3.org/ns/credentials/v2", context] });
+            document
+                .as_object_mut()
+                .unwrap()
+                .extend(
+                    body.as_object()
+                        .unwrap()
+                        .clone(),
+                );
+            document
+        };
+        let identity = crate::identity::ssi::context::CTX_AGENT_IDENTITY_URL;
+        let workload = crate::identity::ssi::context::CTX_WORKLOAD_ATTESTATION_URL;
+
+        assert!(names_its_contexts_only(&named(identity, json!({ "identityFields": inline }))));
+        assert!(names_its_contexts_only(&named(
+            workload,
+            json!({ "workloadBinding": { "caller": { "fields": inline } } })
+        )));
+        assert!(
+            !names_its_contexts_only(&named(workload, json!({ "identityFields": inline }))),
+            "no named context makes it data"
+        );
+        assert!(
+            !names_its_contexts_only(&named(workload, json!({ "fields": inline }))),
+            "fields is data only inside a caller"
+        );
+        assert!(
+            !names_its_contexts_only(&named(identity, json!({ "ai:identityFields": inline }))),
+            "only the term itself is data"
+        );
+    }
+
+    #[test]
+    fn a_context_under_a_term_another_named_context_does_not_declare_a_json_literal_counts() {
+        let inline = json!({ "@context": { "term": "https://vocab.example/term" } });
+        let v2 = "https://www.w3.org/ns/credentials/v2";
+        let delegation_v1 = crate::identity::ssi::context::CTX_DELEGATION_V1_URL;
+        let delegation = crate::identity::ssi::context::CTX_AGENT_DELEGATION_URL;
+
+        assert!(
+            !names_its_contexts_only(&json!({
+                "@context": [v2, delegation_v1, delegation],
+                "credentialSubject": { "delegatedBy": inline },
+            })),
+            "a later context in the same list redefines the term"
+        );
+        assert!(
+            !names_its_contexts_only(&json!({
+                "@context": [v2, delegation_v1],
+                "credentialSubject": { "@context": delegation, "resource": inline },
+            })),
+            "a context named on a nested node redefines the term"
+        );
+    }
+
+    #[test]
+    fn a_context_under_a_json_term_counts_below_a_context_the_gateway_does_not_carry() {
+        let inline = json!({ "@context": { "term": "https://vocab.example/term" } });
+        let identity = crate::identity::ssi::context::CTX_AGENT_IDENTITY_URL;
+
+        assert!(!names_its_contexts_only(&json!({
+            "@context": ["https://www.w3.org/ns/credentials/v2", identity, "https://w3id.org/security/data-integrity/v2"],
+            "identityFields": inline,
+        })));
+        assert!(!names_its_contexts_only(&json!({
+            "@context": ["https://w3id.org/security/data-integrity/v2"],
+            "credentialSubject": { "@context": identity, "identityFields": inline },
+        })));
+    }
+
+    #[tokio::test]
+    async fn refuses_a_context_the_document_defines() {
+        let f = fixture().await;
+        let (mut vp, _) = mint_vp().await;
+        vp["@context"]
+            .as_array_mut()
+            .expect("a list of contexts")
+            .push(json!({ "term": "https://vocab.example/term" }));
+
+        let Err(refusal) = verify(&f, &vp).await else {
+            panic!("a context the document defines itself is refused");
+        };
+
+        assert!(refusal.contains("defines a JSON-LD context of its own"), "{refusal}");
+    }
+
+    #[tokio::test]
+    async fn refuses_a_context_a_node_inside_the_document_defines() {
+        let f = fixture().await;
+        let (mut vp, _) = mint_vp().await;
+        vp["https://vocab.example/node"] = json!({
+            "@context": { "term": "https://vocab.example/term" },
+            "term": "a"
+        });
+
+        let Err(refusal) = verify(&f, &vp).await else {
+            panic!("a context a nested node defines is refused");
+        };
+
+        assert!(refusal.contains("defines a JSON-LD context of its own"), "{refusal}");
+    }
+
+    /// A delegation credential the gateway issues for `provider` with `scopes`, unsigned.
+    async fn delegation_credential(
+        provider: &str,
+        scopes: &[&str],
+    ) -> Value {
+        let mut issuing = crate::delegation_vault::test_support::provider(provider, None);
+        issuing.provider_id = provider.to_string();
+        crate::delegation_vault::oauth::build_delegation_vc(
+            "did:example:gateway",
+            "did:example:alpha",
+            "sha256:alpha",
+            &issuing,
+            &scopes
+                .iter()
+                .map(|scope| scope.to_string())
+                .collect::<Vec<_>>(),
+            Some(Utc::now() + Duration::hours(1)),
+            None,
+        )
+        .await
+        .expect("delegation credential")
+    }
+
+    #[tokio::test]
+    async fn canonicalisation_budget_allows_sixteen_delegation_credentials_for_different_providers() {
+        let (mut vp, _) = mint_vp().await;
+        let mut credentials = Vec::new();
+        for i in 0..16 {
+            credentials.push(delegation_credential(&format!("cp-{i}"), &["repo", "read"]).await);
+        }
+        vp["verifiableCredential"] = Value::Array(credentials);
+
+        assert_eq!(bound_refusal(&vp).await, None);
+    }
+
+    #[tokio::test]
+    async fn canonicalisation_budget_is_spent_by_two_delegation_credentials_with_the_same_three_scopes() {
+        let (mut vp, _) = mint_vp().await;
+        let credential = delegation_credential("cp-alpha", &["repo", "read", "write"]).await;
+        vp["verifiableCredential"] = json!([credential.clone(), credential]);
+
+        let refusal = bound_refusal(&vp)
+            .await
+            .expect("their shared resource object has too many orderings to try");
+
+        assert!(refusal.contains("more work to canonicalise than the gateway allows"), "{refusal}");
+    }
+
+    #[tokio::test]
+    async fn canonicalisation_bound_passes_a_presentation_the_gateway_signs() {
+        let (vp, _) = mint_vp().await;
+
+        assert_eq!(bound_refusal(&vp).await, None, "a gateway presentation takes almost no work to canonicalise");
+    }
+
     // ─── `eddsa-jcs-2022` (the suite the Verifiable Trust Agent produces) ───
     //
     // `ssi` implements no JCS cryptosuite, so these credentials are signed with
@@ -2266,6 +3392,33 @@ mod tests {
             .expect("JCS needs no JSON-LD expansion, so the custom context is irrelevant");
     }
 
+    #[tokio::test]
+    async fn refuses_a_credential_too_costly_to_canonicalise_before_checking_a_jcs_holder_proof() {
+        let f = fixture().await;
+        let (holder_key, holder_did, holder_vm) = did_key_identity();
+        let (signed, _) = mint_vp().await;
+        let mut credential = match &signed["verifiableCredential"] {
+            Value::Array(credentials) => credentials[0].clone(),
+            credential => credential.clone(),
+        };
+        credential["https://vocab.example/nodes"] = indistinguishable_blank_nodes(8);
+        let unsigned_vp = json!({
+            "@context": ["https://www.w3.org/ns/credentials/v2"],
+            "type": ["VerifiablePresentation"],
+            "holder": holder_did,
+            "verifiableCredential": [credential],
+            "id": "urn:uuid:7a7a0000-0000-4000-8000-000000000003",
+        });
+        let mut vp = sign_jcs(unsigned_vp, &holder_key, &holder_did, &holder_vm, "authentication").await;
+        vp["proof"]["proofValue"] = json!("z1111111111111111111111111111111111111111111111111111111111111111");
+
+        let Err(refusal) = verify(&f, &vp).await else {
+            panic!("a credential too costly to canonicalise is refused");
+        };
+
+        assert!(refusal.contains("VC[0] would take more work to canonicalise than the gateway allows"), "{refusal}");
+    }
+
     /// The gateway's own invariant — a proof key must belong to the issuer —
     /// is enforced for JCS exactly as it is for RDFC. This is the check that
     /// must never differ between the two paths.
@@ -2316,6 +3469,188 @@ mod tests {
             .err()
             .expect("a mutated JCS credential must fail verification");
         assert!(err.contains("verification failed") || err.contains("InvalidSignature"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_jcs_presentation_whose_credentials_leave_no_room_to_pass_them_on_still_verifies() {
+        let f = fixture().await;
+        let (issuer_key, issuer_did, issuer_vm) = did_key_identity();
+        let (holder_key, holder_did, holder_vm) = did_key_identity();
+        let mut unsigned_vc = unsigned_agent_vc(&holder_did, &issuer_did);
+        unsigned_vc["credentialSubject"]["identityFields"]["notes"] = json!("x".repeat(225 * 1024));
+        let vc = sign_jcs(unsigned_vc, &issuer_key, &issuer_did, &issuer_vm, "assertionMethod").await;
+        let unsigned_vp = json!({
+            "@context": ["https://www.w3.org/ns/credentials/v2"],
+            "type": ["VerifiablePresentation"],
+            "holder": holder_did,
+            "verifiableCredential": [vc],
+            "id": "urn:uuid:7a7a0000-0000-4000-8000-000000000003",
+        });
+        let vp = sign_jcs(unsigned_vp, &holder_key, &holder_did, &holder_vm, "authentication").await;
+
+        verify(&f, &vp)
+            .await
+            .expect("a presentation within 256 KiB verifies");
+        let refusal = check_credentials_to_pass_on(std::slice::from_ref(&vp["verifiableCredential"][0]))
+            .expect_err("the gateway's own credential would not fit beside it");
+
+        assert!(
+            refusal
+                .to_string()
+                .contains("224 KiB"),
+            "{refusal}"
+        );
+    }
+
+    /// A JCS presentation over one JCS credential whose subject carries `nodes`, both self-signed.
+    async fn jcs_binding_over_subject_value(
+        property: &str,
+        nodes: Value,
+    ) -> Value {
+        let (issuer_key, issuer_did, issuer_vm) = did_key_identity();
+        let (holder_key, holder_did, holder_vm) = did_key_identity();
+        let mut unsigned_vc = unsigned_agent_vc(&holder_did, &issuer_did);
+        unsigned_vc["credentialSubject"][property] = nodes;
+        let vc = sign_jcs(unsigned_vc, &issuer_key, &issuer_did, &issuer_vm, "assertionMethod").await;
+        let unsigned_vp = json!({
+            "@context": ["https://www.w3.org/ns/credentials/v2"],
+            "type": ["VerifiablePresentation"],
+            "holder": holder_did,
+            "verifiableCredential": [vc],
+            "id": "urn:uuid:7a7a0000-0000-4000-8000-000000000004",
+        });
+        sign_jcs(unsigned_vp, &holder_key, &holder_did, &holder_vm, "authentication").await
+    }
+
+    #[tokio::test]
+    async fn a_jcs_credential_too_costly_to_canonicalise_where_the_gateway_signs_it_is_not_passed_on() {
+        let f = fixture().await;
+        let vp = jcs_binding_over_subject_value("https://vocab.example/nodes", indistinguishable_blank_nodes(6)).await;
+        let verified = verify(&f, &vp)
+            .await
+            .expect("a JCS presentation is not canonicalised to verify it");
+        check_credentials_to_pass_on(&verified.raw_credentials).expect("few and small enough to pass on");
+
+        let refusal = check_credentials_to_pass_on_are_bounded(&verified.raw_credentials)
+            .await
+            .expect_err("the gateway would canonicalise it when it signs");
+
+        assert!(
+            refusal
+                .to_string()
+                .contains("would take more work to canonicalise than the gateway allows"),
+            "{refusal}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_jcs_credential_that_defines_a_context_of_its_own_is_not_passed_on() {
+        let f = fixture().await;
+        let vp = jcs_binding_over_subject_value(
+            "extra",
+            json!({ "@context": { "term": "https://vocab.example/term" }, "term": "a" }),
+        )
+        .await;
+        let verified = verify(&f, &vp)
+            .await
+            .expect("a JCS presentation is not expanded to verify it");
+
+        let refusal = check_credentials_to_pass_on_are_bounded(&verified.raw_credentials)
+            .await
+            .expect_err("the gateway would expand it when it signs");
+
+        assert!(
+            refusal
+                .to_string()
+                .contains("defines a JSON-LD context of its own"),
+            "{refusal}"
+        );
+    }
+
+    /// `credential` with an `eddsa-rdfc-2022` proof of its own that is never checked.
+    fn with_unchecked_proof(mut credential: Value) -> Value {
+        credential["proof"] = json!({
+            "type": "DataIntegrityProof",
+            "cryptosuite": "eddsa-rdfc-2022",
+            "created": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "verificationMethod": "did:example:gateway#key-1",
+            "proofPurpose": "assertionMethod",
+            "proofValue": format!("z{}", uuid::Uuid::new_v4().simple()),
+        });
+        credential
+    }
+
+    #[tokio::test]
+    async fn credentials_cheap_to_canonicalise_alone_but_costly_together_are_not_passed_on() {
+        let credential = with_unchecked_proof(delegation_credential("cp-alpha", &["repo", "read", "write"]).await);
+        assert_eq!(bound_refusal(&credential).await, None, "one alone is within the budget");
+
+        let refusal = check_credentials_to_pass_on_are_bounded(&[credential.clone(), credential])
+            .await
+            .expect_err("together they take more work than the gateway allows");
+
+        assert!(
+            refusal
+                .to_string()
+                .contains("more work to canonicalise"),
+            "{refusal}"
+        );
+    }
+
+    /// The steps the canonicalisation bound takes for `presentation` and its credentials.
+    async fn steps_to_canonicalise(presentation: &Value) -> u64 {
+        let credentials = match &presentation["verifiableCredential"] {
+            Value::Array(credentials) => credentials
+                .iter()
+                .collect::<Vec<_>>(),
+            credential => vec![credential],
+        };
+        let mut budget = CANONICALISATION_BUDGET;
+        documents_for_ssi(
+            presentation,
+            &credentials,
+            &expansion_environment()
+                .await
+                .unwrap(),
+            &mut budget,
+        )
+        .await
+        .expect("within the budget");
+        CANONICALISATION_BUDGET - budget
+    }
+
+    #[tokio::test]
+    async fn credentials_passed_on_leave_room_for_the_credential_the_gateway_adds() {
+        let f = fixture().await;
+        let (issuer_key, issuer_did, issuer_vm) = did_key_identity();
+        let mut passed_on = vec![
+            issue_vc(&f, &f.holder_did).await,
+            sign_jcs(
+                unsigned_agent_vc(&f.holder_did, &issuer_did),
+                &issuer_key,
+                &issuer_did,
+                &issuer_vm,
+                "assertionMethod",
+            )
+            .await,
+        ];
+        for i in 0..4 {
+            passed_on.push(with_unchecked_proof(delegation_credential(&format!("cp-{i}"), &["repo", "read"]).await));
+        }
+        check_credentials_to_pass_on_are_bounded(&passed_on)
+            .await
+            .expect("credentials a gateway issues are passed on");
+
+        let mut signed_credentials = vec![issue_vc(&f, &f.holder_did).await];
+        signed_credentials.extend(passed_on.clone());
+        let signed = present(&f.holder_key, &f.holder_did, signed_credentials).await;
+        let checked = steps_to_canonicalise(&presentation_passing_on(&passed_on)).await;
+        let spent = steps_to_canonicalise(&signed).await;
+
+        assert!(
+            spent <= checked + PASSED_ON_HEADROOM_STEPS,
+            "the gateway's presentation took {spent} steps, {checked} checked before it added its own credential"
+        );
     }
 
     /// A JCS presentation is what an agent whose key lives in a VTA makes — the holder proof moves to the

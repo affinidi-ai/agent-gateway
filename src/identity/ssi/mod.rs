@@ -1,3 +1,4 @@
+pub mod canonicalisation_budget;
 pub mod context;
 pub mod di_jcs;
 pub mod did_utils;

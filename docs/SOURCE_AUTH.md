@@ -1814,14 +1814,59 @@ sender's DID, and otherwise sends the answer without one.
 At an Access Point a presentation whose `domain` names no receiver it expects refuses the request
 with `422` `Invalid identity presentation` (`Invalid MCP identity presentation` on an MCP
 surface), and at the token exchange with `invalid_grant` `VP subject_token does not name this
-gateway as its receiver`.
+gateway as its receiver`. The receiver is read from the proofs before any signature is checked, so
+a presentation addressed elsewhere is refused without being verified, whether or not its
+signatures hold. A Fabric answer's receiver is still checked after verification.
 
 A presentation's proof may expire at most 5 minutes after it is verified, plus 2 minutes of
 clock skew. A proof with both `created` and `expires` may span at most 5 minutes plus 2 minutes
 of clock skew between them. No proof may be created more than 2 minutes ahead of the gateway's
 clock. A proof with `expires` but no `created` is bounded only by its `expires`, so it is accepted
 in the last 7 minutes before it expires. The gateway mints its own presentations with `created`
-and a 5 minute lifetime.
+and a 5 minute lifetime. A credential's proof may live as long as its issuer chose, but a
+presentation is refused when a credential proof's `expires` has passed or its `created` is more
+than 2 minutes ahead of the gateway's clock, before any signature is checked. A `created` or
+`expires` on any proof that is not a date written as text is refused the same way.
+
+A presentation may take at most 256 KiB written as JSON, and carry at most 16 credentials, each
+with at most 4 proofs and 8 `credentialStatus` entries. One that is larger or carries more is
+refused before any of its credentials is resolved or verified, like a bad signature. The gateway's
+own presentations take 1 to 13 KB. The gateway passes on the credentials of an identity binding
+presentation after its own credential, in the presentation it signs for the request it forwards or
+the answer, so an identity binding presentation of more than 15 credentials, or whose credentials
+take more than 224 KiB written as JSON, gives no binding. That leaves room for the gateway's own
+credential and proofs, and is checked before the binding presentation is verified. Each gateway a
+request passes through adds its own credential, so a binding of 15 credentials is passed on by the
+first gateway and gives no binding at the next.
+
+Before it canonicalises a presentation or credential signed in an RDF-canonicalised format
+(`eddsa-rdfc-2022` and the other `ssi` formats; not the JCS ones), the gateway runs the same
+canonicalisation on each graph `ssi` builds for it, counting its steps: the document without its
+proofs, which for a presentation holds its credentials, once for each proof `ssi` checks, and each
+proof's configuration on its own. Every graph of the presentation and its credentials is counted
+before any DID is resolved or signature checked. A document `ssi` canonicalises must name each
+JSON-LD context it uses by its URL; one that defines a context of its own, at any depth, is refused
+before it is expanded. A value under a term the gateway's own contexts declare a JSON literal
+(`"@type": "@json"`, such as `identityFields` or a workload binding's caller `fields`) is data that
+is signed as written, so an `@context` key inside it is not a context and is accepted. That holds
+only for a term every one of the gateway's contexts that defines it declares a JSON literal, and
+not below a context the gateway does not carry, whose terms it cannot know.
+Canonicalisation tells apart blank nodes that look alike by trying the orderings of their relations,
+so its work grows with the factorial of how many there are, and its work also grows with the size
+of what it hashes. A step is one statement or 64 bytes hashed. One presentation,
+its credentials included, may take 10,000 steps; one that would take more is refused before `ssi`
+canonicalises it, like a bad signature. A presentation the gateway signs takes about 100, and one
+with 16 delegation credentials for different providers about 2,000. Credentials that share a nested object of
+many properties cost more: 2 delegation credentials for one provider with the same 3 scopes, or 8
+with the same 2, exceed the budget. Canonicalisation may go at most 32 levels deep. A document
+that names a blank node with the `_:c14n` prefix is refused too.
+
+The gateway signs the presentation that passes on an identity binding's credentials in
+`eddsa-rdfc-2022`, so it canonicalises every credential it passes on, including ones signed in a
+JCS format that it did not canonicalise to verify them. After verifying an identity binding
+presentation, the gateway applies these checks to a presentation holding its credentials, with 200
+steps of the budget left for its own credential, and gives no binding when a credential defines a
+JSON-LD context of its own or the presentation would take more steps.
 
 The receiver check has no exception for an issuer. A presentation from the peer's own issuer and
 one from an issuer the operator trusts for the connection (`trusted_issuer_dids`, see

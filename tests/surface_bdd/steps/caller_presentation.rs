@@ -4,11 +4,14 @@ use serde_json::{Value, json};
 use crate::bdd_support::actors::TargetActorKind;
 use crate::bdd_support::json_rpc::build_mcp_tool_call_with_meta;
 use crate::bdd_support::mock_server::MockResponse;
-use crate::bdd_support::presentation_signer::{PresentationSigner, ProofTimes};
+use crate::bdd_support::presentation_signer::{
+    PresentationSigner, ProofTimes, add_blank_nodes_only_its_proof_tells_apart, indistinguishable_blank_nodes,
+};
 use crate::steps::when::send_json_request_and_record;
 use crate::world::{RequestPolicyFixture, SurfaceWorld};
 
 const AGENT_IDENTITY_CREDENTIAL_URI: &str = "https://fabric.affinidi.io/extensions/agent-identity-credential/v1";
+const AGENT_IDENTITY_BINDING_URI: &str = "https://fabric.affinidi.io/extensions/agent-identity-binding/v1";
 const MCP_AGENT_IDENTITY_CREDENTIAL_KEY: &str = "io.affinidi.fabric/agent-identity-credential";
 
 fn presentation_signer(world: &SurfaceWorld) -> &PresentationSigner {
@@ -95,6 +98,16 @@ async fn send_own_presentation_naming(
 #[when("the caller sends a request with a presentation that names another gateway")]
 async fn caller_sends_presentation_naming_another_gateway(world: &mut SurfaceWorld) {
     send_own_presentation_naming(world, Some("https://another-gateway.example")).await;
+}
+
+#[when("the caller sends a request with a presentation that names another gateway and whose signature does not verify")]
+async fn caller_sends_unverifiable_presentation_naming_another_gateway(world: &mut SurfaceWorld) {
+    crate::steps::when::ensure_gateway_running(world).await;
+    let mut presentation = presentation_signer(world)
+        .present_own_credential_addressed_to("https://another-gateway.example")
+        .await;
+    presentation["id"] = json!("urn:uuid:00000000-0000-4000-8000-000000000000");
+    send_presentation(world, presentation, vec![]).await;
 }
 
 #[when("the caller sends a request with a presentation that names no receiver")]
@@ -537,6 +550,225 @@ async fn caller_sends_presentation_created_ahead(
         )
         .await;
     send_presentation(world, presentation, vec![]).await;
+}
+
+#[when(
+    expr = "the caller sends a request with a presentation carrying {int} unsigned blank nodes that cannot be told apart, of a credential it issued itself"
+)]
+async fn caller_sends_presentation_with_indistinguishable_blank_nodes(
+    world: &mut SurfaceWorld,
+    count: usize,
+) {
+    let receiver = access_point_origin(world).await;
+    let mut presentation = presentation_signer(world)
+        .present_own_credential_addressed_to(&receiver)
+        .await;
+    presentation["https://vocab.example/nodes"] = indistinguishable_blank_nodes(count);
+    send_timed_presentation(world, presentation).await;
+}
+
+#[when(
+    expr = "the caller sends a request with a presentation carrying {int} unsigned blank nodes that only its proof tells apart, of a credential it issued itself"
+)]
+async fn caller_sends_presentation_with_blank_nodes_told_apart_by_its_proof(
+    world: &mut SurfaceWorld,
+    count: usize,
+) {
+    let receiver = access_point_origin(world).await;
+    let mut presentation = presentation_signer(world)
+        .present_own_credential_addressed_to(&receiver)
+        .await;
+    add_blank_nodes_only_its_proof_tells_apart(&mut presentation, count);
+    send_timed_presentation(world, presentation).await;
+}
+
+#[when(
+    expr = "the caller sends a request with a presentation signed over {int} blank nodes that cannot be told apart, of a credential it issued itself"
+)]
+async fn caller_sends_signed_presentation_with_indistinguishable_blank_nodes(
+    world: &mut SurfaceWorld,
+    count: usize,
+) {
+    let receiver = access_point_origin(world).await;
+    let presentation = presentation_signer(world)
+        .present_own_credential_with_property_addressed_to(
+            &receiver,
+            ("https://vocab.example/nodes", indistinguishable_blank_nodes(count)),
+        )
+        .await;
+    send_timed_presentation(world, presentation).await;
+}
+
+#[when(
+    expr = "the caller sends a request with a presentation signed over a blank node named like a canonical label, of a credential it issued itself"
+)]
+async fn caller_sends_signed_presentation_naming_a_canonical_label(world: &mut SurfaceWorld) {
+    let receiver = access_point_origin(world).await;
+    let presentation = presentation_signer(world)
+        .present_own_credential_with_property_addressed_to(
+            &receiver,
+            ("https://vocab.example/node", json!({ "@id": "_:c14n0", "https://vocab.example/tag": "a" })),
+        )
+        .await;
+    send_timed_presentation(world, presentation).await;
+}
+
+async fn send_timed_presentation(
+    world: &mut SurfaceWorld,
+    presentation: Value,
+) {
+    let sent = std::time::Instant::now();
+    send_presentation(world, presentation, vec![]).await;
+    world.presentation_answer_time = Some(sent.elapsed());
+}
+
+#[when(expr = "the caller sends a request with a presentation larger than {int} KiB, of a credential it issued itself")]
+async fn caller_sends_presentation_larger_than(
+    world: &mut SurfaceWorld,
+    kibibytes: usize,
+) {
+    let receiver = access_point_origin(world).await;
+    let presentation = presentation_signer(world)
+        .present_own_credential_with_property_addressed_to(
+            &receiver,
+            ("https://vocab.example/padding", json!("x".repeat(kibibytes * 1024))),
+        )
+        .await;
+    send_presentation(world, presentation, vec![]).await;
+}
+
+#[when(expr = "the caller sends a request with a presentation of {int} credentials it issued itself")]
+async fn caller_sends_presentation_of_own_credentials(
+    world: &mut SurfaceWorld,
+    count: usize,
+) {
+    let receiver = access_point_origin(world).await;
+    let presentation = presentation_signer(world)
+        .present_own_credentials_addressed_to(count, &receiver)
+        .await;
+    send_presentation(world, presentation, vec![]).await;
+}
+
+#[when(expr = "the caller sends a request with an identity binding presentation of {int} credentials it issued itself")]
+async fn caller_sends_binding_presentation_of_own_credentials(
+    world: &mut SurfaceWorld,
+    count: usize,
+) {
+    let receiver = access_point_origin(world).await;
+    let presentation = presentation_signer(world)
+        .present_own_credentials_addressed_to(count, &receiver)
+        .await;
+    send_binding_presentation(world, presentation).await;
+}
+
+#[when(
+    expr = "the caller sends a request with an identity binding presentation of {int} credentials it issued itself that names another gateway"
+)]
+async fn caller_sends_binding_presentation_of_own_credentials_naming_another_gateway(
+    world: &mut SurfaceWorld,
+    count: usize,
+) {
+    crate::steps::when::ensure_gateway_running(world).await;
+    let presentation = presentation_signer(world)
+        .present_own_credentials_addressed_to(count, "https://another-gateway.example")
+        .await;
+    send_binding_presentation(world, presentation).await;
+}
+
+#[when(
+    expr = "the caller sends a request with an identity binding presentation signed in eddsa-jcs-2022 of a credential it issued itself larger than {int} KiB"
+)]
+async fn caller_sends_binding_presentation_of_large_credential(
+    world: &mut SurfaceWorld,
+    kibibytes: usize,
+) {
+    let receiver = access_point_origin(world).await;
+    let presentation = presentation_signer(world)
+        .present_own_credential_in_jcs_whose_subject_carries_addressed_to(
+            &receiver,
+            ("https://vocab.example/padding", json!("x".repeat(kibibytes * 1024))),
+        )
+        .await;
+    send_binding_presentation(world, presentation).await;
+}
+
+#[when(
+    expr = "the caller sends a request with an identity binding presentation signed in eddsa-jcs-2022 of a credential it issued itself carrying {int} blank nodes that cannot be told apart"
+)]
+async fn caller_sends_binding_presentation_of_credential_with_indistinguishable_blank_nodes(
+    world: &mut SurfaceWorld,
+    count: usize,
+) {
+    let receiver = access_point_origin(world).await;
+    let presentation = presentation_signer(world)
+        .present_own_credential_in_jcs_whose_subject_carries_addressed_to(
+            &receiver,
+            ("https://vocab.example/nodes", indistinguishable_blank_nodes(count)),
+        )
+        .await;
+    let sent = std::time::Instant::now();
+    send_binding_presentation(world, presentation).await;
+    world.presentation_answer_time = Some(sent.elapsed());
+}
+
+/// Sends an A2A message carrying `presentation` as the caller's identity binding presentation.
+async fn send_binding_presentation(
+    world: &mut SurfaceWorld,
+    presentation: Value,
+) {
+    let message = json!({
+        "jsonrpc": "2.0",
+        "id": "bdd-binding-presentation",
+        "method": "message/send",
+        "params": {
+            "message": {
+                "role": "user",
+                "messageId": format!("bdd-message-{}", uuid::Uuid::new_v4()),
+                "parts": [{ "kind": "text", "text": "hello" }],
+                "extensions": [AGENT_IDENTITY_BINDING_URI, AGENT_IDENTITY_CREDENTIAL_URI],
+                "metadata": {
+                    AGENT_IDENTITY_BINDING_URI: { "verifiablePresentation": presentation.to_string() }
+                }
+            }
+        }
+    });
+    send_json_request_and_record(world, message, vec![]).await;
+}
+
+#[then(expr = "the identity presentation in the response carries {int} credential(s)")]
+fn response_presentation_carries_credentials(
+    world: &mut SurfaceWorld,
+    count: usize,
+) {
+    let body = crate::steps::then::get_response_body_value(world);
+    let credential = &body["result"]["metadata"][AGENT_IDENTITY_CREDENTIAL_URI];
+    let presentation = crate::steps::then::decode_json_or_jwt(&credential["verifiablePresentation"]);
+    let carried = match &presentation["verifiableCredential"] {
+        Value::Array(credentials) => credentials.len(),
+        Value::Null => 0,
+        _ => 1,
+    };
+    assert_eq!(carried, count, "the identity presentation in the response: {presentation}");
+}
+
+#[when("the caller sends a request with a presentation of a credential it issued itself whose proof has expired")]
+async fn caller_sends_presentation_of_credential_with_expired_proof(world: &mut SurfaceWorld) {
+    let receiver = access_point_origin(world).await;
+    let presentation = presentation_signer(world)
+        .present_own_credential_with_expired_proof_addressed_to(&receiver)
+        .await;
+    send_presentation(world, presentation, vec![]).await;
+}
+
+#[then(expr = "the gateway answered the presentation within {int} second(s)")]
+fn gateway_answered_presentation_within(
+    world: &mut SurfaceWorld,
+    seconds: u64,
+) {
+    let answered = world
+        .presentation_answer_time
+        .expect("a request with a caller presentation was sent");
+    assert!(answered <= std::time::Duration::from_secs(seconds), "the presentation was answered after {answered:?}");
 }
 
 /// The receivers named in the proof `domain` of the presentation each request carried to the Target.

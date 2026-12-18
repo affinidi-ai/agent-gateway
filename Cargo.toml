@@ -145,6 +145,9 @@ affinidi-secrets-resolver = { version = "0.7.4", features = ["ml-dsa", "ml-kem"]
 # `affinidi-messaging-sdk` uses, sharing `affinidi-data-integrity` 0.11.
 trust-tasks-proof = { version = "0.48.0", default-features = false, features = ["affinidi"] }
 ssi = "0.16.0"
+# `src/identity/ssi/canonicalisation_budget.rs` copies part of `ssi-rdf`'s canonicalisation and
+# counts its work, so an upgrade of `ssi-rdf` or `combination` must come with a review of that copy.
+ssi-rdf = "=0.1.1"
 ssi-json-ld = "0.3.3"
 ssi-claims-core = "0.2.0"
 did-peer = "0.7.5"
@@ -280,6 +283,8 @@ webpki = { package = "rustls-webpki", version = "0.103", default-features = fals
 rustls-pki-types = "1"
 
 [dev-dependencies]
+# The orderings `ssi-rdf` tries; pinned with it, see `ssi-rdf` above.
+combination = "=0.1.5"
 # Builds the exact authentication error a mediator returns for a DID it does not admit.
 affinidi-did-authentication = "0.7.0"
 # Spells an ML-DSA-87 did:key the way the did:key spec requires (`did:key:u…#vm`).

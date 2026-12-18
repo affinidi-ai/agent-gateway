@@ -1,0 +1,105 @@
+branch: fix/bound-presentation-verification-work
+changes:
+  added: []
+  changed:
+    - timestamp: '2026-12-15T22:00:00Z'
+      title: Say why a presentation was refused in the log and the VP Audit Log
+      description: >-
+        When an Access Point refused a caller's presentation, its warning
+        said only that verification failed, and so did the VP Audit Log
+        record of a refused identity presentation on a Fabric answer, so a
+        presentation refused for its size or shape looked the same as a
+        forged one. Both now carry the reason, as the token exchange and
+        Fabric warnings already did.
+  fixed: []
+  removed: []
+  security:
+    - timestamp: '2026-12-15T16:00:00Z'
+      title: ⭐ Bound the work of canonicalising a caller's presentation
+      description: >-
+        RDF canonicalisation tells apart blank nodes that look alike by trying
+        every ordering of their relations, so a small crafted presentation
+        could take unbounded time and memory before its signature was
+        checked, on every path that verifies presentations. The gateway now
+        runs the same canonicalisation first on each graph canonicalised for
+        a presentation or credential signed in an RDF-canonicalised format,
+        counting its steps and the bytes it hashes, and refuses a
+        presentation that would take more than 10,000 steps, like a bad
+        signature. It also refuses a document that names a blank node like a
+        canonical label. A presentation the gateway signs takes about 100 steps.
+    - timestamp: '2026-12-15T17:00:00Z'
+      title: Limit a presentation's size, credentials, proofs and status entries
+      description: >-
+        A caller's presentation may now take at most 256 KiB written as
+        JSON and carry at most 16 credentials, each with at most 4 proofs
+        and 8 credentialStatus entries, as a presentation already may carry
+        at most 4 proofs. One that is larger or carries more is refused
+        before any credential in it is resolved or verified, so a single
+        request can no longer make the gateway expand and canonicalise a
+        document of any size, or resolve DIDs and check signatures for an
+        unbounded number of credentials.
+    - timestamp: '2026-12-15T18:00:00Z'
+      title: Refuse credentials whose proof has expired or is created in the future
+      description: >-
+        A credential's proof dates were not checked, so a credential whose
+        proof had expired, or was created far ahead of the gateway's clock,
+        still counted. The gateway now refuses a presentation carrying such a
+        credential, with the same 2 minutes of clock skew it allows
+        presentation proofs, before checking any signature. A proof date on a
+        credential or presentation that is not written as text is now refused
+        too, where it used to be skipped.
+    - timestamp: '2026-12-15T19:00:00Z'
+      title: Refuse a misaddressed presentation before verifying it
+      description: >-
+        At an Access Point, at the token exchange and on a Fabric request,
+        the receivers a presentation names in its proof's domain are now
+        checked before its signatures, DIDs and credentials, so a presentation
+        addressed to another receiver, to none or to a label is refused without
+        the work of verifying it. Such a presentation is now refused as
+        misaddressed even when its signature does not verify, where it used to
+        continue without a caller identity.
+    - timestamp: '2026-12-16T16:00:00Z'
+      title: Refuse a presentation that defines a JSON-LD context of its own
+      description: >-
+        A presentation or credential signed in an RDF-canonicalised format
+        could define its own JSON-LD context, so a few hundred kilobytes could
+        expand into hundreds of megabytes of statements before any signature
+        was checked. Such a document must now name each context it uses by its
+        URL; one that defines a context itself, at any depth, is refused
+        before it is expanded, like a bad signature. An `@context` key inside
+        a value the gateway's own contexts declare a JSON literal, such as
+        identity fields, is data and is still accepted, as long as every one
+        of the gateway's contexts that defines the term agrees and no context
+        the gateway does not carry is named above it.
+    - timestamp: '2026-12-16T16:10:00Z'
+      title: Count every graph's canonicalisation before checking any signature
+      description: >-
+        The work of canonicalising a credential was counted only after the
+        presentation's own proof, and any credential before it, had been
+        verified. Every graph of a presentation and its credentials is now
+        counted against the one budget before any DID is resolved or signature
+        checked, and each first-degree hash is charged too, so a large value
+        on a blank node no other node resembles counts against the budget.
+    - timestamp: '2026-12-16T16:20:00Z'
+      title: Refuse an identity binding presentation of more than 15 credentials
+      description: >-
+        The gateway passes on the credentials of an identity binding
+        presentation after its own, so a binding of 16 credentials made it sign
+        a presentation of 17, which a verifier refuses. An identity binding
+        presentation of more than 15 credentials, or whose credentials take more
+        than 224 KiB written as JSON, now gives no binding, so the presentation
+        the gateway signs stays within the 256 KiB a verifier accepts. Both are
+        checked before the binding presentation is verified.
+    - timestamp: '2026-12-17T16:00:00Z'
+      title: Bound the work of signing the credentials an identity binding passes on
+      description: >-
+        The gateway signs the credentials of an identity binding presentation
+        it passes on in eddsa-rdfc-2022, so it canonicalised credentials signed
+        in a JCS format, which it had not counted when verifying them, with no
+        bound, and could sign a presentation the next verifier refuses. After
+        verifying an identity binding presentation, the gateway now checks a
+        presentation holding its credentials as a verifier would, leaving room
+        for its own credential, and gives no binding when a credential defines
+        a JSON-LD context of its own or canonicalising them would take more
+        work than a verifier allows.
+  breaking: []
