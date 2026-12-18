@@ -55,9 +55,28 @@ code path; ML-DSA-87 signatures (below) are made in the gateway process too.
   `affinidi-crypto`, since the released `vta-signing` has no ML-DSA. A peer gateway verifies
   them only from the release that verifies `mldsa87-jcs-2024` and ML-DSA-87 tokens; to serve an
   older one, create a new gateway identity without `mldsa87`.
-- Not covered: DIDComm (the messaging library needs the key material for key agreement), the
-  HMAC transit token, third-party client assertion keys, x402 chain keys, and the control key
-  the gateway authenticates to a trust agent with.
+- **DIDComm.** Only an ML-DSA-87 identity signs DIDComm; Ed25519 identities send and log in
+  unsigned, as before. On a gateway whose identity signs with ML-DSA-87, each new `did:web` or
+  `did:webvh` connection point publishes an ML-DSA-87 Multikey `{did}#key-ml-dsa-87` after its
+  Ed25519 `#key-1` under `authentication` and `assertionMethod`. The messages sent from such a
+  connection point, Fabric stream frames included, are signed with it (JWS `alg: ML-DSA-87`)
+  before they are encrypted, and its mediator login is signed with it too. `did:peer` connection
+  points, connection points created earlier, trust registry identities (minted without an
+  ML-DSA-87 key) and Ed25519 gateways send and log in unsigned. Key agreement is set separately
+  by `did.key_agreement_algorithm`. A peer gateway before this release cannot verify these
+  messages, and the mediator must be 0.62.0 or later to admit an ML-DSA-87 connection point;
+  messages from peers that do not sign are still accepted.
+  Signing grows an envelope: the signed message is base64url-encoded inside the encrypted one, so
+  a 48 KiB Fabric stream frame goes from 66,823 to 97,522 (99,726 with the hybrid ML-KEM envelope) bytes
+  (see [`MCP_METADATA.md`](MCP_METADATA.md#framed-fabric-limits)).
+  Accepted risk: receivers do not require or use the inner signature, since authcrypt already
+  authenticates the sender, so ML-DSA-87 adds non-repudiation only and sender authentication
+  stays the key agreement. Any future use of the signers a receiver reads must check that the
+  signer is the message's `from`.
+- Not covered: DIDComm, signing and key agreement alike (the messaging library signs with the
+  connection point's own keys, which the gateway holds even when Gateway signing is a trust
+  agent), the HMAC transit token, third-party client assertion keys, x402 chain keys, and the
+  control key the gateway authenticates to a trust agent with.
 
 ## Which signer is used
 
