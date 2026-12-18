@@ -1,0 +1,19 @@
+branch: fix/remove-agent-self-registration
+changes:
+  added: []
+  changed: []
+  fixed: []
+  removed: []
+  security: []
+  breaking:
+    - timestamp: '2026-12-16T14:00:00Z'
+      title: ⭐ Require the identity.issue permission to onboard an agent
+      description: >-
+        `POST /agents-api/v1/onboard` issued an agent identity to callers
+        that had not signed in. It now needs a session or management token
+        with the `identity.issue` permission, which only administrators hold
+        by default, as `POST /v1/identity/issue` does. A caller without one
+        is answered `401`, and one without the permission `403`; a script
+        that called it without a token must now send one. Request and
+        response bodies are unchanged. Identities created through it before
+        this release are kept and still listed on the Identities page.

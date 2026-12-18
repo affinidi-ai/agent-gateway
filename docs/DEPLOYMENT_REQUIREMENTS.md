@@ -316,6 +316,8 @@ travel over DIDComm v2.1 through a mediator, which needs:
 
 - v0.33.2 or later, the version this source revision is built and tested against
   ([mediator reference](https://docs.affinidi.com/products/affinidi-trust-fabric/agent-gateway/reference/gateways/mediator/));
+  - an ML-DSA-87 gateway's connection points need 0.62.0 or later, which admits an ML-DSA-87
+    signed login (see [Local signing](TRUST_AGENT_SIGNING.md#local-signing)).
 - a public URL that both gateways can reach;
 - a Redis-compatible store, or its embedded Fjall store.
 

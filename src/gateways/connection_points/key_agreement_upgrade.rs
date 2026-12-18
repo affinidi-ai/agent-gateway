@@ -65,10 +65,7 @@ pub enum UpgradeError {
 }
 
 fn cannot_carry_ml_kem(connection_point: &GatewayConnectionPoint) -> bool {
-    connection_point.did_method == ConnectionPointDidMethod::Peer
-        || connection_point
-            .connection_point_did
-            .starts_with("did:key:")
+    connection_point.effective_did_method() == ConnectionPointDidMethod::Peer
 }
 
 /// The posture of `connection_point`, from its stored DID document under `storage_path`.
@@ -82,7 +79,7 @@ pub async fn posture(
     let document = super::handlers::load_connection_point_did_document(
         &connection_point.id,
         storage_path,
-        &connection_point.did_method,
+        &connection_point.effective_did_method(),
     )
     .await;
     match document {
@@ -158,7 +155,7 @@ pub async fn add_ml_kem_keys(
     };
     #[cfg(not(feature = "didwebvh"))]
     let _ = log_storage;
-    let upgrade = match connection_point.did_method {
+    let upgrade = match connection_point.effective_did_method() {
         #[cfg(feature = "didwebvh")]
         ConnectionPointDidMethod::Webvh => upgrade_webvh(&dir, did, log_storage).await?,
         ConnectionPointDidMethod::Web => (upgrade_web(&dir, did).await?, None),
@@ -740,21 +737,45 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn did_peer_needs_a_did_webvh_domain() {
-        let storage = tempfile::tempdir().unwrap();
-        let id = uuid::Uuid::new_v4().to_string();
-        let (did, _, _) = generate_connection_point_identity_peer(&id, storage.path(), "https://mediator.example.com")
-            .await
-            .unwrap();
-        let point = connection_point(&id, &did, ConnectionPointDidMethod::Peer);
+    async fn did_peer_needs_a_did_webvh_domain_whatever_its_stored_did_method() {
+        for stored in [ConnectionPointDidMethod::Peer, ConnectionPointDidMethod::Web] {
+            let storage = tempfile::tempdir().unwrap();
+            let id = uuid::Uuid::new_v4().to_string();
+            let (did, _, _) =
+                generate_connection_point_identity_peer(&id, storage.path(), "https://mediator.example.com")
+                    .await
+                    .unwrap();
+            let point = connection_point(&id, &did, stored.clone());
 
-        assert_eq!(posture(&point, storage.path()).await, KeyAgreementPosture::NeedsWebvhDomain);
-        assert!(matches!(add_ml_kem_keys(&point, storage.path(), None).await, Err(UpgradeError::NeedsWebvhDomain(_))));
-        assert!(
-            upgrade_connection_points(std::slice::from_ref(&point), storage.path(), None, None, None)
+            assert_eq!(posture(&point, storage.path()).await, KeyAgreementPosture::NeedsWebvhDomain, "{stored:?}");
+            assert!(
+                matches!(add_ml_kem_keys(&point, storage.path(), None).await, Err(UpgradeError::NeedsWebvhDomain(_))),
+                "{stored:?}"
+            );
+            assert!(
+                upgrade_connection_points(std::slice::from_ref(&point), storage.path(), None, None, None)
+                    .await
+                    .is_none(),
+                "{stored:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_did_web_stored_as_peer_is_upgraded_as_a_did_web() {
+        let storage = tempfile::tempdir().unwrap();
+        let mut point = web_connection_point(storage.path()).await;
+        point.did_method = ConnectionPointDidMethod::Peer;
+
+        assert_eq!(posture(&point, storage.path()).await, KeyAgreementPosture::Classical);
+        assert_eq!(
+            add_ml_kem_keys(&point, storage.path(), None)
                 .await
-                .is_none()
+                .unwrap()
+                .0,
+            Upgrade::Upgraded
         );
+        assert_eq!(posture(&point, storage.path()).await, KeyAgreementPosture::PostQuantum);
     }
 
     #[tokio::test]
@@ -1179,5 +1200,59 @@ mod tests {
                 .unwrap(),
             (Upgrade::Unchanged, None)
         );
+    }
+
+    #[cfg(feature = "didwebvh")]
+    #[tokio::test]
+    async fn a_did_webvh_stored_as_did_web_is_upgraded_through_its_log() {
+        use crate::identity::didwebvh::signing_key_repair::{latest_entry, log_entries};
+
+        let storage = tempfile::tempdir().unwrap();
+        let mut point = upgraded_webvh_point(storage.path()).await;
+        point.did_method = ConnectionPointDidMethod::Web;
+        let dir = storage.path().join(&point.id);
+        assert_eq!(posture(&point, storage.path()).await, KeyAgreementPosture::Classical);
+
+        let (outcome, publish_error) = add_ml_kem_keys(&point, storage.path(), None)
+            .await
+            .unwrap();
+
+        assert_eq!(outcome, Upgrade::Upgraded);
+        assert_eq!(publish_error, None);
+        let log = crate::storage::did_artifacts::read_did_log_raw(&dir)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(log_entries(&log).len(), 2);
+        assert!(publishes_ml_kem_1024(&latest_entry(&log).unwrap()["state"]));
+        assert_eq!(posture(&point, storage.path()).await, KeyAgreementPosture::PostQuantum);
+    }
+
+    #[cfg(feature = "didwebvh")]
+    #[tokio::test]
+    async fn a_did_webvh_stored_as_did_web_is_post_quantum_only_once_its_log_says_so() {
+        let storage = tempfile::tempdir().unwrap();
+        let mut point = upgraded_webvh_point(storage.path()).await;
+        point.did_method = ConnectionPointDidMethod::Web;
+        let dir = storage.path().join(&point.id);
+        let classical = crate::storage::did_artifacts::read_did_document(&dir)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut stale: Value = serde_json::from_str(&classical).unwrap();
+        stale["keyAgreement"] = serde_json::json!([]);
+        crate::storage::did_artifacts::write_did_document(&dir, &serde_json::to_string(&stale).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(posture(&point, storage.path()).await, KeyAgreementPosture::Classical);
+
+        add_ml_kem_keys(&point, storage.path(), None)
+            .await
+            .unwrap();
+        crate::storage::did_artifacts::write_did_document(&dir, &serde_json::to_string(&stale).unwrap())
+            .await
+            .unwrap();
+
+        assert_eq!(posture(&point, storage.path()).await, KeyAgreementPosture::PostQuantum);
     }
 }
