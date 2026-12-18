@@ -301,11 +301,19 @@ describe('SecretsPage API Keys tab', () => {
     );
   };
 
+  const expectNoteBefore = (element: HTMLElement) => {
+    expect(
+      screen.getByTestId('api-keys-provider-note').compareDocumentPosition(element) &
+        Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+  };
+
   it('says which caller authentication checks the keys, above an empty list', async () => {
     renderAt('/secrets?tab=api-keys');
 
-    expect(await screen.findByText('No API keys yet')).toBeInTheDocument();
+    const emptyState = await screen.findByText('No API keys yet');
     await expectProviderNote();
+    expectNoteBefore(emptyState);
   });
 
   it('keeps the note once keys exist', async () => {
@@ -320,8 +328,9 @@ describe('SecretsPage API Keys tab', () => {
     ]);
     renderAt('/secrets?tab=api-keys');
 
-    expect(await screen.findByTestId('api-keys-row-atgk_named')).toBeInTheDocument();
+    const row = await screen.findByTestId('api-keys-row-atgk_named');
     await expectProviderNote();
+    expectNoteBefore(row);
   });
 
   it('says in the create dialog what the key is for and which method checks it', async () => {
@@ -332,7 +341,7 @@ describe('SecretsPage API Keys tab', () => {
     expect(
       screen.getByText(/This key identifies one caller on the surface you pick below\./)
     ).toHaveTextContent(
-      'This key identifies one caller on the surface you pick below. For the surface to check it, set its Caller Context to API Key (provider).'
+      'This key identifies one caller on the surface you pick below. For the surface to check it, set caller authentication to API Key (provider), in its Caller Context or on a Transit Point.'
     );
     expect(screen.queryByText(/This creates a secret key an external client/)).toBeNull();
   });

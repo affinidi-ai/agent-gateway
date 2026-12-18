@@ -665,8 +665,8 @@ gateway, which judges an avatar by its bytes and refuses anything else with `400
 - The Transit Point panel's **Who can call this Transit Point** section
   (`TransitCallerSection.tsx`, rules in `callerAuth.ts`) holds the transit token switch
   (`transit-point-require-transit-token-switch`), the **Caller authentication** select
-  (`transit-point-caller-auth-method`: None, API key from the secret store, API key from the
-  provider, JWT bearer; mTLS only shows, and keeps, one set through the API) with its fields
+  (`transit-point-caller-auth-method`: None, API key (secret store), API key (provider), JWT
+  bearer; mTLS only shows, and keeps, one set through the API) with its fields
   (`transit-point-caller-auth-header`, `-secret`, `-strategy`, `-audience-input`,
   `-token-header`, `-token-scheme`), and the **Open to any caller** switch
   (`transit-point-allow-unauthenticated-callers-switch`), shown only while the Transit Point

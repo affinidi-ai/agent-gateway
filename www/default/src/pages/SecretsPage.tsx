@@ -670,7 +670,8 @@ const SecretsPage: React.FC = () => {
                   <div className="modal-body">
                     <p className="text-muted mb-3">
                       This key identifies one caller on the surface you pick below. For the surface
-                      to check it, set its Caller Context to <strong>API Key (provider)</strong>.
+                      to check it, set caller authentication to <strong>API Key (provider)</strong>,
+                      in its Caller Context or on a Transit Point.
                     </p>
                     <div className="mb-3">
                       <label className="form-label">Surface</label>
