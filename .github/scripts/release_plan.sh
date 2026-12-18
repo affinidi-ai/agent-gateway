@@ -10,11 +10,15 @@
 #                               $GITHUB_OUTPUT)
 #   release_plan.sh check-release-diff
 #                               fail if a release PR changes more than the version and changelog
+#   release_plan.sh publish-gate
+#                               decide whether a push to main is a release PR's merge (writes
+#                               release to $GITHUB_OUTPUT)
 #
 # Environment: GITHUB_REPOSITORY, GH_TOKEN; plan also reads GITHUB_OUTPUT, EVENT, RELEASE_TYPE (manual
 # runs only) and RELEASE_BOT_LOGIN, check-open reads REBUILD_PR, REBUILD_VERSION and
 # GITHUB_RUN_ATTEMPT, retire reads REBUILD_PR and REBUILD_VERSION, version reads GITHUB_OUTPUT,
-# RELEASE_TYPE, REBUILD_PR and REBUILD_VERSION, check-release-diff reads BASE_REF.
+# RELEASE_TYPE, REBUILD_PR and REBUILD_VERSION, check-release-diff reads BASE_REF, publish-gate reads
+# GITHUB_OUTPUT, GITHUB_SHA and RELEASE_BOT_LOGIN.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -222,14 +226,43 @@ check_release_diff() {
   return 1
 }
 
+# Publish release runs on every push to main that touches Cargo.toml or CHANGELOG.md. It publishes
+# only when the pushed commit is the merge commit (squash, merge or rebase) of a release/v* PR into
+# main that the release app opened from this repository, not merely a commit such a PR's branch
+# shares. If GitHub can't be asked, this fails rather than deciding either way.
+publish_gate() {
+  if [[ ! "${GITHUB_SHA:-}" =~ ^[0-9a-f]{40}$ || -z "${RELEASE_BOT_LOGIN:-}" ]]; then
+    echo "::error::publish-gate needs GITHUB_SHA as a full commit id and RELEASE_BOT_LOGIN."
+    return 1
+  fi
+  local pulls match
+  pulls="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/pulls")"
+  match="$(jq --arg repo "${GITHUB_REPOSITORY}" --arg bot "${RELEASE_BOT_LOGIN}" \
+    --arg sha "${GITHUB_SHA}" '[.[] | select(
+      .merged_at != null
+      and .merge_commit_sha == $sha
+      and .base.ref == "main"
+      and (.head.ref | startswith("release/v"))
+      and .head.repo.full_name == $repo
+      and .user.login == $bot
+    )] | length' <<< "${pulls}")"
+  if [[ "${match}" -ge 1 ]]; then
+    echo "release=true" >> "${GITHUB_OUTPUT}"
+  else
+    echo "${GITHUB_SHA} is not the merge of a release/v* PR opened by ${RELEASE_BOT_LOGIN}; nothing to publish."
+    echo "release=false" >> "${GITHUB_OUTPUT}"
+  fi
+}
+
 case "${1:-}" in
   plan) plan ;;
   check-open) check_open ;;
   retire) retire ;;
   version) version ;;
   check-release-diff) check_release_diff ;;
+  publish-gate) publish_gate ;;
   *)
-    echo "usage: release_plan.sh plan|check-open|retire|version|check-release-diff" >&2
+    echo "usage: release_plan.sh plan|check-open|retire|version|check-release-diff|publish-gate" >&2
     exit 2
     ;;
 esac

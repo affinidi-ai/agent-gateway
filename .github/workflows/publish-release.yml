@@ -23,29 +23,19 @@ jobs:
     outputs:
       release: ${{ steps.pr.outputs.release }}
     steps:
+      # The pushed commit's own copy of the script, which reached main through review.
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+
       - name: Require a merged release PR opened by the release app
         id: pr
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_BOT_LOGIN: affinidi-semantic-release[bot]
-        run: |
-          # The pushed commit must be the PR's own merge commit (squash, merge or rebase), not
-          # merely a commit that the PR's branch shares.
-          match="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${GITHUB_SHA}/pulls" \
-            | jq --arg repo "${GITHUB_REPOSITORY}" --arg bot "${RELEASE_BOT_LOGIN}" --arg sha "${GITHUB_SHA}" '[.[] | select(
-                .merged_at != null
-                and .merge_commit_sha == $sha
-                and .base.ref == "main"
-                and (.head.ref | startswith("release/v"))
-                and .head.repo.full_name == $repo
-                and .user.login == $bot
-              )] | length')"
-          if [[ "${match}" -ge 1 ]]; then
-            echo "release=true" >> "${GITHUB_OUTPUT}"
-          else
-            echo "${GITHUB_SHA} is not the merge of a release/v* PR opened by ${RELEASE_BOT_LOGIN}; nothing to publish."
-            echo "release=false" >> "${GITHUB_OUTPUT}"
-          fi
+        run: bash .github/scripts/release_plan.sh publish-gate
 
   publish:
     name: Publish reviewed release

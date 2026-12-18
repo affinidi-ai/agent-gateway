@@ -7,5 +7,8 @@ changes:
       description: 'A release PR is now prepared every weekday from the changes merged since the last release, not only when someone starts one, so a fix reaches a release PR by the next working day. A scheduled release is a patch release; minor and major releases are still started by hand.'
   fixed: []
   removed: []
-  security: []
+  security:
+    - timestamp: '2026-12-18T12:30:00Z'
+      title: Release PRs may change only the version and the changelog
+      description: 'CI fails a release PR that changes anything but the package version in Cargo.toml and Cargo.lock, CHANGELOG.md and .changelog/, so approving one never approves code or dependencies with it. Publish release publishes a commit only if it is the merge commit of a release PR opened by the release app.'
   breaking: []

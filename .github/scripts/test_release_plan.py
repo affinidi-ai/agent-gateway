@@ -51,6 +51,7 @@ case "${1:-} ${2:-}" in
   "pr close") ;;
   *)
     case "$*" in
+      "api repos/"*"/commits/"*"/pulls") cat "${d}/commit_pulls.json" ;;
       *"/pulls?"*)
         if [[ "$*" == *--paginate* ]]; then cat "${d}/pulls.json"; else head -n 1 "${d}/pulls.json"; fi ;;
       "api --method DELETE "*) ;;
@@ -83,6 +84,22 @@ def cargo_lock(version: str = "1.0.11", checksum: str = "aaaa", local: str = "0.
         '[[package]]\nname = "serde"\nversion = "1.0.0"\n'
         f'source = "registry+https://github.com/rust-lang/crates.io-index"\nchecksum = "{checksum}"\n'
     )
+
+
+MERGE_SHA = "a" * 40
+
+
+def merged_release_pr(**fields: object) -> dict:
+    """A commits/{sha}/pulls entry for a release PR merged as MERGE_SHA; fields override it."""
+    pull = {
+        "number": 12,
+        "merged_at": "2026-12-18T09:00:00Z",
+        "merge_commit_sha": MERGE_SHA,
+        "base": {"ref": "main"},
+        "head": {"ref": "release/v1.0.12", "repo": {"full_name": REPO}},
+        "user": {"login": BOT},
+    }
+    return {**pull, **fields}
 
 
 def fragment(branch: str, section: str | None = "fixed") -> dict:
@@ -623,6 +640,53 @@ class ReleasePlanTests(unittest.TestCase):
     def test_check_release_diff_fails_without_the_base_branch(self) -> None:
         self.release_branch({})
         self.assertNotEqual(self.run_script("check-release-diff", BASE_REF="missing").returncode, 0)
+
+    # publish-gate
+
+    def publish_gate(self, *pulls: dict, sha: str = MERGE_SHA, **env: str) -> subprocess.CompletedProcess[str]:
+        (self.stub / "commit_pulls.json").write_text(json.dumps(list(pulls)))
+        return self.run_script("publish-gate", GITHUB_SHA=sha, **env)
+
+    def test_publish_gate_publishes_a_release_prs_merge_commit(self) -> None:
+        result = self.publish_gate(merged_release_pr())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.outputs(), {"release": "true"})
+        self.assertEqual(self.calls(), [f"api repos/{REPO}/commits/{MERGE_SHA}/pulls"])
+
+    def test_publish_gate_finds_the_release_pr_among_others(self) -> None:
+        other = merged_release_pr(number=7, merge_commit_sha="b" * 40, head={"ref": "feat/x", "repo": {"full_name": REPO}})
+        result = self.publish_gate(other, merged_release_pr())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.outputs(), {"release": "true"})
+
+    def test_publish_gate_skips_anything_else(self) -> None:
+        cases = {
+            "no pull request": None,
+            "commit the PR only shares": merged_release_pr(merge_commit_sha="b" * 40),
+            "not merged": merged_release_pr(merged_at=None),
+            "other base branch": merged_release_pr(base={"ref": "develop"}),
+            "not a release branch": merged_release_pr(head={"ref": "feat/v1", "repo": {"full_name": REPO}}),
+            "from a fork": merged_release_pr(head={"ref": "release/v1.0.12", "repo": {"full_name": "someone/fork"}}),
+            "opened by someone else": merged_release_pr(user={"login": "someone"}),
+        }
+        for case, pull in cases.items():
+            with self.subTest(case=case):
+                self.output.write_text("")
+                result = self.publish_gate(*([pull] if pull else []))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.outputs(), {"release": "false"})
+                self.assertIn("nothing to publish", result.stdout)
+
+    def test_publish_gate_fails_when_github_cannot_be_asked(self) -> None:
+        result = self.publish_gate(merged_release_pr(), GH_FAIL_ON="/commits/")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.output.read_text(), "")
+
+    def test_publish_gate_requires_a_full_commit_and_the_bot_login(self) -> None:
+        for env in ({"sha": "abc123"}, {"sha": MERGE_SHA, "RELEASE_BOT_LOGIN": ""}):
+            with self.subTest(env=env):
+                self.assert_fails(self.publish_gate(merged_release_pr(), **env), "publish-gate needs")
+                self.assertEqual(self.output.read_text(), "")
 
     def test_rejects_an_unknown_command(self) -> None:
         self.assertEqual(self.run_script("publish").returncode, 2)

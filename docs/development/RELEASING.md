@@ -138,7 +138,8 @@ pending and appear in the next release's notes.
 
 "Publish release" runs on a push to `main` that touches `Cargo.toml` or `CHANGELOG.md`, but only
 publishes when the pushed commit is the one that merged a pull request opened by the release app
-(`affinidi-semantic-release[bot]`) from a `release/v*` branch of this repository. A `gate` job checks that through the GitHub API, so an
+(`affinidi-semantic-release[bot]`) from a `release/v*` branch of this repository. A `gate` job checks
+that through the GitHub API (`release_plan.sh publish-gate`, also tested by `test_release_plan.py`), so an
 unrelated merge (a Dependabot bump, a hand-edited `CHANGELOG.md`) never reaches the `release`
 environment or its secrets. The `publish` job then:
 
