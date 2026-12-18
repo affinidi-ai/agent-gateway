@@ -396,6 +396,85 @@ class ReleasePlanTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse([call for call in self.calls() if call.startswith(("pr close", "api --method"))])
 
+    # version
+
+    def versioned_repo(self, fragments: list[dict], current: str = "1.0.11",
+                       tags: tuple[str, ...] = ("1.0.11",), history: tuple[str, ...] = ()) -> None:
+        self.make_repo(*fragments)
+        (self.work / "Cargo.toml").write_text(
+            f'[package]\nname = "agent-gateway"\nversion = "{current}"\n\n[dependencies]\n'
+        )
+        for version in history:
+            (self.work / ".changelog" / "history" / version).mkdir(parents=True)
+        for tag in tags:
+            self.git("tag", f"v{tag}")
+
+    def test_version_follows_the_changelog_on_a_scheduled_run(self) -> None:
+        self.versioned_repo([fragment("fix/one"), fragment("feat/two", "added")])
+        result = self.run_script("version")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.outputs(), {"version": "1.1.0", "tag": "v1.1.0"})
+
+    def test_version_uses_the_chosen_increment_on_a_manual_run(self) -> None:
+        self.versioned_repo([fragment("fix/one")])
+        result = self.run_script("version", RELEASE_TYPE="major")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.outputs(), {"version": "2.0.0", "tag": "v2.0.0"})
+
+    def test_version_releases_an_untagged_first_version_as_is(self) -> None:
+        self.versioned_repo([fragment("feat/two", "added")], tags=())
+        result = self.run_script("version")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.outputs(), {"version": "1.0.11", "tag": "v1.0.11"})
+        self.assertIn("not yet tagged", result.stdout)
+
+    def test_version_skips_a_merged_release_that_was_never_published(self) -> None:
+        self.versioned_repo([fragment("feat/break", "breaking")], current="1.0.12",
+                            history=("1.0.12",))
+        result = self.run_script("version")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.outputs(), {"version": "2.0.0", "tag": "v2.0.0"})
+
+    def test_version_never_goes_below_the_release_pr_it_replaces(self) -> None:
+        for section, expected in (("fixed", "1.1.0"), ("breaking", "2.0.0")):
+            with self.subTest(section=section):
+                self.reset()
+                self.versioned_repo([fragment("fix/one", section)])
+                result = self.run_script("version", RELEASE_TYPE="replacement",
+                                         REBUILD_PR="7", REBUILD_VERSION="1.1.0")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.outputs()["version"], expected)
+                self.assertIn("replacing release PR #7", result.stdout)
+
+    def test_version_refuses_a_tag_that_already_exists(self) -> None:
+        self.versioned_repo([fragment("fix/one")], tags=("1.0.11", "1.0.12"))
+        self.assert_fails(self.run_script("version"), "Tag v1.0.12 already exists")
+        self.assertEqual(self.outputs(), {})
+
+    def test_version_refuses_a_cargo_version_it_cannot_read(self) -> None:
+        self.versioned_repo([fragment("fix/one")], current="1.0", tags=())
+        self.assert_fails(self.run_script("version"), "Could not work out the next version")
+        self.assertEqual(self.outputs(), {})
+
+    # check-consolidated
+
+    def test_check_consolidated_passes_without_pending_entries(self) -> None:
+        for fragments in ((), (fragment("chore/tidy", None),)):
+            with self.subTest(fragments=fragments):
+                self.reset()
+                self.make_repo(*fragments)
+                result = self.run_script("check-consolidated")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_check_consolidated_names_the_entries_a_release_leaves_out(self) -> None:
+        self.make_repo(fragment("fix/one"), fragment("feat/two", "added"))
+        names = sorted(changelog.fragment_name(b) for b in ("fix/one", "feat/two"))
+        self.assert_fails(self.run_script("check-consolidated"), f"(2, in {' '.join(names)})")
+
+    def test_check_consolidated_fails_on_an_invalid_fragment(self) -> None:
+        self.make_repo({"branch": "fix/bad", "changes": {"unknown": []}})
+        self.assertNotEqual(self.run_script("check-consolidated").returncode, 0)
+
     def test_rejects_an_unknown_command(self) -> None:
         self.assertEqual(self.run_script("publish").returncode, 2)
 

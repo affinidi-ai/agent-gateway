@@ -99,6 +99,17 @@ jobs:
           echo "version=${version}" >> "${GITHUB_OUTPUT}"
           echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
 
+      # main does not require a PR to be up to date before it merges, so a release PR can be merged
+      # after other changes reached main. They are in this commit but not in the release notes or
+      # the version, so it is not published.
+      - name: Require every changelog entry on main in this release
+        if: steps.release.outputs.publish == 'true'
+        run: |
+          if ! bash .github/scripts/release_plan.sh check-consolidated; then
+            echo "Nothing was published. The next release run releases these changes, and this version's, under the following version."
+            exit 1
+          fi
+
       - name: Install Rust toolchain
         if: steps.release.outputs.publish == 'true'
         uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # v1

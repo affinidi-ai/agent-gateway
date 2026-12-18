@@ -6,13 +6,19 @@
 #                               rebuild_pr and rebuild_version to $GITHUB_OUTPUT)
 #   release_plan.sh check-open  stop unless the open release PRs are what the plan expects
 #   release_plan.sh retire      close the release PR being replaced and delete its branch
+#   release_plan.sh version     work out the version to prepare (writes version and tag to
+#                               $GITHUB_OUTPUT)
+#   release_plan.sh check-consolidated
+#                               fail if a pending changelog fragment has an entry: on a release PR
+#                               or its merge, that is a change the release leaves out
 #
 # Environment: GITHUB_REPOSITORY, GH_TOKEN; plan also reads GITHUB_OUTPUT, EVENT, RELEASE_TYPE and
 # RELEASE_BOT_LOGIN, check-open reads REBUILD_PR and GITHUB_RUN_ATTEMPT, retire reads REBUILD_PR
-# and REBUILD_VERSION.
+# and REBUILD_VERSION, version reads GITHUB_OUTPUT, RELEASE_TYPE, REBUILD_PR and REBUILD_VERSION.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+root="$(cd "${here}/../.." && pwd)"
 
 # Open release/* PRs from this repository (not forks), as [{number, ref, user}].
 open_release_prs() {
@@ -117,12 +123,70 @@ retire() {
   fi
 }
 
+# The version in Cargo.toml is released as-is while it has no tag and no release PR for it was
+# merged, which is the first release. Otherwise the chosen increment, or on a scheduled run the
+# one the pending fragments imply, is applied to it. A version whose release PR was merged but that
+# has no tag was refused by Publish release, so it is skipped.
+version() {
+  local current next bump version tag
+  current="$(sed -n '/^\[package\]/,/^\[/{s/^version = "\(.*\)"/\1/p;}' "${root}/Cargo.toml")"
+  if git rev-parse --verify "refs/tags/v${current}" >/dev/null 2>&1 \
+    || [[ -d "${root}/.changelog/history/${current}" ]]; then
+    if [[ "${RELEASE_TYPE}" =~ ^(patch|minor|major)$ ]]; then
+      next="$(python3 "${here}/changelog.py" next-version "${current}" --bump "${RELEASE_TYPE}")"
+    else
+      next="$(python3 "${here}/changelog.py" next-version "${current}")"
+    fi
+    read -r bump version <<< "${next}"
+  else
+    bump="none (v${current} is not yet tagged)"
+    version="${current}"
+  fi
+  # A replacement never goes below the version of the release PR it replaces.
+  if [[ -n "${REBUILD_VERSION:-}" ]]; then
+    version="$(printf '%s\n%s\n' "${version}" "${REBUILD_VERSION}" | sort -V | tail -n 1)"
+    bump="${bump}, replacing release PR #${REBUILD_PR} for v${REBUILD_VERSION}"
+  fi
+  if [[ ! "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "::error::Could not work out the next version from '${current}'."
+    return 1
+  fi
+  tag="v${version}"
+  if git rev-parse --verify "refs/tags/${tag}" >/dev/null 2>&1; then
+    echo "::error::Tag ${tag} already exists."
+    return 1
+  fi
+  echo "Preparing ${current} -> ${version} (${bump})"
+  echo "version=${version}" >> "${GITHUB_OUTPUT}"
+  echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+}
+
+# A release folds every pending fragment into its changelog section, so on a release PR (checked
+# out merged into main) or on the commit that merged one, a pending entry is a change that reached
+# main after the release was prepared: it is in the code, but not in the notes or the version.
+check_consolidated() {
+  local entries path names=()
+  entries="$(entry_count)"
+  if (( entries == 0 )); then
+    return 0
+  fi
+  for path in "${root}"/.changelog/wip/*.yaml; do
+    if [[ -e "${path}" ]]; then
+      names+=("${path##*/}")
+    fi
+  done
+  echo "::error::This release leaves out changelog entries that reached main after it was prepared (${entries}, in ${names[*]:-.changelog/wip})."
+  return 1
+}
+
 case "${1:-}" in
   plan) plan ;;
   check-open) check_open ;;
   retire) retire ;;
+  version) version ;;
+  check-consolidated) check_consolidated ;;
   *)
-    echo "usage: release_plan.sh plan|check-open|retire" >&2
+    echo "usage: release_plan.sh plan|check-open|retire|version|check-consolidated" >&2
     exit 2
     ;;
 esac

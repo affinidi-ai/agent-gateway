@@ -101,9 +101,10 @@ The prepare job then runs under the `release` environment and checks again that 
 PR has been opened in the meantime. It then:
 
 1. Validates every `.changelog/wip/*.yaml` fragment.
-2. Computes the next version. If the version in `Cargo.toml` has no matching tag yet (the first
-   release), it releases that version as-is. Otherwise it applies the chosen increment to the
-   `Cargo.toml` version. On a manual run the chosen increment always decides the version: the
+2. Computes the next version. If the version in `Cargo.toml` has no matching tag yet and no
+   release PR for it was merged (the first release), it releases that version as-is. Otherwise it
+   applies the chosen increment to the `Cargo.toml` version, so a version that `Publish release`
+   refused (see below) is skipped. On a manual run the chosen increment always decides the version: the
    categories of the pending fragments (`breaking`, `added`) do not raise it or block the run. On a
    scheduled run those categories decide it, as described above.
 3. Bumps `Cargo.toml` and `Cargo.lock` to that version.
@@ -123,6 +124,17 @@ Make wording edits in GitHub's web editor, which signs them, or push them as sig
 a conventional message such as `docs(release): reword vX.Y.Z notes`. The squash merge takes the
 PR title as its message, so keep it in the `chore(release): …` form if you edit it.
 
+Merge the release PR before other changes reach `main`. `main` does not require a pull request to
+be up to date, so a release PR merged after other changes would put them in the release without
+their changelog entries. To stop that:
+
+- Don't use **Update branch** on a release PR. Its changelog check fails when the update brings in
+  changelog entries, which blocks the merge, and the next weekday's run replaces the PR. To get a
+  fresh release PR sooner, close it and run `Prepare release` by hand.
+- `Publish release` refuses a release whose merge commit still has pending changelog entries:
+  nothing is tagged or published, and the next run releases those changes under the following
+  version. The skipped version keeps its `CHANGELOG.md` section but has no tag or GitHub Release.
+
 ## Publish release
 
 "Publish release" runs on a push to `main` that touches `Cargo.toml` or `CHANGELOG.md`, but only
@@ -135,7 +147,9 @@ environment or its secrets. The `publish` job then:
    the job starts), without persisting credentials, so the binary it builds always matches the
    commit it tags.
 2. Skips everything when the release already has its binary asset, or when `CHANGELOG.md` has no
-   reviewed section for the version.
+   reviewed section for the version. Fails, publishing nothing, when a pending changelog fragment
+   in that commit has an entry, which means other changes reached `main` before the release PR
+   was merged.
 3. Builds the release binary (`cargo build --release --locked --bin agent-gateway`) with no access
    to the release app token, which is minted afterwards, then attaches a SHA256 checksum and
    attests the binary's build provenance.
