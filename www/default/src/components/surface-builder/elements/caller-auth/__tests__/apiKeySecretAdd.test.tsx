@@ -76,6 +76,24 @@ test('creates an API key secret in place and picks it for the method', async () 
   expect(post.mock.calls[0][1]).not.toHaveProperty('tenant_id');
 });
 
+test('says the secret store method checks a key listed in a secret on the Secrets tab', () => {
+  setupFields();
+  expect(
+    screen.getByText(
+      "Callers send a key that matches one listed in a secret on the Secrets tab. Use this when you don't need to tell callers apart."
+    )
+  ).toBeInTheDocument();
+});
+
+test('says the provider method checks keys made for this surface on the API Keys tab', () => {
+  setupFields({ method_type: 'api_key_provider' });
+  expect(
+    screen.getByText(
+      'Callers send a key made for this surface on the API Keys tab. Use this to identify each caller and revoke their key on its own.'
+    )
+  ).toBeInTheDocument();
+});
+
 test('says the list could not be read, never that no secret exists, and reads it again', async () => {
   get.mockImplementation((path: string) =>
     path === '/secrets/'

@@ -7,6 +7,7 @@ import { DeleteButton } from '../components/shared/DeleteButton';
 import { useApiKeyAction } from '../components/api-keys/ApiKeyActionDialog';
 import { EmptyState } from '../components/shared/EmptyState';
 import { DOCS_URL } from '../config/docs';
+import { Link } from '../components/shared/Link';
 import AddResourceLink from '../components/shared/AddResourceLink';
 import { apiClient, ApiKeyMeta, ApiKeyCreated } from '../api';
 import { formatApiError, getErrorMessage } from '../utils/apiError';
@@ -528,6 +529,19 @@ const SecretsPage: React.FC = () => {
               </AppButton>
             </div>
             <div className="card-body">
+              <p className="text-muted mb-3" data-testid="api-keys-provider-note">
+                Use these keys to identify the callers of a surface. A surface checks them only
+                where caller authentication is set to <strong>API Key (provider)</strong>: in its
+                Caller Context or on a Transit Point.{' '}
+                <Link
+                  href={DOCS_URL.callerContextApiKeyProvider}
+                  external
+                  variant="inline"
+                  testId="api-keys-provider-docs-link"
+                >
+                  About API Key (provider)
+                </Link>
+              </p>
               {loading ? (
                 <div className="text-center py-5">
                   <div className="spinner-border text-primary" role="status"></div>
@@ -655,8 +669,8 @@ const SecretsPage: React.FC = () => {
                   </div>
                   <div className="modal-body">
                     <p className="text-muted mb-3">
-                      This creates a secret key an external client can use to call the surface you
-                      pick below.
+                      This key identifies one caller on the surface you pick below. For the surface
+                      to check it, set its Caller Context to <strong>API Key (provider)</strong>.
                     </p>
                     <div className="mb-3">
                       <label className="form-label">Surface</label>

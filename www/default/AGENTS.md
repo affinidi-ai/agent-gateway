@@ -2359,6 +2359,19 @@ strategy picker: on a new provider, appliance-wide ones only. The labels say "Lo
   provider editor lists the references of a refused retype under its error
   (`credential-provider-editor-references`).
 
+## API Keys tab
+
+The API Keys tab of `/secrets` starts with a note (`api-keys-provider-note`), above the key list
+and the empty state alike, saying the keys identify the callers of a surface and are checked only
+where caller authentication is **API Key (provider)**: in its Caller Context or on a Transit
+Point. Its link **About API Key (provider)** (`api-keys-provider-docs-link`) opens the Caller
+Context reference at that method (`DOCS_URL.callerContextApiKeyProvider`, a direct URL because
+the catalog redirect may drop the section). The **Create API Key** dialog opens with the same
+point for one key. The Caller Context editor's line for each API key method says which keys it
+checks: **API Key (secret store)** a key listed in a secret on the Secrets tab, for callers that
+need not be told apart; **API Key (provider)** a key made for this surface on the API Keys tab,
+to identify each caller and revoke its key on its own.
+
 ## API key delete
 
 The API Keys tab of `/secrets` (`api-keys-delete-button-<key id>`) and `/api-keys/:agentId/:keyId`

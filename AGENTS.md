@@ -326,6 +326,12 @@ The secret editor has one save button and never shows a stored secret value, and
 secret that other resources use asks first and can force the delete; see
 _Secret editor_ in [`www/default/AGENTS.md`](www/default/AGENTS.md#secret-editor).
 
+The Secrets page's API Keys tab says, above its list and empty state, that its keys are checked
+only where caller authentication is **API Key (provider)**, in a Caller Context or on a Transit
+Point, with a link to that method's docs; the Create API Key dialog and the Caller Context
+editor say which API key method checks which keys. See _API Keys tab_ in
+[`www/default/AGENTS.md`](www/default/AGENTS.md#api-keys-tab).
+
 Deleting an API key on the Secrets page or the API key page opens a confirmation dialog that
 says surfaces using the key stop working until another key is picked, and deletes only after
 **Delete API key** in that dialog. Revoking one opens the same dialog component worded for
