@@ -3,8 +3,8 @@ changes:
   added: []
   changed:
     - timestamp: '2026-12-17T07:24:57Z'
-      title: Prepare a release every weekday, versioned from the changelog
-      description: 'Releases are now prepared every weekday from the changes merged since the last one, instead of when someone starts one, so a fix reaches a release within a day. A scheduled release takes its version from its changes: a breaking change makes a major release, a new feature a minor one, and anything else a patch. A release is published only if it holds every change merged before it, so its notes never leave one out.'
+      title: Prepare a patch release every weekday
+      description: 'A release PR is now prepared every weekday from the changes merged since the last release, not only when someone starts one, so a fix reaches a release PR by the next working day. A scheduled release is a patch release; minor and major releases are still started by hand.'
   fixed: []
   removed: []
   security: []

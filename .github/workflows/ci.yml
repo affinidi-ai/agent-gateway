@@ -173,20 +173,16 @@ jobs:
         if: github.event_name == 'pull_request'
         run: python3 .github/scripts/changelog.py check
 
-      # This job checks out the PR merged into main, so on a release PR a pending changelog entry is
-      # a change that reached main after the release was prepared, for example through "Update
-      # branch". This required check failing blocks the merge, and the next scheduled release run
-      # replaces the PR.
-      - name: Require release PRs to hold every changelog entry
-        if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'release/') && github.event.pull_request.user.type == 'Bot'
-        run: |
-          if ! bash .github/scripts/release_plan.sh check-consolidated; then
-            echo "Don't update or merge this release PR: the next scheduled release run replaces it."
-            exit 1
-          fi
+      # Release PRs skip the fragment rule below. They may change only the package version and the
+      # changelog, so approving the daily release PR never approves code or dependencies with it.
+      - name: Require release PRs to change only the version and changelog
+        if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'release/') && github.event.pull_request.user.login == 'affinidi-semantic-release[bot]'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: bash .github/scripts/release_plan.sh check-release-diff
 
       - name: Require a changelog fragment change on pull requests
-        if: github.event_name == 'pull_request' && github.event.pull_request.user.login != 'dependabot[bot]' && (!startsWith(github.head_ref, 'release/') || github.event.pull_request.user.type != 'Bot')
+        if: github.event_name == 'pull_request' && github.event.pull_request.user.login != 'dependabot[bot]' && (!startsWith(github.head_ref, 'release/') || github.event.pull_request.user.login != 'affinidi-semantic-release[bot]')
         env:
           BASE_REF: ${{ github.base_ref }}
           HEAD_REF: ${{ github.head_ref }}

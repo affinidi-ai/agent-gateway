@@ -8,7 +8,7 @@ is no manual version bump and no tag created by hand.
 A release has one reviewed step, the release PR; everything else runs on its own:
 
 ```text
-Prepare release (every weekday at 07:00 UTC, versioned from the changelog; or manual: patch / minor / major)
+Prepare release (every weekday at 07:00 UTC: patch; or manual: patch / minor / major)
   -> PR "chore(release): prepare vX.Y.Z" (bot-opened, reviewed, merged to main)
        -> Publish release: build binary, checksum, attest, tag vX.Y.Z, GitHub Release
             -> the tag starts Container image:
@@ -68,11 +68,11 @@ branch `main`.
 
 It runs on a schedule every weekday (Monday to Friday) at 07:00 UTC, which is 08:00 CET and
 09:00 CEST, and can be run manually from the Actions tab: `Prepare release` → `Run workflow`,
-choosing `patch`, `minor`, or `major`. A scheduled run takes the increment from the pending
-fragments: any `breaking` entry makes a major release (a minor one while the major version is 0),
-otherwise any `added` entry makes a minor release, and anything else a patch. GitHub can start a
-scheduled run late when Actions is busy, and at very busy times can drop it; run the workflow by
-hand if no release PR appeared.
+choosing `patch`, `minor`, or `major`. A scheduled run always prepares a patch release, whatever
+categories the pending fragments use; a minor or major release is started by hand. Run it from
+`main`: on any other branch both jobs are skipped. GitHub can start a scheduled run late when
+Actions is busy, and at very busy times can drop it; run the workflow by hand if no release PR
+appeared.
 
 A first `Plan release` job decides whether there is anything to do. It holds no secrets and does not
 use the `release` environment, so a scheduled run with nothing to do never reads the release App's
@@ -83,15 +83,16 @@ validates the changelog fragments, then:
 - **Scheduled run, no release PR open:** skips the day when no pending fragment has an entry under
   any category, so changes with no public release effect wait for the next release.
 - **Scheduled run, a release PR still open:** leaves the PR alone when it already holds everything
-  on `main` and none of its required checks failed. Otherwise, when `main` has moved on or a
-  required check failed, it closes the PR, deletes its branch and opens a new PR from the current `main`, then links the new
-  PR from the old one. The new PR's version comes from its fragments but is never lower than the
-  version of the PR it replaces. Approvals and any wording edits on the old PR are lost,
+  on `main` and none of its required checks failed or was cancelled. Otherwise, when `main` has
+  moved on or a required check failed, it closes the PR, deletes its branch and opens a new PR from the current `main`, then links the new
+  PR from the old one. The new PR is a patch release, but its version is never lower than the
+  version of the PR it replaces, so a release PR from a manual minor or major run keeps its version. Approvals and any wording edits on the old PR are lost,
   so merge a reviewed release PR the day it is approved. If the run fails after closing the old PR,
   start it again with **Re-run failed jobs**, which keeps the version of the PR being replaced.
-  **Re-run all jobs**, or the next weekday's run, plans from scratch and takes the version from the
-  changelog alone. It stops with an error when more than one release PR is open, when the open one
-  was not opened by the release app from a `release/vX.Y.Z` branch, or when the open one is out of
+  **Re-run all jobs**, or the next weekday's run, plans from scratch and prepares a plain patch
+  release. It stops with an error when more than one release PR is open, when the open one
+  was not opened by the release app from a `release/vX.Y.Z` branch, when the open one reports no
+  required checks (for example because CI never started on it), or when the open one is out of
   date and no pending fragment on `main` has an entry.
 
 Only `release/*` branches of this repository count as release PRs, so a pull request from a fork
@@ -102,11 +103,12 @@ PR has been opened in the meantime. It then:
 
 1. Validates every `.changelog/wip/*.yaml` fragment.
 2. Computes the next version. If the version in `Cargo.toml` has no matching tag yet and no
-   release PR for it was merged (the first release), it releases that version as-is. Otherwise it
-   applies the chosen increment to the `Cargo.toml` version, so a version that `Publish release`
-   refused (see below) is skipped. On a manual run the chosen increment always decides the version: the
-   categories of the pending fragments (`breaking`, `added`) do not raise it or block the run. On a
-   scheduled run those categories decide it, as described above.
+   release PR for it was merged (the first release), it releases that version as-is. If a release
+   PR for it was merged but it has no tag yet, `Publish release` has not finished for it, and the
+   run stops until it has: re-run that `Publish release` if it failed or was cancelled. Otherwise it
+   applies the increment to the `Cargo.toml` version: the one chosen for a manual run, and patch
+   for a scheduled run. The categories of the pending fragments (`breaking`, `added`) never raise
+   it or block the run.
 3. Bumps `Cargo.toml` and `Cargo.lock` to that version.
 4. Folds every fragment into a new `CHANGELOG.md` section and archives the fragments under
    `.changelog/history/<version>/`.
@@ -124,22 +126,19 @@ Make wording edits in GitHub's web editor, which signs them, or push them as sig
 a conventional message such as `docs(release): reword vX.Y.Z notes`. The squash merge takes the
 PR title as its message, so keep it in the `chore(release): …` form if you edit it.
 
-Merge the release PR before other changes reach `main`. `main` does not require a pull request to
-be up to date, so a release PR merged after other changes would put them in the release without
-their changelog entries. To stop that:
+A release PR may change only the package version in `Cargo.toml` and `Cargo.lock`,
+`CHANGELOG.md` and `.changelog/`: the changelog check in CI fails one that changes anything else,
+so approving a release PR never approves code or dependencies with it.
 
-- Don't use **Update branch** on a release PR. Its changelog check fails when the update brings in
-  changelog entries, which blocks the merge, and the next weekday's run replaces the PR. To get a
-  fresh release PR sooner, close it and run `Prepare release` by hand.
-- `Publish release` refuses a release whose merge commit still has pending changelog entries:
-  nothing is tagged or published, and the next run releases those changes under the following
-  version. The skipped version keeps its `CHANGELOG.md` section but has no tag or GitHub Release.
+`main` does not require a pull request to be up to date, so a release PR can be merged after other
+changes reached `main`. Those changes are then in the release, and their changelog entries stay
+pending and appear in the next release's notes.
 
 ## Publish release
 
 "Publish release" runs on a push to `main` that touches `Cargo.toml` or `CHANGELOG.md`, but only
-publishes when the pushed commit is the squash-merge of a pull request that was opened by the release app (`affinidi-semantic-release[bot]`) from a
-`release/v*` branch of this repository. A `gate` job checks that through the GitHub API, so an
+publishes when the pushed commit is the one that merged a pull request opened by the release app
+(`affinidi-semantic-release[bot]`) from a `release/v*` branch of this repository. A `gate` job checks that through the GitHub API, so an
 unrelated merge (a Dependabot bump, a hand-edited `CHANGELOG.md`) never reaches the `release`
 environment or its secrets. The `publish` job then:
 
@@ -147,9 +146,7 @@ environment or its secrets. The `publish` job then:
    the job starts), without persisting credentials, so the binary it builds always matches the
    commit it tags.
 2. Skips everything when the release already has its binary asset, or when `CHANGELOG.md` has no
-   reviewed section for the version. Fails, publishing nothing, when a pending changelog fragment
-   in that commit has an entry, which means other changes reached `main` before the release PR
-   was merged.
+   reviewed section for the version.
 3. Builds the release binary (`cargo build --release --locked --bin agent-gateway`) with no access
    to the release app token, which is minted afterwards, then attaches a SHA256 checksum and
    attests the binary's build provenance.
@@ -162,6 +159,11 @@ environment or its secrets. The `publish` job then:
 Because the skip decision depends on the Release's assets rather than the tag, re-running the
 workflow after a partial failure (for example the tag was pushed but the Release was not created)
 finishes the release.
+
+`Prepare release` and `Publish release` share one concurrency group, so they never run at the same
+time. GitHub keeps only one waiting run per group, so a waiting `Publish release` can be cancelled
+when another `Prepare release` is queued behind it. Re-run the cancelled one: until a merged release
+is tagged, `Prepare release` stops with an error rather than prepare the next version.
 
 The release app must be allowed to create tags: add it as a bypass actor on the `tags_managed`
 ruleset.

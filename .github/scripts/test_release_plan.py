@@ -51,7 +51,8 @@ case "${1:-} ${2:-}" in
   "pr close") ;;
   *)
     case "$*" in
-      *"/pulls?"*) cat "${d}/pulls.json" ;;
+      *"/pulls?"*)
+        if [[ "$*" == *--paginate* ]]; then cat "${d}/pulls.json"; else head -n 1 "${d}/pulls.json"; fi ;;
       "api --method DELETE "*) ;;
       "api repos/"*"/git/ref/"*)
         if [[ ! -f "${d}/branch_exists" ]]; then
@@ -64,6 +65,13 @@ case "${1:-} ${2:-}" in
     esac ;;
 esac
 """
+
+
+CARGO_TOML = '[package]\nname = "agent-gateway"\nversion = "{version}"\n\n[dependencies]\nserde = "1"\n'
+CARGO_LOCK = (
+    'version = 4\n\n[[package]]\nname = "agent-gateway"\nversion = "{version}"\n\n'
+    '[[package]]\nname = "serde"\nversion = "1.0.0"\nchecksum = "{checksum}"\n'
+)
 
 
 def fragment(branch: str, section: str | None = "fixed") -> dict:
@@ -84,7 +92,8 @@ def pull(number: int, ref: str, user: str = BOT, repo: str = REPO) -> dict:
 
 
 @unittest.skipUnless(
-    all(shutil.which(tool) for tool in ("bash", "git", "jq")), "needs bash, git and jq"
+    all(shutil.which(tool) for tool in ("bash", "git", "jq")) or os.environ.get("CI"),
+    "needs bash, git and jq",
 )
 class ReleasePlanTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -118,7 +127,7 @@ class ReleasePlanTests(unittest.TestCase):
             "GITHUB_OUTPUT": str(self.output),
             "RELEASE_BOT_LOGIN": BOT,
             "EVENT": "schedule",
-            "RELEASE_TYPE": "changelog",
+            "RELEASE_TYPE": "",
         }
 
     # Scratch repository: main holds the scripts and the given fragments, pushed to a bare origin.
@@ -200,6 +209,13 @@ class ReleasePlanTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.outputs(), {"go": "true", "release_type": "minor"})
 
+    def test_manual_run_refuses_an_unknown_release_type(self) -> None:
+        self.make_repo(fragment("fix/one"))
+        self.github()
+        result = self.run_script("plan", EVENT="workflow_dispatch", RELEASE_TYPE="minor\ngo=true")
+        self.assert_fails(result, "Unknown release type")
+        self.assertEqual(self.outputs(), {})
+
     def test_manual_run_refuses_while_a_release_pr_is_open(self) -> None:
         self.make_repo(fragment("fix/one"))
         self.github([[pull(7, "release/v1.0.12")]])
@@ -207,12 +223,15 @@ class ReleasePlanTests(unittest.TestCase):
         self.assert_fails(result, "Release PR #7 is already open")
         self.assertEqual(self.outputs(), {})
 
-    def test_scheduled_run_versions_from_the_changelog(self) -> None:
-        self.make_repo(fragment("fix/one"), fragment("feat/two", "added"))
+    def test_scheduled_run_prepares_a_patch_release_whatever_the_entries(self) -> None:
+        self.make_repo(fragment("fix/one"), fragment("feat/two", "added"), fragment("feat/three", "breaking"))
         self.github()
-        result = self.run_script("plan")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.outputs(), {"go": "true", "release_type": "changelog"})
+        for release_type in ("", "major"):
+            with self.subTest(release_type=release_type):
+                self.output.write_text("")
+                result = self.run_script("plan", RELEASE_TYPE=release_type)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.outputs(), {"go": "true", "release_type": "patch"})
 
     def test_scheduled_run_skips_a_day_without_entries(self) -> None:
         self.make_repo(fragment("chore/tidy", None))
@@ -237,6 +256,9 @@ class ReleasePlanTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.outputs(), {"go": "false"})
         self.assertIn("leaving it", result.stdout)
+        checks = [call for call in self.calls() if call.startswith("pr checks 7 ")]
+        self.assertEqual(len(checks), 1, self.calls())
+        self.assertIn("--required", checks[0].split())
 
     def test_replaces_a_release_pr_when_main_moved_on(self) -> None:
         self.make_repo(fragment("fix/one"))
@@ -247,7 +269,7 @@ class ReleasePlanTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.outputs(), {
             "rebuild_pr": "7", "rebuild_version": "1.0.12",
-            "go": "true", "release_type": "replacement",
+            "go": "true", "release_type": "patch",
         })
 
     def test_replaces_a_release_pr_with_a_failed_or_cancelled_required_check(self) -> None:
@@ -259,7 +281,7 @@ class ReleasePlanTests(unittest.TestCase):
                 self.github([[pull(7, "release/v1.0.12")]], checks=["pass", bucket])
                 result = self.run_script("plan")
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(self.outputs()["release_type"], "replacement")
+                self.assertEqual(self.outputs()["rebuild_pr"], "7")
 
     def test_finds_the_release_pr_on_a_later_page(self) -> None:
         self.make_repo(fragment("fix/one"))
@@ -276,7 +298,7 @@ class ReleasePlanTests(unittest.TestCase):
         self.github([[pull(9, "release/v9.9.9", "someone", "someone/agent-gateway")]])
         result = self.run_script("plan")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.outputs(), {"go": "true", "release_type": "changelog"})
+        self.assertEqual(self.outputs(), {"go": "true", "release_type": "patch"})
 
     def test_refuses_a_release_pr_not_opened_by_the_release_app(self) -> None:
         for pr in (pull(7, "release/v1.0.12", "someone"), pull(7, "release/next")):
@@ -338,35 +360,35 @@ class ReleasePlanTests(unittest.TestCase):
 
     def test_check_open_passes_when_only_the_pr_being_replaced_is_open(self) -> None:
         self.github([[pull(7, "release/v1.0.12")]])
-        self.assertEqual(self.run_script("check-open", REBUILD_PR="7").returncode, 0)
+        self.assertEqual(self.run_script("check-open", REBUILD_PR="7", REBUILD_VERSION="1.0.12").returncode, 0)
 
     def test_check_open_refuses_when_another_release_pr_is_open(self) -> None:
         for pages in ([[pull(8, "release/v1.0.13")]], [[pull(7, "release/v1.0.12"), pull(8, "release/v1.0.13")]]):
             with self.subTest(pages=pages):
                 self.github(pages)
-                self.assert_fails(self.run_script("check-open", REBUILD_PR="7"),
+                self.assert_fails(self.run_script("check-open", REBUILD_PR="7", REBUILD_VERSION="1.0.12"),
                                   "is no longer the only open release PR")
 
     def test_check_open_passes_on_a_rerun_once_the_pr_being_replaced_is_closed(self) -> None:
         self.github(state="CLOSED")
-        result = self.run_script("check-open", REBUILD_PR="7", GITHUB_RUN_ATTEMPT="2")
+        result = self.run_script("check-open", REBUILD_PR="7", REBUILD_VERSION="1.0.12", GITHUB_RUN_ATTEMPT="2")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("this re-run replaces it", result.stdout)
 
     def test_check_open_refuses_a_closed_pr_on_the_first_attempt(self) -> None:
         self.github(state="CLOSED")
-        self.assert_fails(self.run_script("check-open", REBUILD_PR="7", GITHUB_RUN_ATTEMPT="1"),
+        self.assert_fails(self.run_script("check-open", REBUILD_PR="7", REBUILD_VERSION="1.0.12", GITHUB_RUN_ATTEMPT="1"),
                           "open: none")
         self.assertFalse([call for call in self.calls() if call.startswith("pr view")])
 
     def test_check_open_refuses_on_a_rerun_when_the_pr_was_merged(self) -> None:
         self.github(state="MERGED")
-        self.assert_fails(self.run_script("check-open", REBUILD_PR="7", GITHUB_RUN_ATTEMPT="2"),
+        self.assert_fails(self.run_script("check-open", REBUILD_PR="7", REBUILD_VERSION="1.0.12", GITHUB_RUN_ATTEMPT="2"),
                           "open: none")
 
     def test_check_open_fails_on_a_rerun_when_github_cannot_read_the_pr(self) -> None:
         self.github(state="CLOSED")
-        result = self.run_script("check-open", REBUILD_PR="7", GITHUB_RUN_ATTEMPT="2", GH_FAIL_ON="pr view")
+        result = self.run_script("check-open", REBUILD_PR="7", REBUILD_VERSION="1.0.12", GITHUB_RUN_ATTEMPT="2", GH_FAIL_ON="pr view")
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn("replaces it", result.stdout)
 
@@ -386,6 +408,42 @@ class ReleasePlanTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse([call for call in self.calls() if call.startswith(("pr close", "api --method"))])
 
+    def test_retire_deletes_the_branch_left_by_an_earlier_attempt(self) -> None:
+        self.github(state="CLOSED", branch_exists=True)
+        result = self.run_script("retire", REBUILD_PR="7", REBUILD_VERSION="1.0.12")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.calls()
+        self.assertIn(f"api --method DELETE repos/{REPO}/git/refs/heads/release/v1.0.12", calls)
+        self.assertFalse([call for call in calls if call.startswith("pr close")])
+
+    def test_retire_refuses_a_pr_merged_since_the_plan(self) -> None:
+        self.github(state="MERGED", branch_exists=True)
+        result = self.run_script("retire", REBUILD_PR="7", REBUILD_VERSION="1.0.12")
+        self.assert_fails(result, "was merged after this run planned to replace it")
+        self.assertFalse([call for call in self.calls() if call.startswith(("pr close", "api --method"))])
+
+    def test_retire_fails_when_closing_or_deleting_fails(self) -> None:
+        for failing in ("pr close", "--method DELETE"):
+            with self.subTest(failing=failing):
+                self.reset()
+                self.github(state="OPEN", branch_exists=True)
+                result = self.run_script("retire", REBUILD_PR="7", REBUILD_VERSION="1.0.12",
+                                         GH_FAIL_ON=failing)
+                self.assert_fails(result, "stubbed failure")
+
+    def test_rejects_an_invalid_pr_to_replace(self) -> None:
+        cases = ({"REBUILD_PR": "7 8"}, {"REBUILD_PR": "7", "REBUILD_VERSION": "1.0"},
+                 {"REBUILD_PR": "7", "REBUILD_VERSION": "../../tags/v1"}, {"REBUILD_VERSION": "1.0.12"},
+                 {"REBUILD_PR": "7"})
+        for command in ("check-open", "retire", "version"):
+            for env in cases:
+                with self.subTest(command=command, env=env):
+                    self.reset()
+                    self.github([[pull(7, "release/v1.0.12")]], state="OPEN", branch_exists=True)
+                    result = self.run_script(command, RELEASE_TYPE="patch", **env)
+                    self.assert_fails(result, "invalid release PR to replace")
+                    self.assertEqual(self.calls(), [])
+
     def test_retire_does_nothing_without_a_pr_to_replace(self) -> None:
         self.assertEqual(self.run_script("retire").returncode, 0)
         self.assertEqual(self.calls(), [])
@@ -401,6 +459,7 @@ class ReleasePlanTests(unittest.TestCase):
     def versioned_repo(self, fragments: list[dict], current: str = "1.0.11",
                        tags: tuple[str, ...] = ("1.0.11",), history: tuple[str, ...] = ()) -> None:
         self.make_repo(*fragments)
+        self.env["RELEASE_TYPE"] = "patch"
         (self.work / "Cargo.toml").write_text(
             f'[package]\nname = "agent-gateway"\nversion = "{current}"\n\n[dependencies]\n'
         )
@@ -409,17 +468,29 @@ class ReleasePlanTests(unittest.TestCase):
         for tag in tags:
             self.git("tag", f"v{tag}")
 
-    def test_version_follows_the_changelog_on_a_scheduled_run(self) -> None:
-        self.versioned_repo([fragment("fix/one"), fragment("feat/two", "added")])
+    def test_version_of_a_patch_release_ignores_breaking_and_added_entries(self) -> None:
+        self.versioned_repo([fragment("feat/two", "added"), fragment("feat/break", "breaking")])
         result = self.run_script("version")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.outputs(), {"version": "1.1.0", "tag": "v1.1.0"})
+        self.assertEqual(self.outputs(), {"version": "1.0.12", "tag": "v1.0.12"})
 
     def test_version_uses_the_chosen_increment_on_a_manual_run(self) -> None:
-        self.versioned_repo([fragment("fix/one")])
-        result = self.run_script("version", RELEASE_TYPE="major")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.outputs(), {"version": "2.0.0", "tag": "v2.0.0"})
+        for release_type, expected in (("minor", "1.1.0"), ("major", "2.0.0")):
+            with self.subTest(release_type=release_type):
+                self.reset()
+                self.versioned_repo([fragment("fix/one")])
+                result = self.run_script("version", RELEASE_TYPE=release_type)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.outputs(), {"version": expected, "tag": f"v{expected}"})
+
+    def test_version_refuses_an_unknown_release_type(self) -> None:
+        for release_type in ("", "changelog", "replacement"):
+            with self.subTest(release_type=release_type):
+                self.reset()
+                self.versioned_repo([fragment("fix/one")])
+                self.assert_fails(self.run_script("version", RELEASE_TYPE=release_type),
+                                  "Unknown release type")
+                self.assertEqual(self.outputs(), {})
 
     def test_version_releases_an_untagged_first_version_as_is(self) -> None:
         self.versioned_repo([fragment("feat/two", "added")], tags=())
@@ -428,20 +499,20 @@ class ReleasePlanTests(unittest.TestCase):
         self.assertEqual(self.outputs(), {"version": "1.0.11", "tag": "v1.0.11"})
         self.assertIn("not yet tagged", result.stdout)
 
-    def test_version_skips_a_merged_release_that_was_never_published(self) -> None:
-        self.versioned_repo([fragment("feat/break", "breaking")], current="1.0.12",
-                            history=("1.0.12",))
-        result = self.run_script("version")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.outputs(), {"version": "2.0.0", "tag": "v2.0.0"})
+    def test_version_stops_while_a_merged_release_is_unpublished(self) -> None:
+        self.versioned_repo([fragment("fix/one")], current="1.0.12", history=("1.0.12",))
+        self.assert_fails(self.run_script("version"), "v1.0.12 was merged but has no tag")
+        self.assertEqual(self.outputs(), {})
 
     def test_version_never_goes_below_the_release_pr_it_replaces(self) -> None:
-        for section, expected in (("fixed", "1.1.0"), ("breaking", "2.0.0")):
-            with self.subTest(section=section):
+        # The replaced PR may come from a manual minor run, be the patch this run would make, or be
+        # older; versions compare as numbers (1.0.10 is above 1.0.9).
+        for current, replaced, expected in (("1.0.11", "1.1.0", "1.1.0"), ("1.0.11", "1.0.12", "1.0.12"),
+                                            ("1.0.11", "1.0.5", "1.0.12"), ("1.0.8", "1.0.10", "1.0.10")):
+            with self.subTest(current=current, replaced=replaced):
                 self.reset()
-                self.versioned_repo([fragment("fix/one", section)])
-                result = self.run_script("version", RELEASE_TYPE="replacement",
-                                         REBUILD_PR="7", REBUILD_VERSION="1.1.0")
+                self.versioned_repo([fragment("fix/one")], current=current, tags=(current,))
+                result = self.run_script("version", REBUILD_PR="7", REBUILD_VERSION=replaced)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(self.outputs()["version"], expected)
                 self.assertIn("replacing release PR #7", result.stdout)
@@ -456,24 +527,75 @@ class ReleasePlanTests(unittest.TestCase):
         self.assert_fails(self.run_script("version"), "Could not work out the next version")
         self.assertEqual(self.outputs(), {})
 
-    # check-consolidated
+    # check-release-diff
 
-    def test_check_consolidated_passes_without_pending_entries(self) -> None:
-        for fragments in ((), (fragment("chore/tidy", None),)):
-            with self.subTest(fragments=fragments):
+    def release_branch(self, changes: dict[str, str | None]) -> None:
+        """main holds a package and its changelog; release/v1.0.12 then writes `changes` (None deletes)."""
+        self.make_repo(fragment("fix/one"))
+        files = {
+            "Cargo.toml": CARGO_TOML.format(version="1.0.11"),
+            "Cargo.lock": CARGO_LOCK.format(version="1.0.11", checksum="aaaa"),
+            "CHANGELOG.md": "# Changelog\n",
+            "src/lib.rs": "",
+        }
+        for name, text in files.items():
+            (self.work / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.work / name).write_text(text)
+        self.git("add", ".")
+        self.git("commit", "-q", "-m", "chore: package")
+        self.git("push", "-q", "origin", "HEAD:main")
+        self.git("switch", "-q", "-c", "release/v1.0.12")
+        for name, text in changes.items():
+            path = self.work / name
+            if text is None:
+                path.unlink()
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text)
+        self.git("add", "-A")
+        self.git("commit", "-q", "--allow-empty", "-m", "chore(release): prepare v1.0.12")
+
+    def prepared_release(self) -> dict[str, str | None]:
+        wip = ".changelog/wip/" + changelog.fragment_name("fix/one")
+        return {
+            "Cargo.toml": CARGO_TOML.format(version="1.0.12"),
+            "Cargo.lock": CARGO_LOCK.format(version="1.0.12", checksum="aaaa"),
+            "CHANGELOG.md": "# Changelog\n\n## [1.0.12] - 2026-12-21\n",
+            wip: None,
+            wip.replace("/wip/", "/history/1.0.12/"): (self.work / wip).read_text(),
+        }
+
+    def test_check_release_diff_passes_a_release_prepared_by_the_workflow(self) -> None:
+        self.make_repo(fragment("fix/one"))
+        changes = self.prepared_release()
+        self.reset()
+        self.release_branch(changes)
+        result = self.run_script("check-release-diff", BASE_REF="main")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_check_release_diff_refuses_other_files(self) -> None:
+        self.release_branch({"src/lib.rs": "fn main() {}\n", "CHANGELOG.md": "# Changelog\n\nreworded\n"})
+        result = self.run_script("check-release-diff", BASE_REF="main")
+        self.assert_fails(result, "may change only the package version")
+        self.assertIn("  src/lib.rs", result.stdout)
+        self.assertNotIn("CHANGELOG.md\n", result.stdout)
+
+    def test_check_release_diff_refuses_other_manifest_lines(self) -> None:
+        cases = {
+            "Cargo.toml": (CARGO_TOML.format(version="1.0.12") + 'tokio = "1"\n', '+tokio = "1"'),
+            "Cargo.lock": (CARGO_LOCK.format(version="1.0.11", checksum="bbbb"), '+checksum = "bbbb"'),
+        }
+        for name, (text, line) in cases.items():
+            with self.subTest(name=name):
                 self.reset()
-                self.make_repo(*fragments)
-                result = self.run_script("check-consolidated")
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.release_branch({name: text})
+                result = self.run_script("check-release-diff", BASE_REF="main")
+                self.assert_fails(result, "may change only the package version")
+                self.assertIn(f"  {line}", result.stdout)
 
-    def test_check_consolidated_names_the_entries_a_release_leaves_out(self) -> None:
-        self.make_repo(fragment("fix/one"), fragment("feat/two", "added"))
-        names = sorted(changelog.fragment_name(b) for b in ("fix/one", "feat/two"))
-        self.assert_fails(self.run_script("check-consolidated"), f"(2, in {' '.join(names)})")
-
-    def test_check_consolidated_fails_on_an_invalid_fragment(self) -> None:
-        self.make_repo({"branch": "fix/bad", "changes": {"unknown": []}})
-        self.assertNotEqual(self.run_script("check-consolidated").returncode, 0)
+    def test_check_release_diff_fails_without_the_base_branch(self) -> None:
+        self.release_branch({})
+        self.assertNotEqual(self.run_script("check-release-diff", BASE_REF="missing").returncode, 0)
 
     def test_rejects_an_unknown_command(self) -> None:
         self.assertEqual(self.run_script("publish").returncode, 2)

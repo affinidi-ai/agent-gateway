@@ -63,7 +63,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           EVENT: ${{ github.event_name }}
-          RELEASE_TYPE: ${{ inputs.release_type || 'changelog' }}
+          RELEASE_TYPE: ${{ inputs.release_type }}
           RELEASE_BOT_LOGIN: affinidi-semantic-release[bot]
         run: bash .github/scripts/release_plan.sh plan
 
@@ -111,6 +111,7 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           REBUILD_PR: ${{ needs.plan.outputs.rebuild_pr }}
+          REBUILD_VERSION: ${{ needs.plan.outputs.rebuild_version }}
         run: bash .github/scripts/release_plan.sh check-open
 
       - name: Validate changelog fragments
