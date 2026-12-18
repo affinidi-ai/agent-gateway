@@ -541,8 +541,109 @@ async fn alert(
     }
 }
 
+/// Two offline DIDComm clients with ML-KEM identities, for tests that pack and unpack real
+/// envelopes.
+#[cfg(test)]
+pub(crate) mod test_identities {
+    use affinidi_did_common::Document;
+    use affinidi_messaging_didcomm::Message as DIDCommMessage;
+    use affinidi_tdk_common::secrets_resolver::secrets::Secret;
+    use serde_json::{Value, json};
+
+    use crate::comm::didcomm::client::DIDCommClient;
+    use crate::identity::didwebvh::create::extract_public_jwk;
+    use crate::identity::key_agreement::{KeyAgreementAlgorithm, add_ml_kem_keys};
+
+    /// A `did:web` identity that holds ML-KEM keys. `classical` is its document before it
+    /// published them, `post_quantum` after.
+    pub(crate) struct Identity {
+        pub(crate) did: String,
+        pub(crate) client: DIDCommClient,
+        pub(crate) classical: Value,
+        pub(crate) post_quantum: Value,
+    }
+
+    pub(crate) async fn identity(host: &str) -> Identity {
+        let did = format!("did:web:{host}");
+        let ed25519 = Secret::generate_ed25519(Some(&format!("{did}#key-1")), None);
+        let x25519 = Secret::generate_x25519(Some(&format!("{did}#key-2")), None).unwrap();
+        let classical = json!({
+            "@context": ["https://www.w3.org/ns/did/v1"],
+            "id": did,
+            "verificationMethod": [
+                {
+                    "id": format!("{did}#key-1"), "type": "JsonWebKey2020", "controller": did,
+                    "publicKeyJwk": extract_public_jwk(&ed25519).unwrap()
+                },
+                {
+                    "id": format!("{did}#key-2"), "type": "JsonWebKey2020", "controller": did,
+                    "publicKeyJwk": extract_public_jwk(&x25519).unwrap()
+                }
+            ],
+            "authentication": [format!("{did}#key-1")],
+            "assertionMethod": [format!("{did}#key-1")],
+            "keyAgreement": [format!("{did}#key-2")],
+            "service": [{
+                "id": format!("{did}#service"),
+                "type": ["DIDCommMessaging"],
+                "serviceEndpoint": [{ "uri": "did:web:mediator.example.com", "accept": ["didcomm/v2"], "routingKeys": [] }]
+            }]
+        });
+        let mut post_quantum = classical.clone();
+        let ml_kem = add_ml_kem_keys(&mut post_quantum, &did, 3, KeyAgreementAlgorithm::Mlkem1024).unwrap();
+        let mut secrets = vec![ed25519, x25519];
+        secrets.extend(ml_kem);
+        let client = DIDCommClient::new(did.clone(), secrets, None, None)
+            .await
+            .unwrap();
+        Identity {
+            did,
+            client,
+            classical,
+            post_quantum,
+        }
+    }
+
+    /// Has every identity's client resolve every identity's post-quantum document.
+    pub(crate) async fn introduce(identities: &[&Identity]) {
+        for client in identities {
+            for other in identities {
+                client
+                    .client
+                    .cache_did_document(&other.did, other.post_quantum.clone())
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+
+    pub(crate) fn document(value: &Value) -> Document {
+        serde_json::from_value(value.clone()).unwrap()
+    }
+
+    pub(crate) fn message(
+        from: &Identity,
+        to: &Identity,
+    ) -> DIDCommMessage {
+        DIDCommMessage::build(uuid::Uuid::new_v4().to_string(), "https://example.com/test".to_string(), json!({}))
+            .from(from.did.clone())
+            .to(to.did.clone())
+            .finalize()
+    }
+
+    /// The encryption algorithm in the protected header of `jwe`.
+    pub(crate) fn envelope_alg(jwe: &str) -> String {
+        use affinidi_messaging_didcomm::jwe::envelope::{Jwe, ProtectedHeader};
+        let jwe: Jwe = serde_json::from_str(jwe).unwrap();
+        ProtectedHeader::from_base64url(&jwe.protected)
+            .unwrap()
+            .alg
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::test_identities::{Identity, document, envelope_alg, identity, introduce, message};
     use super::*;
 
     const PEER: &str = "did:web:peer.example.com";
@@ -987,5 +1088,264 @@ mod tests {
             "a sender the inbound ACL refuses is not recorded"
         );
         assert_eq!(store.get(unlisted, US), None);
+    }
+
+    /// Packs `from` to `to` as the gateway does and returns the envelope with `to`'s view of it.
+    async fn send(
+        from: &Identity,
+        to: &Identity,
+    ) -> (String, UnpackMetadata) {
+        let packed = from
+            .client
+            .pack_for(&message(from, to), &to.did, &from.did)
+            .await
+            .unwrap();
+        let (_, metadata) = to
+            .client
+            .atm()
+            .unpack(&packed)
+            .await
+            .unwrap();
+        (packed, metadata)
+    }
+
+    async fn refusing_store(refuse: bool) -> (PeerEnvelopeStore, tempfile::TempDir) {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = PeerEnvelopeStore::new(tmp.path().to_path_buf(), refuse)
+            .await
+            .unwrap();
+        (store, tmp)
+    }
+
+    #[tokio::test]
+    async fn a_real_post_quantum_authcrypt_message_is_recorded_for_its_sender_and_recipient() {
+        let (alice, bob) = (identity("alice.pq-tests.example").await, identity("bob.pq-tests.example").await);
+        introduce(&[&alice, &bob]).await;
+        let (store, _tmp) = refusing_store(true).await;
+
+        let (packed, metadata) = send(&alice, &bob).await;
+
+        assert_eq!(envelope_alg(&packed), affinidi_messaging_didcomm::jwe::envelope::ALG_AUTHCRYPT_PQ_1024);
+        assert!(metadata.encrypted && metadata.authenticated && metadata.post_quantum);
+        assert_eq!(sender_and_recipient(&metadata, &bob.did), Some((alice.did.as_str(), bob.did.as_str())));
+        let refused =
+            check_inbound_in(Some(&store), "test", &metadata, Some(&bob.did), |sender| sender == alice.did).await;
+        assert!(!refused);
+        let record = store
+            .get(&alice.did, &bob.did)
+            .unwrap();
+        assert_eq!((record.peer_did.as_str(), record.recipient_did.as_str()), (alice.did.as_str(), bob.did.as_str()));
+        assert_eq!(record.last_envelope, Envelope::PostQuantum);
+        assert_eq!(store.get(&bob.did, &alice.did), None, "the reverse pair is not recorded");
+    }
+
+    #[tokio::test]
+    async fn a_real_classical_message_after_a_real_post_quantum_one_is_a_downgrade() {
+        let (alice, bob) = (identity("alice.pq-tests.example").await, identity("bob.pq-tests.example").await);
+        introduce(&[&alice, &bob]).await;
+        let (store, _tmp) = refusing_store(true).await;
+        let admitted = |sender: &str| sender == alice.did;
+        let (_, post_quantum) = send(&alice, &bob).await;
+        assert!(!check_inbound_in(Some(&store), "test", &post_quantum, Some(&bob.did), admitted).await);
+
+        alice
+            .client
+            .cache_did_document(&bob.did, bob.classical.clone())
+            .await
+            .unwrap();
+        let (packed, classical) = send(&alice, &bob).await;
+
+        assert_eq!(envelope_alg(&packed), affinidi_messaging_didcomm::jwe::envelope::ALG_AUTHCRYPT);
+        assert!(classical.encrypted && classical.authenticated && !classical.post_quantum);
+        assert!(check_inbound_in(Some(&store), "test", &classical, Some(&bob.did), admitted).await);
+        let record = store
+            .get(&alice.did, &bob.did)
+            .unwrap();
+        assert_eq!((record.last_envelope, record.downgrades), (Envelope::Classical, 1));
+    }
+
+    #[tokio::test]
+    async fn a_real_anoncrypt_wrapped_post_quantum_authcrypt_message_is_recorded() {
+        use affinidi_did_common::DocumentExt;
+        use affinidi_did_common::key_negotiation::{
+            DEFAULT_CURVE_PREFERENCE, recipient_ml_kem_key, select_anoncrypt_key,
+        };
+        use affinidi_messaging_didcomm::jwe::encrypt::{PqRecipient, anoncrypt_pq_for};
+        use affinidi_messaging_sdk::config::MessageWrappingType;
+
+        let (alice, bob) = (identity("alice.pq-tests.example").await, identity("bob.pq-tests.example").await);
+        introduce(&[&alice, &bob]).await;
+        let (store, _tmp) = refusing_store(true).await;
+        let inner = alice
+            .client
+            .pack_for(&message(&alice, &bob), &bob.did, &alice.did)
+            .await
+            .unwrap();
+        let bob_document = document(&bob.post_quantum);
+        let kids = bob_document.find_key_agreement(None);
+        let (kid, public) = select_anoncrypt_key(&bob_document, &kids, &DEFAULT_CURVE_PREFERENCE).unwrap();
+        let (pq_kid, pq_public) = recipient_ml_kem_key(&bob_document, &kids).unwrap();
+        let wrapped = anoncrypt_pq_for(
+            inner.as_bytes(),
+            &[PqRecipient {
+                kid,
+                public: &public,
+                pq_kid,
+                pq_public: &pq_public,
+            }],
+        )
+        .unwrap();
+
+        let (_, metadata) = bob
+            .client
+            .atm()
+            .unpack(&wrapped)
+            .await
+            .unwrap();
+
+        assert_eq!(metadata.wrapping, MessageWrappingType::AnoncryptAuthcryptPlaintext);
+        assert!(metadata.encrypted && metadata.authenticated && metadata.post_quantum);
+        assert_eq!(
+            metadata
+                .encrypted_to_kids
+                .len(),
+            2
+        );
+        assert_eq!(sender_and_recipient(&metadata, &bob.did), Some((alice.did.as_str(), bob.did.as_str())));
+        assert!(!check_inbound_in(Some(&store), "test", &metadata, Some(&bob.did), |sender| sender == alice.did).await);
+        assert_eq!(
+            store
+                .get(&alice.did, &bob.did)
+                .unwrap()
+                .last_envelope,
+            Envelope::PostQuantum
+        );
+    }
+
+    #[tokio::test]
+    async fn a_post_quantum_authcrypt_message_in_a_classical_anoncrypt_wrapper_is_classical() {
+        use affinidi_did_common::DocumentExt;
+        use affinidi_did_common::key_negotiation::{DEFAULT_CURVE_PREFERENCE, select_anoncrypt_key};
+        use affinidi_messaging_didcomm::jwe::encrypt::anoncrypt;
+
+        let (alice, bob) = (identity("alice.pq-tests.example").await, identity("bob.pq-tests.example").await);
+        introduce(&[&alice, &bob]).await;
+        let (store, _tmp) = refusing_store(true).await;
+        let inner = alice
+            .client
+            .pack_for(&message(&alice, &bob), &bob.did, &alice.did)
+            .await
+            .unwrap();
+        let bob_document = document(&bob.post_quantum);
+        let kids = bob_document.find_key_agreement(None);
+        let (kid, public) = select_anoncrypt_key(&bob_document, &kids, &DEFAULT_CURVE_PREFERENCE).unwrap();
+        let wrapped = anoncrypt(inner.as_bytes(), &[(kid, &public)]).unwrap();
+
+        let (_, metadata) = bob
+            .client
+            .atm()
+            .unpack(&wrapped)
+            .await
+            .unwrap();
+
+        assert!(metadata.authenticated && !metadata.post_quantum, "one classical layer makes it classical");
+        assert!(!check_inbound_in(Some(&store), "test", &metadata, Some(&bob.did), |_| true).await);
+        assert_eq!(store.get(&alice.did, &bob.did), None, "a classical peer is not recorded");
+    }
+
+    #[tokio::test]
+    async fn a_downgrade_is_recorded_and_delivered_while_refusal_is_off() {
+        let (store, _tmp) = refusing_store(false).await;
+        let check = |post_quantum: bool| {
+            let store = &store;
+            async move { check_inbound_in(Some(store), "test", &metadata(PEER, US, post_quantum), Some(US), |_| true).await }
+        };
+
+        assert!(!check(true).await);
+        assert!(!check(false).await, "the downgraded message is delivered");
+        assert!(!check(false).await);
+
+        let record = store.get(PEER, US).unwrap();
+        assert_eq!((record.last_envelope, record.downgrades), (Envelope::Classical, 2));
+        assert!(!store.refuses_downgrade());
+    }
+
+    #[tokio::test]
+    async fn a_downgrade_is_refused_while_refusal_is_on_and_a_post_quantum_message_is_delivered() {
+        let (store, _tmp) = refusing_store(true).await;
+        let check = |from: &'static str, post_quantum: bool| {
+            let store = &store;
+            async move { check_inbound_in(Some(store), "test", &metadata(from, US, post_quantum), Some(US), |_| true).await }
+        };
+        let newcomer = "did:web:newcomer.example.com";
+
+        assert!(!check(newcomer, false).await, "a peer that never sent post-quantum is not downgrading");
+        assert!(!check(PEER, true).await);
+        assert!(check(PEER, false).await, "the downgraded message is refused");
+        assert!(check(PEER, false).await, "and stays refused");
+        assert!(!check(PEER, true).await, "a post-quantum message is delivered again");
+
+        let record = store.get(PEER, US).unwrap();
+        assert_eq!((record.last_envelope, record.downgrades), (Envelope::PostQuantum, 2));
+        assert_eq!(store.get(newcomer, US), None);
+    }
+
+    #[tokio::test]
+    async fn an_identity_without_ml_kem_keys_records_and_refuses_nothing() {
+        let (store, _tmp) = refusing_store(true).await;
+
+        assert!(!check_inbound_in(Some(&store), "test", &metadata(PEER, US, true), None, |_| true).await);
+        assert!(!check_inbound_in(Some(&store), "test", &metadata(PEER, US, false), None, |_| true).await);
+        assert_eq!(store.get(PEER, US), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_store_that_cannot_write_refuses_classical_messages_and_admits_post_quantum_ones() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (store, tmp) = refusing_store(true).await;
+        let check = |from: &'static str, post_quantum: bool| {
+            let store = &store;
+            async move { check_inbound_in(Some(store), "test", &metadata(from, US, post_quantum), Some(US), |_| true).await }
+        };
+        let newcomer = "did:web:newcomer.example.com";
+        assert!(!check(PEER, true).await);
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        let classical = check(PEER, false).await;
+        let classical_again = check(PEER, false).await;
+        let post_quantum = check(PEER, true).await;
+        let new_post_quantum = check(newcomer, true).await;
+        let new_classical = check(newcomer, false).await;
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(classical, "a classical message cannot be checked, so it is refused");
+        assert!(classical_again, "and stays refused");
+        assert!(!post_quantum, "a post-quantum message is admitted");
+        assert!(!new_post_quantum, "a new peer's post-quantum message is admitted");
+        assert!(!new_classical, "a classical peer that was never recorded is admitted");
+        assert_eq!(
+            store
+                .get(PEER, US)
+                .unwrap()
+                .last_envelope,
+            Envelope::PostQuantum
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_store_that_cannot_write_delivers_every_message_while_refusal_is_off() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (store, tmp) = refusing_store(false).await;
+        assert!(!check_inbound_in(Some(&store), "test", &metadata(PEER, US, true), Some(US), |_| true).await);
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        let classical = check_inbound_in(Some(&store), "test", &metadata(PEER, US, false), Some(US), |_| true).await;
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(!classical);
     }
 }
