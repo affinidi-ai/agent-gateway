@@ -1,0 +1,51 @@
+branch: fix/a2a-proxy-avatar-and-policy-follow-ups
+changes:
+  added: []
+  changed: []
+  fixed:
+    - timestamp: '2026-12-14T20:13:00Z'
+      title: Say why an avatar upload was refused
+      description: >-
+        An avatar upload over the size limit is answered 413 with the message "Avatar must be
+        2 MiB or smaller", and the profile page shows the gateway's reason for a refused upload
+        instead of a generic failure. A refusal that is not the gateway's own plain-text answer,
+        such as a proxy's error page, is not shown: a 413 gets the size limit and anything else
+        the generic failure.
+  removed: []
+  security:
+    - timestamp: '2026-12-14T20:13:00Z'
+      title: Let the local A2A proxy switch reach only local addresses
+      description: >-
+        AG_ALLOW_LOCAL_A2A_PROXY, a development switch, let requests through an A2A proxy
+        stored with any base URL, public hosts included. It now admits only a loopback,
+        unspecified, private, link-local or unique-local address, or the name localhost, besides
+        the Direct Line service hosts, so a proxy stored with another host is never sent its
+        secret.
+    - timestamp: '2026-12-14T20:13:00Z'
+      title: Tell an A2A proxy's caller only that its target is unavailable
+      description: >-
+        A request through an A2A proxy that could not reach its target was told why. The caller
+        now gets only "A2A proxy target is unavailable" (JSON-RPC -32020); the reason is in the
+        gateway's warning log.
+    - timestamp: '2026-12-14T20:13:00Z'
+      title: Change, delete and move each A2A proxy one at a time
+      description: >-
+        A2A proxy updates, deletes and moves of a proxy to another tenant now run one after the
+        other, from the read of the stored proxy to its write, so the secrets.view check always
+        compares an update with the secret and base URL it replaces, a move checks the secret the
+        proxy names when it moves, and none undoes another.
+    - timestamp: '2026-12-14T20:13:00Z'
+      title: Serve avatar files so a browser neither sniffs nor runs them
+      description: >-
+        Avatar files are now served with X-Content-Type-Options nosniff and a
+        Content-Security-Policy of default-src 'none', frame-ancestors 'none' and sandbox.
+        Files stored before uploads were checked by content may not be images; a browser now
+        takes them for nothing but their extension's type and runs nothing in them. This holds
+        at /avatars, where the dashboard loads them through a static route as in the example
+        gateway.json, and below the identity API.
+    - timestamp: '2026-12-14T20:13:00Z'
+      title: Hold a Microsoft Graph profile photo to the avatar size limit
+      description: >-
+        A profile photo fetched at a SAML sign-in was read whole and stored at any size. It is
+        now read up to 2 MiB and skipped, with a warning, when it is larger.
+  breaking: []
