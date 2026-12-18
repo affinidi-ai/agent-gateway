@@ -172,6 +172,7 @@ fn map_authorization_outcome(
 }
 
 fn map_error(err: TrustRegistryError) -> TrqpClientError {
+    let relayed = err.relays_registry_verdict();
     match err {
         TrustRegistryError::NotFound(msg) => TrqpClientError::UnknownRegistry(msg),
         TrustRegistryError::NoConnection(msg)
@@ -181,6 +182,9 @@ fn map_error(err: TrustRegistryError) -> TrqpClientError {
         TrustRegistryError::Unsupported(msg) => TrqpClientError::UnsupportedQuery(msg),
         TrustRegistryError::ParseError(msg) => TrqpClientError::ParseError(msg),
         TrustRegistryError::ProblemReport(code, message) => TrqpClientError::ProblemReport { code, message },
+        TrustRegistryError::MediatorRefusal(code, message) if relayed => {
+            TrqpClientError::ProblemReport { code, message }
+        }
         TrustRegistryError::MediatorRefusal(code, message) => TrqpClientError::MediatorRefusal { code, message },
     }
 }
@@ -224,6 +228,17 @@ mod tests {
                 assert_eq!(message, "later");
             }
             other => panic!("expected MediatorRefusal, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn map_error_reads_a_permission_denied_the_mediator_relayed_as_the_registrys() {
+        match map_error(TrustRegistryError::MediatorRefusal("permissionDenied".into(), "not listed".into())) {
+            TrqpClientError::ProblemReport { code, message } => {
+                assert_eq!(code, "permissionDenied");
+                assert_eq!(message, "not listed");
+            }
+            other => panic!("expected ProblemReport, got {:?}", other),
         }
     }
 

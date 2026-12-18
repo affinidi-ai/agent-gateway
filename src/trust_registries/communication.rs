@@ -660,6 +660,13 @@ impl TrustRegistryError {
             Self::ProblemReport(code, _) | Self::MediatorRefusal(code, _) if code == PERMISSION_DENIED
         )
     }
+
+    /// True for a refusal the mediator sent that carries the registry's own
+    /// verdict, a conflict or a permission denied, which the mediator relays
+    /// under the registry's code.
+    pub fn relays_registry_verdict(&self) -> bool {
+        matches!(self, Self::MediatorRefusal(..)) && (self.is_conflict() || self.is_permission_denied())
+    }
 }
 
 fn problem_report_error(body: serde_json::Value) -> TrustRegistryError {

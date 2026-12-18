@@ -11,7 +11,8 @@ changes:
         shares the label temporary, so it adds no series per connection. Each is logged as a warning that says what
         to check on the mediator. A limit the trust registry sends itself is logged as the
         registry's and not counted, and so is a query its caller abandons before it runs out of
-        time, as when a client hangs up. The registry stays Connected through these, so this is how an
+        time, as when a client hangs up. A retryable Trust Tasks refusal is counted and answers its
+        query even when its code is a warning. The registry stays Connected through these, so this is how an
         operator sees that trust checks fail because of the mediator rather than the registry.
   changed: []
   fixed:
@@ -80,8 +81,8 @@ changes:
         line now carries `failure_layer` (`gateway`, `mediator` or `trust_registry`), the detail
         of a mediator's refusal says the mediator refused, and an access check the mediator
         refuses names the mediator, except a `permissionDenied` the mediator relays from the
-        registry, which still records the registry as Awaiting approval. Error codes seen by
-        policies are unchanged.
+        registry, which still records the registry as Awaiting approval. A trust check reads such a
+        relayed verdict as the registry's too. Error codes seen by policies are unchanged.
     - timestamp: '2026-12-08T13:00:00Z'
       title: Tell a refused caller when a trust registry could not be reached
       description: >-

@@ -295,7 +295,9 @@ async fn withdraw_approval(
 
 /// Route a refusal the way a problem report has always been routed: to the
 /// waiter of the query it answers, ignored when that query is no longer
-/// awaited, and otherwise taken as the gateway being rejected. A
+/// awaited, and otherwise taken as the gateway being rejected. A DIDComm
+/// warning answers no query and never rejects; a `trust-task-error` whose code
+/// is a warning still answers its query. A
 /// `trust-task-error` can name its query in its own correlators as well as in
 /// its envelope. `refusal` is that document when the refusal came in that
 /// form.
@@ -308,7 +310,7 @@ async fn handle_refusal(
     ws_state: &Option<WsState>,
 ) {
     let (code, comment) = refusal_reason(message, refusal);
-    if is_warning(&code) {
+    if is_warning(&code) && refusal.is_none() {
         if code == DUPLICATE_CHANNEL {
             connection.liveness.forget();
         }
@@ -369,7 +371,7 @@ async fn handle_refusal(
         );
         return;
     }
-    if is_transient(message, refusal) && waits_out_refusals(connection, store).await {
+    if is_warning(&code) || (is_transient(message, refusal) && waits_out_refusals(connection, store).await) {
         debug!(
             comment = ?for_log(&comment, 256),
             "TR reader: passing refusal for '{}', keeping its status",
@@ -1841,6 +1843,38 @@ mod tests {
                 .try_recv()
                 .unwrap()
                 .from_mediator
+        );
+    }
+
+    #[tokio::test]
+    async fn a_retryable_trust_task_error_with_a_warning_code_answers_its_query_and_is_counted() {
+        let (connection, store, _dir) = registry_with(TrustRegistryConnectionStatus::Connected).await;
+        let mediator = connection
+            .mediator_did
+            .clone();
+        let mut answer = awaiting(&connection, "thid-busy").await;
+        let mut refusal = sent_by(trust_task_error("thid-busy"), Some(&mediator));
+        refusal.body["payload"]["retryable"] = serde_json::json!(true);
+        refusal.body["payload"]["details"] = serde_json::json!({ "mediatorCode": "w.m.me.res.storage.busy" });
+
+        handle_message(refusal, &connection, &store, &None).await;
+
+        assert!(
+            answer
+                .try_recv()
+                .expect("the query gets the refusal")
+                .from_mediator
+        );
+        assert_eq!(
+            crate::metrics::backends::prometheus::TRUST_REGISTRY_MEDIATOR_LIMITED
+                .with_label_values(&[
+                    connection
+                        .trust_registry_id
+                        .as_str(),
+                    "retryable",
+                ])
+                .get(),
+            1
         );
     }
 

@@ -68,6 +68,7 @@ Feature: MCP policy refusals
   Scenario: A tool call refused with the policy's own reason is not told about the trust registry
     Given the surface has a caller-leg Trust Check for trust registry "alpha-registry" of type "recognition" with entity template "did:web:example.com:agent"
     And the surface has a policy that denies unless every caller Trust Check succeeded, with deny reason "caller is not trusted"
+    And trust registry "alpha-registry" is stored but cannot be reached
     When the caller invokes MCP tool "get_news"
     Then the response status is 200
     And the MCP response is a JSON-RPC error with code -32001

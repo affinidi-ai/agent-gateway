@@ -323,7 +323,8 @@ the registry approves again, or when the connection is created again.
 
 A rejection from the registry or its mediator marks the connection Failed, and it stays Failed
 until an operator reconnects it. A DIDComm warning (a code starting `w.`, such as the mediator closing a websocket
-another one replaced) is never a rejection or a query's answer, and leaves the status as it is. On a Connected
+another one replaced) is never a rejection, and leaves the status as it is; sent as a problem report it is not a
+query's answer either, while a Trust Tasks refusal answers its query whatever its code. On a Connected
 registry a report of a passing condition is not a rejection either and leaves the status as it is: a
 mediator limit (a code containing `.limits.`, such as a full queue), a full forwarding queue
 (`me.res.forwarding.queue.limit`), a message the mediator dropped after its forwarding retries
@@ -390,9 +391,10 @@ throttling they are common while the websocket still delivers, and the mediator 
 shows them.
 
 A refusal answering a query keeps the code `TRUST_REGISTRY_PROBLEM_REPORT` whether the registry
-or its mediator sent it; the detail of one from the mediator starts with "mediator refused". The
+or its mediator sent it; the detail of the mediator's own refusal starts with "mediator refused". The
 `trust check: error` log line names where the check failed in `failure_layer`: `mediator` when
-the registry's mediator refused the query, `trust_registry` when the registry refused it or its
+the registry's mediator refused the query, `trust_registry` when the registry refused it (also when its mediator relays the
+registry's `permissionDenied` or conflict) or its
 answer could not be read (`TRUST_REGISTRY_PARSE_ERROR`), and `gateway` for every other error:
 no answer came back (`TRUST_REGISTRY_UNREACHABLE`, `QUERY_FAILED`, `QUERY_TIMEOUT`), or the
 gateway failed before sending a query, such as `TEMPLATE_RESOLUTION_FAILED`. A registry's denial

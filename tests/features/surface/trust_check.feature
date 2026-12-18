@@ -148,6 +148,7 @@ Feature: Trust Check on the Access Point request edge
   Scenario: A policy with its own deny reason does not tell the caller about the trust registry
     Given the surface has a caller-leg Trust Check for trust registry "alpha-registry" of type "recognition" with entity template "did:web:example.com:agent"
     And the surface has a policy that denies unless every caller Trust Check succeeded, with deny reason "caller is not trusted"
+    And trust registry "alpha-registry" is stored but cannot be reached
     When the caller sends a request to the surface
     Then the response status is 403
     And the response body is error "request_policy_denied"
@@ -158,6 +159,7 @@ Feature: Trust Check on the Access Point request edge
     Given the surface has a caller-leg Trust Check for trust registry "alpha-registry" of type "recognition" with entity template "did:web:example.com:agent"
     And the surface has a policy that lets a request through when a caller Trust Check got no answer from its trust registry
     And the VP Audit Log keeps every audit event
+    And trust registry "alpha-registry" is stored but cannot be reached
     When the caller sends a request to the surface
     Then the response status is 200
     And managed agent "bravo" received a forwarded request
