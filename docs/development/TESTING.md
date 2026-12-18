@@ -154,7 +154,7 @@ quietly falling back to a mediator started beside the tests: that fallback would
 and be read as evidence about the deployed mediator you meant to name. Unset the
 variable for a local run.
 
-Three things to know before reading a result:
+Four things to know before reading a result:
 
 - Scenarios that drive the mediator itself — flushing its store — are tagged
   `@managed-mediator` and are left out of a remote run. They cannot pass against a
@@ -164,6 +164,9 @@ Three things to know before reading a result:
   when fewer than two URLs are given. The tag sits on the scenarios that home gateways on
   different mediators, not on the whole feature, so the rest of
   `mediator_federation.feature` still runs on a single-URL remote run.
+- Scenarios tagged `@in-process-mediator` start their own mediator inside the test process, so
+  they run on a local mediator even in a remote-mediator run. They say nothing about the
+  deployed mediator, so do not count them as coverage of it.
 - Every scenario registers fresh Connection Point DIDs. A mediator in the default
   `explicit_deny` ACL mode registers them itself; one in `explicit_allow` mode refuses at
   the challenge step, and the scenario fails with that refusal.
@@ -182,7 +185,16 @@ Connection Points, which carry no ML-KEM keys, so the scenarios that need ML-KEM
 did:webvh Connection Points, served by the gateways themselves, and lets a scenario set each
 gateway's `did.key_agreement_algorithm` and `did.refuse_didcomm_downgrade`. The scenario starts
 and owns its mediator, so a run against deployed mediators (`G2G_REMOTE_MEDIATOR_URLS`) still
-runs these scenarios; every other scenario is untouched by the tag.
+runs these scenarios; every other scenario is untouched by the tag. The tag cannot be combined
+with `@managed-mediator`, which drives the Docker mediator and has none to drive here, or with
+`@multi-mediator`, because only a scenario's first mediator is the in-process one.
+
+The `affinidi-messaging-mediator` dev-dependency turns on the `ml-dsa`, `network` and `did-webs`
+features of `affinidi-did-resolver-cache-sdk` in every `cargo test` build, including the gateway
+binary the BDD suites spawn; release builds do not get them. With `ml-dsa`, an ML-DSA `did:key` or
+`did:peer` over the resolver's DID size cap resolves in tests but is refused in a release build, so
+a test must not rely on that. The crate is pinned with `=0.66.0` so that a new mediator release
+reaches these scenarios only through a deliberate bump.
 
 A scenario that needs a classical envelope after a post-quantum one stops a gateway and puts in
 its place a peer that holds the gateway's Connection Point DID and keys and serves its DID log.

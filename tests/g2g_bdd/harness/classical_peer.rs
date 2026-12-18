@@ -3,7 +3,7 @@
 //! writes to still resolves the DID's real document.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use affinidi_did_resolver_cache_sdk::DIDCacheClient;
@@ -45,6 +45,8 @@ pub struct ClassicalPeer {
     atm: Arc<ATM>,
     profile: Arc<ATMProfile>,
     background: Vec<JoinHandle<()>>,
+    /// The first error that stopped the pong loop or failed a pong, for the test to surface.
+    failure: Arc<Mutex<Option<String>>>,
 }
 
 impl std::fmt::Debug for ClassicalPeer {
@@ -88,7 +90,8 @@ impl ClassicalPeer {
             .cloned()
             .context("the mediator publishes no DID document")?;
 
-        let mut background = vec![serve_did_log(port, log).await?];
+        let did_log_path = did_log_path(did)?;
+        let mut background = vec![serve_did_log(port, did_log_path, log).await?];
 
         let tdk = Arc::new(
             TDKSharedState::new(
@@ -134,8 +137,13 @@ impl ClassicalPeer {
             .await
             .map_err(|error| anyhow::anyhow!("connect the peer to the mediator: {error:?}"))?;
 
+        let failure = Arc::new(Mutex::new(None));
         if behaviour == PeerBehaviour::PongsClassically {
-            background.push(tokio::spawn(pong_classically(Arc::clone(&atm), Arc::clone(&profile))));
+            background.push(tokio::spawn(pong_classically(
+                Arc::clone(&atm),
+                Arc::clone(&profile),
+                Arc::clone(&failure),
+            )));
         }
         Ok(Self {
             behaviour,
@@ -143,7 +151,16 @@ impl ClassicalPeer {
             atm,
             profile,
             background,
+            failure,
         })
+    }
+
+    /// The first error that stopped the pong loop or failed a pong, if any.
+    pub fn failure(&self) -> Option<String> {
+        self.failure
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     pub fn behaviour(&self) -> PeerBehaviour {
@@ -156,6 +173,9 @@ impl ClassicalPeer {
         to: &str,
         wait: Duration,
     ) -> Result<bool> {
+        if let Some(failure) = self.failure() {
+            bail!("the classical peer failed earlier: {failure}");
+        }
         let ping = Message::build(
             uuid::Uuid::new_v4().to_string(),
             GATEWAY_PING,
@@ -212,9 +232,21 @@ async fn send(
     Ok(())
 }
 
+/// Keeps the first failure; a later one is usually a consequence of it.
+fn record_failure(
+    failure: &Mutex<Option<String>>,
+    message: String,
+) {
+    failure
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get_or_insert(message);
+}
+
 async fn pong_classically(
     atm: Arc<ATM>,
     profile: Arc<ATMProfile>,
+    failure: Arc<Mutex<Option<String>>>,
 ) {
     loop {
         let received = atm
@@ -226,6 +258,7 @@ async fn pong_classically(
             Ok(None) => continue,
             Err(error) => {
                 tracing::warn!(error = ?error, "the classical peer stopped listening");
+                record_failure(&failure, format!("the peer stopped listening: {error:?}"));
                 return;
             }
         };
@@ -249,6 +282,7 @@ async fn pong_classically(
         .finalize();
         if let Err(error) = send(&atm, &profile, &pong).await {
             tracing::warn!(error = %error, "the classical peer could not answer a ping");
+            record_failure(&failure, format!("the peer could not answer a ping: {error:#}"));
         }
     }
 }
@@ -338,18 +372,49 @@ fn strip_post_quantum_profile(holder: &mut Value) {
     }
 }
 
-/// Serves `log` at every `did.jsonl` path on `port`, as the stopped gateway did.
+/// The path a `did:webvh` DID's log is served at: its host is followed by path segments, which
+/// default to `.well-known`.
+fn did_log_path(did: &str) -> Result<String> {
+    let mut segments = did.split(':').skip(3);
+    segments
+        .next()
+        .filter(|host| !host.is_empty())
+        .with_context(|| format!("{did} is not a did:webvh DID"))?;
+    let path: Vec<&str> = segments.collect();
+    if path
+        .iter()
+        .any(|segment| segment.is_empty() || segment.contains(['/', '\\', '#']))
+    {
+        bail!("{did} has an empty or invalid path segment");
+    }
+    if path.is_empty() {
+        Ok("/.well-known/did.jsonl".to_string())
+    } else {
+        Ok(format!("/{}/did.jsonl", path.join("/")))
+    }
+}
+
+/// What the stopped gateway's DID log server answers.
+struct DidLogServer {
+    path: String,
+    log: String,
+}
+
+/// Serves `log` at `path` on `port` and answers 404 elsewhere, as the stopped gateway did for
+/// this Connection Point.
 async fn serve_did_log(
     port: u16,
+    path: String,
     log: String,
 ) -> Result<JoinHandle<()>> {
+    let server = Arc::new(DidLogServer { path, log });
     let mut last_error = None;
     for _ in 0..BIND_ATTEMPTS {
         match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
             Ok(listener) => {
                 let app = Router::new()
                     .fallback(did_log)
-                    .with_state(Arc::new(log));
+                    .with_state(Arc::clone(&server));
                 return Ok(tokio::spawn(async move {
                     let _ = axum::serve(listener, app).await;
                 }));
@@ -364,14 +429,11 @@ async fn serve_did_log(
 }
 
 async fn did_log(
-    State(log): State<Arc<String>>,
+    State(server): State<Arc<DidLogServer>>,
     uri: Uri,
 ) -> Result<String, StatusCode> {
-    if uri
-        .path()
-        .ends_with("/did.jsonl")
-    {
-        Ok(log.as_str().to_string())
+    if uri.path() == server.path {
+        Ok(server.log.clone())
     } else {
         Err(StatusCode::NOT_FOUND)
     }
@@ -379,6 +441,16 @@ async fn did_log(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn test_did_log_path_follows_the_did() {
+        assert_eq!(
+            super::did_log_path("did:webvh:scid:localhost%3A1:connection-points:cp").expect("a path"),
+            "/connection-points/cp/did.jsonl"
+        );
+        assert_eq!(super::did_log_path("did:webvh:scid:example.com").expect("a path"), "/.well-known/did.jsonl");
+        assert!(super::did_log_path("did:key:z6Mk").is_err());
+    }
+
     #[test]
     fn test_classical_document_drops_only_the_ml_kem_keys_and_profile() {
         let did = "did:webvh:x:localhost%3A1:connection-points:cp";

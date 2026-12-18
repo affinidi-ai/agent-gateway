@@ -69,9 +69,9 @@ pub fn requires_several_mediators<'a>(tags: impl IntoIterator<Item = &'a String>
 }
 
 /// Scenarios whose gateways pair through a mediator that runs inside the test
-/// process, with `did:webvh` Connection Points that carry ML-KEM keys. The
-/// scenario's mediator is its own, so a run against deployed mediators still
-/// runs them.
+/// process, over `did:webvh` Connection Points. The scenario's mediator is its
+/// own, so a run against deployed mediators still runs them. Not combinable
+/// with the managed-mediator or multi-mediator tags.
 pub const IN_PROCESS_MEDIATOR_TAG: &str = "in-process-mediator";
 
 pub fn uses_in_process_mediator<'a>(tags: impl IntoIterator<Item = &'a String>) -> bool {

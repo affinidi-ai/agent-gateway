@@ -407,9 +407,9 @@ impl MultiGatewayHarness {
         self.mediators[0].as_mediator()
     }
 
-    /// The shared mediator when this harness started it, and `None` when the
-    /// run is against a deployed one. A step that drives the mediator itself,
-    /// such as flushing its store, asks for this and says so when it is
+    /// The shared mediator when this harness started it as a Docker mediator, and `None` when the
+    /// run is against a deployed one or the scenario uses the in-process one. A step that drives
+    /// the mediator itself, such as flushing its store, asks for this and says so when it is
     /// absent, rather than pretending the run covered it.
     pub fn managed_mediator(&self) -> Option<&ScenarioDockerMediator> {
         self.mediators[0].as_docker()
@@ -555,6 +555,19 @@ impl MultiGatewayHarness {
             .and_then(|record| record.did.as_deref())
     }
 
+    /// The remote gateway id `from_index` holds for `to_index`, or an error naming the pair.
+    fn remote_id_for_ping(
+        &self,
+        from_index: usize,
+        to_index: usize,
+    ) -> Result<String> {
+        self.remote_id(from_index, to_index)
+            .map(str::to_string)
+            .with_context(|| {
+                format!("no remote gateway id for gateway {to_index} from gateway {from_index}; federate first")
+            })
+    }
+
     /// GW `from_index` pings GW `to_index` over the fabric (admin trust-ping),
     /// retrying until success or timeout.
     pub async fn ping(
@@ -562,12 +575,7 @@ impl MultiGatewayHarness {
         from_index: usize,
         to_index: usize,
     ) -> Result<bool> {
-        let remote_id = self
-            .remote_id(from_index, to_index)
-            .map(str::to_string)
-            .with_context(|| {
-                format!("no remote gateway id for gateway {to_index} from gateway {from_index}; federate first")
-            })?;
+        let remote_id = self.remote_id_for_ping(from_index, to_index)?;
         let response = self
             .gw(from_index)
             .admin
@@ -583,12 +591,7 @@ impl MultiGatewayHarness {
         from_index: usize,
         to_index: usize,
     ) -> Result<bool> {
-        let remote_id = self
-            .remote_id(from_index, to_index)
-            .map(str::to_string)
-            .with_context(|| {
-                format!("no remote gateway id for gateway {to_index} from gateway {from_index}; federate first")
-            })?;
+        let remote_id = self.remote_id_for_ping(from_index, to_index)?;
         let response = self
             .gw(from_index)
             .admin
@@ -627,6 +630,17 @@ impl MultiGatewayHarness {
         self.classical_peers
             .insert(index, peer);
         Ok(())
+    }
+
+    /// The first error that stopped a classical peer's pong loop or failed a pong, naming the
+    /// gateway it stands in for.
+    pub fn classical_peer_failure(&self) -> Option<String> {
+        self.classical_peers
+            .iter()
+            .find_map(|(index, peer)| {
+                peer.failure()
+                    .map(|failure| format!("the classical peer standing in for gateway {index}: {failure}"))
+            })
     }
 
     /// The classical peer standing in for gateway `from_index` pings gateway `to_index`, and

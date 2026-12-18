@@ -66,13 +66,14 @@ async fn gateway_has_pinged_with_a_post_quantum_envelope(
     to_gw: usize,
 ) {
     ping_until_answered(world, from_gw, to_gw).await;
-    assert_eq!(
-        envelope_from(world, to_gw, from_gw)
-            .await
-            .map(|envelope| envelope.last_envelope),
-        Some("post_quantum".to_string()),
-        "gateway {to_gw} should have received a post-quantum envelope from gateway {from_gw}"
-    );
+    let last_envelope = envelope_from(world, to_gw, from_gw)
+        .await
+        .map(|envelope| envelope.last_envelope);
+    if last_envelope.as_deref() != Some("post_quantum") {
+        precondition_not_reached(format!(
+            "gateway {to_gw} should have received a post-quantum envelope from gateway {from_gw}, but its record is {last_envelope:?}"
+        ));
+    }
 }
 
 #[given(expr = "gateway {int} has pinged gateway {int}")]
@@ -84,29 +85,30 @@ async fn gateway_has_pinged(
     ping_until_answered(world, from_gw, to_gw).await;
 }
 
-#[given(expr = "gateway {int} has pinged gateway {int} and received a post-quantum reply")]
-async fn gateway_has_received_a_post_quantum_reply(
+#[given(expr = "gateway {int} has pinged gateway {int} and holds a post-quantum record of it")]
+async fn gateway_holds_a_post_quantum_record(
     world: &mut G2gWorld,
     from_gw: usize,
     to_gw: usize,
 ) {
     ping_until_answered(world, from_gw, to_gw).await;
-    assert_eq!(
-        envelope_from(world, from_gw, to_gw)
-            .await
-            .map(|envelope| envelope.last_envelope),
-        Some("post_quantum".to_string()),
-        "gateway {from_gw} should have received a post-quantum reply from gateway {to_gw}"
-    );
+    let last_envelope = envelope_from(world, from_gw, to_gw)
+        .await
+        .map(|envelope| envelope.last_envelope);
+    if last_envelope.as_deref() != Some("post_quantum") {
+        precondition_not_reached(format!(
+            "gateway {from_gw} should hold a post-quantum record of gateway {to_gw}, but its record is {last_envelope:?}"
+        ));
+    }
 }
 
-#[given(expr = "gateway {int} replies with classical envelopes")]
+#[given(expr = "gateway {int} replies to gateway {int} with classical envelopes")]
 async fn gateway_replies_classically(
     world: &mut G2gWorld,
     gw_index: usize,
+    toward: usize,
 ) {
     world.start().await;
-    let toward = other_gateway(gw_index);
     world
         .harness_mut()
         .replace_with_classical_peer(gw_index, toward, PeerBehaviour::PongsClassically)
@@ -148,6 +150,12 @@ async fn gateway_pings_once(
         .ping_once(from_gw, to_gw)
         .await
         .unwrap_or_else(|error| panic!("{error:#}"));
+    if let Some(failure) = world
+        .harness()
+        .classical_peer_failure()
+    {
+        panic!("{failure}");
+    }
     world
         .ping_results
         .insert((from_gw, to_gw), answered);
@@ -216,7 +224,7 @@ async fn await_downgrade_notification(
     }
 }
 
-#[then(expr = "no administrator of gateway {int} has a DIDComm downgrade notification")]
+#[then(expr = "the administrator of gateway {int} has no DIDComm downgrade notification")]
 async fn no_administrator_has_a_downgrade_notification(
     world: &mut G2gWorld,
     gw_index: usize,
@@ -237,6 +245,35 @@ async fn gateway_shows_downgrades(
         .unwrap_or_else(|| panic!("gateway {receiver_gw} shows no DIDComm envelope from gateway {peer_gw}"));
     assert_eq!(envelope.downgrades, downgrades, "downgrades gateway {receiver_gw} counts from gateway {peer_gw}");
     assert_eq!(envelope.last_envelope, "classical", "last envelope from gateway {peer_gw}");
+}
+
+#[then(expr = "gateway {int} holds did:webvh Connection Points with ML-KEM-1024 keys toward gateway {int}")]
+async fn gateway_holds_ml_kem_webvh_connection_points(
+    world: &mut G2gWorld,
+    gw_index: usize,
+    toward: usize,
+) {
+    let did = peer_did(world, gw_index, toward);
+    assert!(did.starts_with("did:webvh:"), "gateway {toward}'s Connection Point DID {did} is not did:webvh");
+    let remote_id = world
+        .harness()
+        .remote_id(gw_index, toward)
+        .unwrap_or_else(|| panic!("gateway {gw_index} has no record of gateway {toward}"))
+        .to_string();
+    let record = world
+        .harness()
+        .gw(gw_index)
+        .admin
+        .get_gateway(&remote_id)
+        .await
+        .unwrap_or_else(|error| panic!("read gateway {gw_index}'s record of gateway {toward}: {error:#}"));
+    assert_eq!(
+        record
+            .didcomm_key_agreement
+            .as_deref(),
+        Some("post_quantum"),
+        "gateway {gw_index}'s Connection Points toward gateway {toward} should publish ML-KEM-1024"
+    );
 }
 
 #[then(expr = "gateway {int} shows no DIDComm envelope from gateway {int}")]
@@ -260,18 +297,17 @@ async fn ping_until_answered(
         .ping(from_gw, to_gw)
         .await
         .unwrap_or_else(|error| panic!("{error:#}"));
-    assert!(answered, "ping from gateway {from_gw} to gateway {to_gw} was not answered");
+    if !answered {
+        precondition_not_reached(format!("ping from gateway {from_gw} to gateway {to_gw} was not answered"));
+    }
     world
         .ping_results
         .insert((from_gw, to_gw), answered);
 }
 
-fn other_gateway(gw_index: usize) -> usize {
-    if gw_index == 1 {
-        2
-    } else {
-        1
-    }
+/// A Given whose setup did not hold: not a failure of the behaviour under test.
+fn precondition_not_reached(message: String) -> ! {
+    panic!("precondition not reached: {message}")
 }
 
 /// The DID gateway `receiver_gw` holds for `peer_gw`, which is the sender of the peer's messages.
