@@ -12,7 +12,8 @@ interface ConfirmPopoverProps {
   busy?: boolean;
   onConfirm: () => void;
   onCancel: () => void;
-  children: React.ReactNode;
+  /** The body under the title; a question that says it all has none. */
+  children?: React.ReactNode;
 }
 
 const GAP = 12;
@@ -168,7 +169,7 @@ const ConfirmPopover: React.FC<ConfirmPopoverProps> = ({
         />
         {title}
       </div>
-      <div className="confirm-popover__body">{children}</div>
+      {children != null && <div className="confirm-popover__body">{children}</div>}
       <div className="confirm-popover__footer">
         <button
           type="button"

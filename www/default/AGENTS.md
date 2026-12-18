@@ -127,8 +127,8 @@ are the consumer; the convention is documented in
 | Canvas node   | `surface-node-<type>`, for example `surface-node-payment`                            |
 
 An indexed or per-row button keeps the `-button` suffix before the index or id, for example
-`payments-details-button-<id>`. On `/surfaces/<id>` the save button is `surface-save-button`,
-the banner for a refused save is `surface-error-alert`, and the delete button is
+`payments-details-button-<id>`. On `/surfaces/<id>` the header's **Save and apply** button is
+`surface-save-button` (`add-surface-create-button` on `/surfaces/new`, see _Drafts_), the banner for a refused save is `surface-error-alert`, and the delete button is
 `surface-delete-button`, which opens `surface-delete-confirm` with `surface-delete-confirm-name`,
 `surface-delete-confirm-confirm` and `surface-delete-confirm-cancel` (see _Surface delete_).
 
@@ -843,6 +843,8 @@ gateway, which judges an avatar by its bytes and refuses anything else with `400
   `computeOverridesFromPayload` leaves `per_caller_rate_limit` out of a variant's points, since
   the gateway enforces the base point's.
 - A Transit Point's **Inject outbound credential** binding (`_shared/TransitCredentialBindingSection.tsx`)
+  shows a stored binding converted to the form without writing it into the node, so opening the
+  panel is not an unsaved change; the first edit writes the form shape. It
   keeps what its controls do not set: `elicit_timeout_secs`, `elicit_fallback` and an external
   consent binding's `subject` round-trip through the form, and the consent select
   (`transit-point-consent-mode-select`) shows a stored `elicit` or `external` mode as a disabled
@@ -1086,6 +1088,212 @@ Caller Context method lists use `<area>` `caller-auth-panel` (sidebar) or `calle
 | Add method button, menu, menu entry | `<area>-add-method-button`, `<area>-add-method-menu`, `<area>-add-method-<method type>` |
 | Selected method's settings (editor) | `caller-auth-editor-method-settings`                                                    |
 | JWT audience claim and its warnings | `caller-auth-jwt-audience-claim`, `-audience-claim-warning`, `caller-auth-audiences-missing-warning` |
+
+### Drafts
+
+The surface editor keeps unsaved changes as a draft in this browser, so a reload, a closed tab
+or another page loses nothing. A draft is never sent to the gateway, which serves the last saved
+version until the draft is saved.
+
+- **Store.** `utils/surfaceDrafts.ts` keeps one draft per user and surface in `localStorage`
+  (`surface-builder-draft:v1:<user>:<surface>`). It checks every entry it reads and removes one
+  that is not a draft, including one whose snapshot is not a JSON object with a `payload` object,
+  and never throws when the browser refuses storage. A draft also keeps the Config view's text
+  while it does not apply (`withConfigText`, `configTextOf`), and reopening puts it back with the
+  reason it does not apply, which blocks Save as typed text does (`applyConfigText`,
+  `components/surface-builder/configText.ts`, shared with the Config view).
+  While a Managed Agent or Transit Point has Target authentication on with no secret or provider
+  picked, a Transit Point's credential binding has no provider picked, or a Credential Delegation
+  binding has none beside one that has (`hasPendingCredential`, `elements/pendingCredential.ts`,
+  passed to the hook as `holdBack`), the editors keep no new draft and the earlier one stays: a
+  draft is built from the payload, which carries none of these, so reopening it would show the
+  setting off or drop the binding, and Save would remove a stored one. Credential Delegation
+  bindings that all lack a provider are not held back, as reopening takes them from the canvas.
+  Meanwhile the changes count as not kept, as when the browser refuses the draft, and once a
+  secret or provider is picked or the setting is turned off, the changes made meanwhile are kept.
+  `savedSurfaceFingerprint` fingerprints a saved surface without what the gateway reports
+  without a save, so it changes only when someone saves.
+- **Owner.** `App.tsx` reads `user_id` from `/api/auth/check` on every check, also after a
+  sign-in, and passes it down in `DraftOwnerContext` (`useDraftOwner`). The key is the user id,
+  not the username: single sign-on can rename a user, and a deleted user's name can be taken.
+  Without sign-in (the check answers `404`) every person on the browser shares the owner
+  `DRAFTS_WITHOUT_SIGN_IN`; a signed-in user without an id keeps no draft. The owner keeps drafts
+  apart in the dashboard only; it is not a security boundary. A draft holds the editor state as
+  the saved surface would: a field that picks a secret holds its id, and a value typed into a
+  field that takes a literal (a Metadata Injection value) is kept as typed.
+- **Tabs.** Tabs of one browser share a surface's draft. The editor listens for the `storage`
+  events the browser sends the other tabs (`changesDraft`, which reads only the key): once
+  another tab writes or deletes the draft, or clears the storage, this tab's changes count as not
+  kept, so the header says "Lost if you leave" in place of "Kept in this browser only" and leaving
+  asks as below, until its next change is kept. That write replaces the stored draft, and the
+  other tab learns of it the same way. The edits of two tabs are not merged, and a tab does not
+  delete a draft another tab wrote when its own changes are undone, saved or discarded, or when it
+  leaves without keeping them; deleting or creating the surface still deletes the draft
+  (`deleteDraft({ evenIfReplaced: true })`). Nothing says which tab changed the draft.
+- **Saved surfaces.** `useSurfaceDraft` (`hooks/useSurfaceDraft.ts`) drives `/surfaces/<id>`:
+  - After the surface loads and the page captures its baseline, a draft kept for it is put back
+    and shown in `surface-draft-banner`: "You have unsaved changes from [date, time]. They
+    aren't live yet; the gateway is still running the last saved version.", with **Discard
+    changes** (`surface-draft-discard-button`) and **Save and apply** (`surface-draft-save-button`,
+    with the header Save's `fa-save` icon on the left, a spinner while saving; `SaveIcon` in
+    `SurfaceEditorHeader.tsx`).
+    Restoring does not keep the draft again, so its time stays that of the last change, and Undo
+    after a restore returns to the saved surface.
+  - Every change that makes the surface differ from the saved one, layout aside, is kept as it
+    happens. Moving or resizing nodes, or panning, alone keeps no draft, since a surface never
+    saved from the dashboard gets its layout fitted when it opens. The Listen Path picker's
+    `route_prefix` and `route_suffix`, which it fills in from the stored route when its panel
+    opens and the gateway never receives, are left out of the count, the marks and the draft
+    (`utils/surfaceDirtySignature.ts`), so opening an Access Point or Transit Point panel is not a
+    change. The MCP Tool Gating editor shows its empty starter gate without writing it until it
+    is edited (`McpToolGatingFullscreen`), so opening it is not a change either; removing it,
+    edited or not, does not bring it back. A Workload
+    Binding on the Managed Agent leg whose stored caller source is neither the bearer JWT nor the
+    DID is set to the bearer JWT when its panel opens, which the gateway uses there anyway; that
+    correction is a change. Nothing is kept or deleted while a load, a save or a delete runs.
+  - A successful save deletes the draft; a failed save keeps it and shows why in
+    `surface-error-alert`. Deleting the surface deletes its draft, and a draft is deleted once
+    nothing differs from the saved surface.
+  - **Discard changes** in the banner and in the header ask first
+    (`surface-draft-discard-confirm`), then delete the draft and read the saved surface again from
+    the gateway. The question's confirm button repeats the button pressed (**Discard changes** or
+    **Discard my changes**, `DISCARD_CHANGES` and `DISCARD_MY_CHANGES` in `surfaceState.ts`);
+    no button is a plain "Discard". The question's title is "Discard changes?", and its body,
+    "Your unsaved changes are deleted. The surface stays as it was last saved.", shows unless the
+    surface was deleted since.
+  - Back (`surface-back-button`) leaves without a question and keeps the draft. The page shows no
+    "Leave site?" dialog and no Undo toast, unless the changes are not kept: the browser refuses
+    the draft, nobody is signed in with an id, a credential setting waits for a secret or
+    provider (`holdBack` above), or another tab wrote or deleted the draft since (**Tabs**
+    above). Then closing the tab asks first, and Back, a sidebar link or the
+    logo with changes asks the same Discard question (`surface-draft-discard-confirm`, anchored to
+    the control pressed), leaving for where it was going only on **Discard changes**, as the
+    changes are kept nowhere else. The sidebar asks through `utils/navGuard.ts`, which tells the
+    page's guard where the link goes and which link was clicked (`onLeaveUnkept` on the hook).
+    Meanwhile the header says "Lost if you leave" (**Editor header** below); no banner shows.
+  - The page stays mounted when the route moves to another surface; each surface keeps its own
+    draft, looked up after that surface loads.
+- **New surfaces.** `/surfaces/new` uses the same hook with `isNew`:
+  - The first change, node positions and sizes aside (`withoutNodePositions`), starts a draft
+    with no saved fingerprint under the page's random surface id, and the address becomes
+    `/surfaces/new?draft=<id>` (replacing `?protocol=`), so a reload continues it. The page
+    captures what it compares against once the Access Point holds its default route, or once the
+    routing request settles without one, so changes are kept when routing defaults are
+    unavailable too.
+  - Opening `/surfaces/new?draft=<id>` continues the signed-in user's draft with that id: the
+    protocol picker is skipped, the Access Point is not seeded over it, the typed name comes back
+    (a generated one keeps following the protocol), and **Save and apply** creates the surface
+    under that id. An id that is not a UUID, not this user's draft, or a saved surface's draft
+    (the address of a surface created since) starts a new surface with the picker and leaves that
+    draft alone.
+  - The draft keeps every change until the surface is created, which deletes it, even when the
+    changes are undone. A failed create keeps it. Back leaves without a question or Undo toast;
+    while the changes are not kept (the cases above), Back, a sidebar link or the logo asks the
+    Discard question (`add-surface-discard-confirm`) first.
+  - A draft is put back on the canvas as it was kept, without the Config view's import checks
+    (`putPayloadOnCanvas`), so a draft whose listeners share a path comes back to be corrected.
+  - No banner shows on reopening: the banner speaks of a last saved version, which a new surface
+    does not have.
+  - **Discard changes** asks first (`add-surface-discard-confirm`, the title "Discard this unsaved
+    surface?" with no body and the confirm button **Discard changes**; leaving while the changes
+    are not kept asks the same question), then deletes the draft and returns to `/surfaces`.
+- **Editor header.** `SurfaceEditorHeader` fills the shell's `editorHeader` slot, one slim row
+  above the banners and the canvas (`surface-editor-header`), so it stays with the sidebar
+  collapsed and in fullscreen. It holds the only Save button; the sidebar's Manage section keeps
+  Back and Delete.
+  - The surface name, then a badge (`surface-editor-state`) with the state of the saved surface
+    (`surfaceState`, `surfaceState.ts`): **Disabled** when its status is `disabled`, **Draft**
+    when its Access Point is not ready for external access (`access_point_status`), otherwise
+    **Ready**. A surface never saved is **Draft**. Unsaved changes never change the badge.
+    `SurfaceStateBadge` colours it with the shared `Badge`: Ready green (`success`), Draft yellow
+    (`warning`), Disabled grey (`secondary`). The DISABLED badge beside the Surface panel's
+    **Surface enabled** switch is separate and stays amber (`text-bg-warning`), as on the other
+    edit pages.
+  - "N unsaved changes" (`surface-editor-change-count`, "1 unsaved change" for one) on a saved
+    surface while it differs from the saved one, then "Kept in this browser only"
+    (`surface-editor-kept`) while a draft is kept. A new surface shows only "Kept in this browser
+    only" once its draft starts, no count. "Kept in this browser only"
+    does not show while the changes are not kept: the browser refuses the draft, nobody is
+    signed in with an id, a credential setting waits for a secret or provider, or another tab
+    wrote or deleted the draft since. While there are unsaved changes then, the header says "Lost
+    if you leave" in its place (`surface-editor-lost`, in `--warning-text`, `LOST_IF_YOU_LEAVE` in
+    `surfaceState.ts`), with no tooltip and no reason given; a new surface shows it with no count
+    too.
+  - **Discard changes** (`surface-editor-discard-button`) while there is something to discard,
+    then **Save and apply** (`surface-save-button` or `add-surface-create-button`, `btn-primary`
+    with `fa-save`, a spinner while saving), shown with `surfaces.edit`. Its title is the reason
+    Save is blocked, if any; on a new surface it is disabled while blocked, as before. Neither
+    shows while `surface-draft-banner`, `surface-changed-since-banner` or
+    `surface-deleted-since-banner` is shown: the banner's own buttons take their place, so each
+    action is offered once, and the header keeps the count.
+  - The count (`surfaceChanges`, `surfaceChanges.ts`) compares the page's baseline signature with
+    the current one: each element added, removed or edited counts once, across all variants, with
+    elements built by `nodesFromSurface`. An Access Point, Managed Agent or Transit Point is
+    compared without the parts its child elements own (from the registry's payload paths and the
+    edge slots), so a Caller Context or Rate Limit edit counts once. Where elements sit, their size
+    and their place in the chain are not changes. Name, description, tags, status, Issuer, signing and the
+    Config JSON text count one each; adding, removing or renaming variants counts one. A change
+    the comparison cannot place still shows as 1. The draft keeps the count (`changeCount`) for
+    the Surfaces list.
+- **Change marks.** On a saved surface each element of the visible variant that was added or
+  edited carries a small blue dot at its top-left (`changeMark.ts`, class `node-change-mark`,
+  `surface-node-change-mark`), across from the Trust Check review badge. The page passes the ids
+  from `surfaceChanges` for the variant on the canvas (`changedNodeIds`, through
+  `SurfaceMetaContext`); the canvas syncs the dots on a rebuild, on its lightweight update and
+  when the list moves, so they follow edits, Undo, a save, Discard and a variant switch. The dot
+  has no tooltip and is hidden from assistive technology; the header's count says the same in
+  words. Removed elements have nothing to mark, and a new surface shows no marks, as it shows no
+  count.
+- **Saved or deleted since editing started.** A draft keeps `savedSurfaceFingerprint` of the
+  saved surface it started on.
+  - Opening a surface whose draft started on an older save shows `surface-changed-since-banner`
+    in place of the return banner, with the draft's changes on the canvas: "This surface changed
+    since you started editing." then the designer's sentence '"Save anyway" replaces whatever
+    someone else saved in the meantime.', with **Discard my changes**
+    (`surface-changed-since-discard-button`, the same Discard question, confirmed with **Discard
+    my changes**) and **Save anyway** (`surface-changed-since-save-button`, shown with
+    `surfaces.edit`, with the same save icon as **Save and apply**).
+  - Every save from the page first reads the surface again and compares it with the save the
+    draft started on, or, without a kept draft, with the surface as last loaded or saved. When it
+    differs nothing is sent and the same banner shows; **Save anyway** saves without the check.
+    After a save the page's own answer is the new start, which matches a later read since the
+    gateway answers both with the stored record.
+  - A surface gone before Save (`404`) shows `surface-deleted-since-banner` with the gateway's
+    message and **Discard my changes** (`surface-deleted-since-discard-button`), and no Save
+    anyway. A surface gone on open shows the page's load error with Back to Surfaces and, only for
+    a `404` with a kept draft, **Discard my changes** (`surface-deleted-discard-button`). After
+    a surface is gone, **Discard my changes** asks with no body, deletes the draft and returns to
+    `/surfaces`.
+  - Who saved the surface and when is not shown: the gateway does not record it.
+- **Surfaces list.** `SurfacesPage` reads the user's drafts once when it opens (`listDrafts`).
+  - The first column, **Status**, shows the saved state in the editor header's badge
+    (`SurfaceStateBadge`, `surfaceState`; `surfaces-state-<id>`), Disabled replacing Ready or
+    Draft, then "· N unsaved changes" (`surfaces-note-<id>`, "1 unsaved change" for one) while
+    the user keeps a draft of the surface with changes. No times. The amber badge beside the name
+    no longer says Disabled; it still names any other status that does not serve, and a row that
+    does not serve stays dimmed.
+  - The narrow **Transit Points** heading stays on one line (`text-nowrap`).
+  - Every row, saved or never saved, takes the focus (`tabIndex` 0) and opens on Enter while the
+    row itself is focused, as on a click.
+  - Each never-saved surface the user keeps (a draft with no saved fingerprint) is a row above
+    the saved ones, the most recently kept first (`surfaces-draft-row-<id>`): Draft with no note,
+    its protocol when the draft names one (`newDraftProtocol`) and its name; the other columns
+    stay empty. Clicking it opens `/surfaces/new?draft=<id>`. Only
+    users with `surfaces.edit` see these rows. The search matches their name, the recent
+    activity filter hides them, and while any exist they show in place of the first-surface
+    empty state.
+  - A draft of a surface the list does not return (deleted, or out of the user's scope) shows
+    nothing; Sign Out deletes it.
+- **Sign Out.** The topbar's **Sign Out** (`topbar-sign-out-button`) and the Terms page's
+  **Sign out** go through `useSignOutWithDrafts` (`hooks/useSignOutWithDrafts.tsx`). Without
+  drafts it signs out at once. With drafts it first shows a `ConfirmPopover`
+  (`sign-out-drafts-confirm`, anchored to the user menu button, which gets the focus back on
+  Cancel, or to the Terms page's button) titled
+  "N unsaved drafts will be deleted" ("1 unsaved draft will be deleted"), with no body, Cancel,
+  and a danger button named as the button pressed. Confirming deletes every draft the user keeps
+  (`deleteAllDrafts`), then signs out. A session that ends any other way, such as a timeout,
+  keeps the drafts.
+- The policy editor keeps `useDiscardWithUndo`.
 
 ### Policy input capture
 
@@ -2274,9 +2482,13 @@ Builder's canvas keys) never act behind it. Its `icon` is `fa-info-circle` (defa
 `testId`; the confirm and Cancel buttons are `<testId>-confirm` and `<testId>-cancel`. Its
 styles are the `.confirm-popover*` classes in `dashboard.css`.
 
-Two pages use it:
+A question that says it all passes no children and has no body.
+
+It is used for:
 
 - **Surface delete** (`surface-delete-confirm`), above.
+- **Surface drafts**: Discard on a saved surface (`surface-draft-discard-confirm`) and on a new
+  one (`add-surface-discard-confirm`); see _Drafts_.
 - **Policies list** (`policy-confirm-popover`), from a row's delete and Enforce globally
   actions: "Delete policy" with a red **Delete**, naming the policy and how many surfaces or
   gateways reference it, and "Enforce globally" with **Continue**, naming how many will enforce
