@@ -1,0 +1,32 @@
+branch: fix/dashboard-content-security-policy
+changes:
+  added:
+    - timestamp: '2026-12-13T20:30:00Z'
+      title: Log the dashboard's Content-Security-Policy violation reports
+      description: >-
+        POST /api/v1/csp-reports takes a browser's report of something the dashboard's
+        Content-Security-Policy blocked, sent as application/csp-report, without a session, and
+        logs the violation at warn on the csp_report target: the directive, the blocked URL and the
+        page, each without its query. At most 30 violations a minute are logged, and the first one
+        over that limit logs one notice for the minute, so dropped reports show. The report path
+        assumes the identity API at /api.
+  changed: []
+  fixed: []
+  removed: []
+  security:
+    - timestamp: '2026-12-13T20:30:00Z'
+      title: Limit dashboard pages to the gateway's own scripts and connections
+      description: >-
+        Static files carried a Content-Security-Policy that only refused framing. Every static
+        route, the dashboard's included, now carries one that lets a page load scripts, styles,
+        fonts and images and open connections only to the gateway itself, run no inline script or
+        eval, embed no plug-ins and submit forms only to the gateway, and that names a report
+        location. Inline styles stay allowed. The files also carry Cross-Origin-Opener-Policy:
+        same-origin.
+  breaking:
+    - timestamp: '2026-12-13T20:30:00Z'
+      title: Refuse other origins' content and inline scripts on dashboard pages
+      description: >-
+        A customised dashboard build, or another static site the gateway serves, that loads content
+        from a CDN or another host, runs an inline script or eval, or sets REACT_APP_WS_URL to
+        another origin, sees that blocked by the browser, which reports it.

@@ -143,6 +143,157 @@ fn dashboard_page_is_served(world: &mut SurfaceWorld) {
     );
 }
 
+fn page_header<'a>(
+    world: &'a SurfaceWorld,
+    name: &str,
+) -> &'a str {
+    page_response(world)
+        .headers
+        .get(name)
+        .map(String::as_str)
+        .unwrap_or_default()
+}
+
+fn page_policy_directives(world: &SurfaceWorld) -> Vec<&str> {
+    page_header(world, "content-security-policy")
+        .split(';')
+        .map(str::trim)
+        .collect()
+}
+
+#[then("the page allows scripts, styles, fonts and connections only from the gateway")]
+fn page_allows_only_the_gateway(world: &mut SurfaceWorld) {
+    let directives = page_policy_directives(world);
+    for directive in [
+        "default-src 'self'",
+        "script-src 'self'",
+        "style-src 'self' 'unsafe-inline'",
+        "font-src 'self' data:",
+        "connect-src 'self'",
+        "object-src 'none'",
+        "frame-ancestors 'none'",
+    ] {
+        assert!(directives.contains(&directive), "{directive} in {directives:?}");
+    }
+}
+
+#[then(expr = "the page reports what its Content-Security-Policy blocks to {string}")]
+fn page_reports_violations_to(
+    world: &mut SurfaceWorld,
+    path: String,
+) {
+    let directives = page_policy_directives(world);
+    let expected = format!("report-uri {path}");
+    assert!(directives.contains(&expected.as_str()), "{expected} in {directives:?}");
+}
+
+#[then(expr = "the page's Cross-Origin-Opener-Policy is {string}")]
+fn page_opener_policy_is(
+    world: &mut SurfaceWorld,
+    expected: String,
+) {
+    assert_eq!(page_header(world, "cross-origin-opener-policy"), expected);
+}
+
+/// A `report-uri` report of `blocked` under `directive` on a dashboard page, as a browser sends it.
+async fn violation_report(
+    world: &mut SurfaceWorld,
+    blocked: &str,
+    directive: &str,
+) -> Vec<u8> {
+    let port = running_gateway_port(world).await;
+    serde_json::json!({"csp-report": {
+        "document-uri": format!("http://127.0.0.1:{port}/settings/general"),
+        "effective-directive": directive,
+        "violated-directive": directive,
+        "blocked-uri": blocked,
+    }})
+    .to_string()
+    .into_bytes()
+}
+
+#[when(expr = "a browser reports that the Content-Security-Policy blocked {string} under {string}")]
+async fn browser_reports_a_violation(
+    world: &mut SurfaceWorld,
+    blocked: String,
+    directive: String,
+) {
+    let report = violation_report(world, &blocked, &directive).await;
+    send_csp_report(world, "application/csp-report", report).await;
+}
+
+#[when(expr = "a browser reports {int} blocked scripts")]
+async fn browser_reports_blocked_scripts(
+    world: &mut SurfaceWorld,
+    count: usize,
+) {
+    for script in 1..=count {
+        let report = violation_report(world, &format!("https://cdn.example/{script}.js"), "script-src-elem").await;
+        send_csp_report(world, "application/csp-report", report).await;
+    }
+}
+
+/// A page on another site can send a body as `text/plain` or a form without the gateway's
+/// consent, but not as `application/csp-report`.
+#[when(expr = "a page on another site reports that the Content-Security-Policy blocked {string}, as {string}")]
+async fn another_site_reports_a_violation(
+    world: &mut SurfaceWorld,
+    blocked: String,
+    content_type: String,
+) {
+    let report = violation_report(world, &blocked, "script-src-elem").await;
+    send_csp_report(world, &content_type, report).await;
+}
+
+#[when(expr = "a browser reports that the Content-Security-Policy blocked {string}, padded to {int} KiB")]
+async fn browser_reports_a_padded_violation(
+    world: &mut SurfaceWorld,
+    blocked: String,
+    kib: usize,
+) {
+    let mut report = violation_report(world, &blocked, "script-src-elem").await;
+    report.resize(kib * 1024, b' ');
+    send_csp_report(world, "application/csp-report", report).await;
+}
+
+async fn running_gateway_port(world: &mut SurfaceWorld) -> u16 {
+    ensure_gateway_running(world).await;
+    world
+        .infra
+        .as_ref()
+        .expect("the gateway must be running")
+        .gateway_port
+}
+
+/// POST `body` to the gateway's report path as a browser would, and record the answer.
+async fn send_csp_report(
+    world: &mut SurfaceWorld,
+    content_type: &str,
+    body: Vec<u8>,
+) {
+    let port = running_gateway_port(world).await;
+    let response = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{port}/api/v1/csp-reports"))
+        .header("content-type", content_type)
+        .body(body)
+        .send()
+        .await
+        .unwrap_or_else(|error| panic!("POST /api/v1/csp-reports: {error}"));
+    world.caller_response = Some(RecordedResponse {
+        status: response.status().as_u16(),
+        headers: collect_headers(response.headers()),
+        body: serde_json::Value::Null,
+    });
+}
+
+#[then(expr = "the report is answered with {int}")]
+fn report_is_answered_with(
+    world: &mut SurfaceWorld,
+    status: u16,
+) {
+    assert_eq!(page_response(world).status, status);
+}
+
 #[then("the page says the Admin API path was not found")]
 fn page_says_api_path_not_found(world: &mut SurfaceWorld) {
     let response = page_response(world);

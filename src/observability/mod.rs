@@ -1,6 +1,7 @@
 //! Observability utilities for monitoring and real-time updates
 
 pub mod caller_names;
+pub mod csp_reports;
 pub mod dashboard;
 pub mod did_display;
 pub mod http_trace;

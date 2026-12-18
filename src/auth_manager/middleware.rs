@@ -15,8 +15,14 @@ use tracing::{debug, info, warn};
 
 /// Paths that are exempt from session authentication.
 /// These include auth flows, health checks, protocol endpoints, and public resources.
-const PUBLIC_EXACT_PATHS: &[&str] =
-    &["/v1/terms/applicable", "/api/v1/terms/applicable", "/v1/terms/provider-health", "/api/v1/terms/provider-health"];
+const PUBLIC_EXACT_PATHS: &[&str] = &[
+    "/v1/terms/applicable",
+    "/api/v1/terms/applicable",
+    "/v1/terms/provider-health",
+    "/api/v1/terms/provider-health",
+    "/v1/csp-reports",
+    "/api/v1/csp-reports",
+];
 const CONSENT_PENDING_PATHS: &[&str] = &[
     "/v1/terms/applicable",
     "/api/v1/terms/applicable",
@@ -2839,5 +2845,15 @@ mod tests {
         assert_eq!(get_status_with_bearer(&app, "/auth/logout", &token).await, 200);
         assert_eq!(get_status_with_bearer(&app, "/oidc/logout", &token).await, 200);
         assert_eq!(get_status_with_bearer(&app, "/auth/login/start", &token).await, 200);
+    }
+
+    /// A browser sends a Content-Security-Policy report without a session, so its path is public,
+    /// and nothing below it.
+    #[test]
+    fn the_csp_report_path_needs_no_session() {
+        for path in ["/v1/csp-reports", "/api/v1/csp-reports"] {
+            assert!(is_public_path(path), "{path}");
+        }
+        assert!(!is_public_path("/v1/csp-reports/x"));
     }
 }

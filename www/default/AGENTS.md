@@ -66,7 +66,10 @@ Applies to:
     and new tabs reach the proxy and return 404. Agent endpoints default to `/agents/<surface-name>`,
     so `/agents` in particular is never a dashboard route. Add every new top-level route to
     `SPA_RESERVED_TOP_LEVEL` in `src/proxy/paths.rs`.
-12. Third-party styles, fonts and scripts ship with the dashboard, never from a CDN.
+12. Third-party styles, fonts and scripts ship with the dashboard, never from a CDN. The gateway
+    serves the dashboard with a Content-Security-Policy (`DASHBOARD_CONTENT_SECURITY_POLICY` in
+    `src/proxy/server.rs`) that refuses any other origin's scripts, styles, fonts, images and
+    connections, any inline script and `eval`; a `REACT_APP_WS_URL` must be on the gateway's origin.
     `public/index.html` links the SB Admin 2 theme first
     (`public/dashboard/vendor/sb-admin-2`, byte for byte its npm 4.1.4 release, with its licence,
     copied as is so the build does not rewrite it). `src/styles/vendor.css` imports Font Awesome,

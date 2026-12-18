@@ -5384,6 +5384,16 @@ fn gateway_log_has_warning(
     );
 }
 
+#[then(expr = "the gateway log has exactly {int} warning(s) containing {string}")]
+fn gateway_log_has_warnings(
+    world: &mut SurfaceWorld,
+    count: usize,
+    text: String,
+) {
+    let lines = warning_lines_containing(world, &text);
+    assert_eq!(lines.len(), count, "warnings containing {text:?}: {lines:?}");
+}
+
 #[then(expr = "the gateway log has no warning containing {string}")]
 fn gateway_log_has_no_warning(
     world: &mut SurfaceWorld,
