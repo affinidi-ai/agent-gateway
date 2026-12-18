@@ -618,7 +618,9 @@ node only), in
 each connection point on did:web or did:webvh it publishes an ML-KEM-1024 and an ML-KEM-768 key
 under `keyAgreement`, after the classical keys, and puts the `pq-hybrid` profile first in its
 DIDComm service: a did:webvh gets a new log version signed by its update key (`#key-1`) and a
-refreshed did:web form, a did:web a new `did.json`. The secrets are stored encrypted beside the
+refreshed did:web form, a did:web a new `did.json`. The method is the one of the connection point's DID, not the one its
+record stores, so a did:webvh stored as `web` still gets its log version; the connection point an
+acceptor creates stores the method of its DID. The secrets are stored encrypted beside the
 others, then the listener restarts to load them. A connection point already publishing
 ML-KEM-1024 is `unchanged`, and a
 second request never adds keys twice. A failure leaves that document and its keys as they were and
