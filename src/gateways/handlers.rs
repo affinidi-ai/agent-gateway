@@ -291,10 +291,18 @@ async fn peer_envelope_of(
     gateway: &Gateway,
     connection_points: &[crate::gateways::connection_points::types::GatewayConnectionPoint],
 ) -> Option<crate::gateways::peer_envelope::PeerEnvelope> {
+    peer_envelope_in(crate::gateways::peer_envelope::global().as_deref()?, gateway, connection_points)
+}
+
+/// [`peer_envelope_of`] read from `store`.
+fn peer_envelope_in(
+    store: &crate::gateways::peer_envelope::PeerEnvelopeStore,
+    gateway: &Gateway,
+    connection_points: &[crate::gateways::connection_points::types::GatewayConnectionPoint],
+) -> Option<crate::gateways::peer_envelope::PeerEnvelope> {
     if gateway.gateway_type == GatewayType::SelfGateway {
         return None;
     }
-    let store = crate::gateways::peer_envelope::global()?;
     let gateway_did = Some(gateway.did.as_str()).filter(|did| !did.is_empty());
     let mut latest: Option<crate::gateways::peer_envelope::PeerEnvelope> = None;
     for connection_point in connection_points {
@@ -2695,6 +2703,112 @@ mod tests {
         let mediator = check_acceptor_mediator("mediator-a", Some(global), Some("tenant-a"), &context, &None).unwrap();
 
         assert_eq!(mediator.tenant_id, None);
+    }
+
+    fn paired_connection_point(
+        id: &str,
+        cp_type: crate::gateways::connection_points::types::ConnectionPointType,
+        peer_key: &str,
+        peer_did: &str,
+    ) -> crate::gateways::connection_points::types::GatewayConnectionPoint {
+        let mut point = crate::gateways::connection_points::types::GatewayConnectionPoint::new(
+            "gw".to_string(),
+            "med".to_string(),
+            format!("did:web:{id}.envelope-tests.example"),
+            id.to_string(),
+            String::new(),
+            String::new(),
+            String::new(),
+            serde_json::json!({ peer_key: peer_did }),
+            None,
+            cp_type,
+            String::new(),
+        );
+        point.id = id.to_string();
+        point
+    }
+
+    #[tokio::test]
+    async fn a_remote_gateways_peer_envelope_is_the_latest_record_toward_its_connection_points() {
+        use crate::gateways::connection_points::types::ConnectionPointType::{OobAcceptor, OobResponder};
+        use crate::gateways::peer_envelope::PeerEnvelopeStore;
+
+        let storage = tempfile::tempdir().unwrap();
+        let store = PeerEnvelopeStore::new(storage.path().to_path_buf(), false)
+            .await
+            .unwrap();
+        let responder = paired_connection_point(
+            "cp-responder",
+            OobResponder,
+            "acceptor_secure_did",
+            "did:web:acceptor.envelope-tests.example",
+        );
+        let acceptor = paired_connection_point(
+            "cp-acceptor",
+            OobAcceptor,
+            "inviter_secure_did",
+            "did:web:inviter.envelope-tests.example",
+        );
+        let points = [responder.clone(), acceptor.clone()];
+        let mut remote = Gateway::new(
+            "peer".into(),
+            String::new(),
+            "did:web:gateway.envelope-tests.example".into(),
+            GatewayType::Remote,
+        );
+        let own = Gateway::new(
+            "self".into(),
+            String::new(),
+            "did:web:self.envelope-tests.example".into(),
+            GatewayType::SelfGateway,
+        );
+        let pause = || tokio::time::sleep(std::time::Duration::from_millis(10));
+        let latest = |gateway: &Gateway| peer_envelope_in(&store, gateway, &points).map(|record| record.peer_did);
+
+        assert_eq!(latest(&remote), None, "nothing recorded yet");
+
+        store
+            .observe("did:web:acceptor.envelope-tests.example", &responder.connection_point_did, true)
+            .await
+            .unwrap();
+        assert_eq!(latest(&remote).as_deref(), Some("did:web:acceptor.envelope-tests.example"));
+
+        pause().await;
+        store
+            .observe("did:web:inviter.envelope-tests.example", &acceptor.connection_point_did, true)
+            .await
+            .unwrap();
+        assert_eq!(latest(&remote).as_deref(), Some("did:web:inviter.envelope-tests.example"), "the most recent");
+
+        pause().await;
+        store
+            .observe("did:web:stranger.envelope-tests.example", &acceptor.connection_point_did, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            latest(&remote).as_deref(),
+            Some("did:web:inviter.envelope-tests.example"),
+            "a DID that is neither a recorded peer nor the gateway's is not read"
+        );
+
+        pause().await;
+        store
+            .observe("did:web:gateway.envelope-tests.example", &responder.connection_point_did, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            latest(&remote).as_deref(),
+            Some("did:web:gateway.envelope-tests.example"),
+            "the gateway's own DID counts"
+        );
+
+        remote.did = String::new();
+        assert_eq!(
+            latest(&remote).as_deref(),
+            Some("did:web:inviter.envelope-tests.example"),
+            "a gateway without a DID contributes none"
+        );
+        assert_eq!(latest(&own), None, "the self gateway has no peer");
     }
 }
 

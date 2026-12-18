@@ -323,4 +323,59 @@ mod tests {
                 .is_none()
         );
     }
+
+    #[tokio::test]
+    async fn replacing_a_cached_classical_document_in_a_client_makes_its_next_pack_hybrid() {
+        use crate::gateways::peer_envelope::test_identities::{envelope_alg, identity, introduce, message};
+        use affinidi_messaging_didcomm::jwe::envelope::{ALG_AUTHCRYPT, ALG_AUTHCRYPT_PQ_1024};
+
+        let (gateway, peer) = (identity("gateway.pq-tests.example").await, identity("peer.pq-tests.example").await);
+        introduce(&[&gateway, &peer]).await;
+        gateway
+            .client
+            .cache_did_document(&peer.did, peer.classical.clone())
+            .await
+            .unwrap();
+        let pack = || async {
+            gateway
+                .client
+                .pack_for(&message(&gateway, &peer), &peer.did, &gateway.did)
+                .await
+                .unwrap()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        crate::gateways::did_cache::init_shared_resolver()
+            .await
+            .unwrap();
+        let cache = DIDCache::new(crate::gateways::did_cache::DIDCacheConfig {
+            storage_path: dir
+                .path()
+                .to_string_lossy()
+                .to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let clients = [Arc::clone(gateway.client.tdk_state())];
+
+        assert_eq!(envelope_alg(&pack().await), ALG_AUTHCRYPT, "the cached document is classical");
+        assert!(holds_classical(&cache, None, &clients, &peer.did).await, "so a post-quantum message refreshes it");
+        replace_where_cached(
+            &clients,
+            &peer.did,
+            &crate::gateways::peer_envelope::test_identities::document(&peer.post_quantum),
+        )
+        .await;
+
+        assert!(!holds_classical(&cache, None, &clients, &peer.did).await);
+        let packed = pack().await;
+        assert_eq!(envelope_alg(&packed), ALG_AUTHCRYPT_PQ_1024, "the next pack opts in to the hybrid envelope");
+        let (_, metadata) = peer
+            .client
+            .atm()
+            .unpack(&packed)
+            .await
+            .unwrap();
+        assert!(metadata.post_quantum);
+    }
 }
