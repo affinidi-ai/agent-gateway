@@ -14,7 +14,7 @@ use bdd_support::mediator::{
 use bdd_support::tags::{
     PublicMediatorScenarios, include_known_bugs_from_env, public_mediator_scenarios_from_env,
     public_mediators_from_env, public_mediators_required_from_env, requires_managed_mediator,
-    requires_several_mediators, should_run_for_tags,
+    requires_several_mediators, should_run_for_tags, uses_in_process_mediator,
 };
 use cucumber::World;
 
@@ -98,6 +98,21 @@ async fn main() {
 
     G2gWorld::cucumber()
         .max_concurrent_scenarios(Some(parallelism))
+        .before(|feature, rule, scenario, world| {
+            world
+                .topology
+                .in_process_mediator = uses_in_process_mediator(
+                feature
+                    .tags
+                    .iter()
+                    .chain(
+                        rule.iter()
+                            .flat_map(|rule| rule.tags.iter()),
+                    )
+                    .chain(scenario.tags.iter()),
+            );
+            Box::pin(async {})
+        })
         .filter_run_and_exit(feature_path, move |feature, rule, scenario| {
             let tags = || {
                 feature

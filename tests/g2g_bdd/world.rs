@@ -17,6 +17,7 @@ use crate::bdd_support::admin_client::{AdminApiClient, GatewayRecord, RecordedRe
 use crate::bdd_support::config::fabric_surface_fixture::{SourceAuthSpec, SurfaceSpec};
 use crate::bdd_support::dashboard_socket::DashboardSocket;
 use crate::bdd_support::gateway_process::G2G_TEST_AUTH_TOKEN;
+use crate::bdd_support::inprocess_mediator::InProcessMediator;
 use crate::bdd_support::json_rpc::{
     IdentityBindingProof, McpVersion, build_a2a_request_body, build_mcp_list_tools_body, build_mcp_tool_call_body,
     build_modern_mcp_list_tools_body, modern_mcp_request_headers,
@@ -25,7 +26,7 @@ use crate::bdd_support::mcp_consent::{ConsentRequest, exchange_identity_token};
 use crate::bdd_support::oidc::OidcProvider;
 use crate::bdd_support::policies::build_gateway_source_did_allow_policy;
 use crate::bdd_support::presentation_signer::PresentationSigner;
-use crate::harness::multi_gateway::{FabricRouteReadyProbe, GatewayPlan, MultiGatewayHarness};
+use crate::harness::multi_gateway::{FabricRouteReadyProbe, GatewayPlan, HarnessMediator, MultiGatewayHarness};
 
 const AGENTS_PATH: &str = "/v1/agents";
 /// How long an agent's traffic must stay unchanged to count as settled.
@@ -106,6 +107,9 @@ pub struct TopologyBuilder {
     pub pause_for_mediator_access: bool,
     /// With the pause, each gateway restarts while it is paused.
     pub restart_while_paused: bool,
+    /// Gateways pair through a mediator started inside the test process, and their
+    /// Connection Points are `did:webvh` DIDs.
+    pub in_process_mediator: bool,
 }
 
 impl TopologyBuilder {
@@ -520,15 +524,33 @@ impl G2gWorld {
             .topology
             .gateway_count
             .max(1);
+        let in_process = self
+            .topology
+            .in_process_mediator;
         let plans: Vec<GatewayPlan> = (1..=count)
             .map(|i| {
-                self.topology
+                let mut plan = self
+                    .topology
                     .plans
                     .get(&i)
                     .cloned()
-                    .unwrap_or_else(GatewayPlan::new)
+                    .unwrap_or_else(GatewayPlan::new);
+                if in_process {
+                    plan.didcomm
+                        .get_or_insert_with(Default::default);
+                }
+                plan
             })
             .collect();
+        let default_mediator = if in_process {
+            Some(HarnessMediator::InProcess(
+                InProcessMediator::start()
+                    .await
+                    .expect("start the in-process mediator"),
+            ))
+        } else {
+            None
+        };
         let mediator_aliases: Vec<Option<String>> = (1..=count)
             .map(|i| {
                 self.topology
@@ -538,7 +560,7 @@ impl G2gWorld {
             })
             .collect();
 
-        let mut harness = MultiGatewayHarness::spawn(plans, mediator_aliases)
+        let mut harness = MultiGatewayHarness::spawn(plans, mediator_aliases, default_mediator)
             .await
             .expect("spawn multi-gateway harness");
         let federation_pairs = self

@@ -172,6 +172,26 @@ Lower `G2G_BDD_PARALLELISM` for a remote run: a shared mediator applies its per-
 per-socket and per-address rate limits across every scenario at once, and the default of
 8 will trip them on a small deployment.
 
+### The in-process mediator
+
+Scenarios tagged `@in-process-mediator` pair their gateways through a mediator that runs inside
+the test process, built from the published `affinidi-messaging-mediator` crate with an in-memory
+store, instead of the Docker mediator. The Docker mediator's gateways pair through did:peer
+Connection Points, which carry no ML-KEM keys, so the scenarios that need ML-KEM key agreement
+(`didcomm_downgrade.feature`) cannot use it: the in-process one pairs the gateways through
+did:webvh Connection Points, served by the gateways themselves, and lets a scenario set each
+gateway's `did.key_agreement_algorithm` and `did.refuse_didcomm_downgrade`. The scenario starts
+and owns its mediator, so a run against deployed mediators (`G2G_REMOTE_MEDIATOR_URLS`) still
+runs these scenarios; every other scenario is untouched by the tag.
+
+A scenario that needs a classical envelope after a post-quantum one stops a gateway and puts in
+its place a peer that holds the gateway's Connection Point DID and keys and serves its DID log.
+The peer packs with a copy of its own DID document that lacks the ML-KEM keys and the
+`didcomm/v2;env=pq-hybrid` profile, so the SDK uses the classical envelope, while the gateway it
+writes to still resolves the real document. It can send a ping, or answer every ping with a
+classical, threaded pong. The scenarios read the result through the admin API: the Remote
+gateway's `peer_envelope` and the administrator's notifications.
+
 Feature files use the vocabulary in [`CONTEXT.md`](../../CONTEXT.md). Use the glossary's
 terms rather than code identifiers, so a scenario reads as behaviour rather than
 implementation. Each scenario describes one behaviour, exercises the real gateway through
