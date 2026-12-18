@@ -124,9 +124,18 @@ impl GatewayNode {
         &mut self,
         edit: impl FnOnce(&std::path::Path) -> Result<()>,
     ) -> Result<()> {
-        self.gateway.stop();
-        edit(&self.base_dir)?;
+        self.stop_and_edit_storage(edit)?;
         self.restart().await
+    }
+
+    /// Stop the gateway and let `edit` change what it stored under its base
+    /// directory, so its next start reads the edit.
+    pub fn stop_and_edit_storage(
+        &mut self,
+        edit: impl FnOnce(&std::path::Path) -> Result<()>,
+    ) -> Result<()> {
+        self.gateway.stop();
+        edit(&self.base_dir)
     }
 }
 
@@ -145,6 +154,9 @@ pub struct GatewayPlan {
     pub fabric_receive_only: Option<McpVersion>,
     /// Modern MCP consent for the gateway's surfaces with delegated credentials.
     pub modern_consent: Option<ModernConsentFixture>,
+    /// Whether the gateway accepts a connection point invitation at a loopback
+    /// address, as a trust registry stand-in on the scenario mediator has.
+    pub local_oob: bool,
 }
 
 impl GatewayPlan {
@@ -440,6 +452,18 @@ impl MultiGatewayHarness {
             .restart_after_storage_edit(edit)
             .await
             .with_context(|| format!("restart gateway {one_based_index} after editing its storage"))
+    }
+
+    /// Stop one gateway with its stored records changed by `edit`; see
+    /// [`GatewayNode::stop_and_edit_storage`].
+    pub fn stop_gateway_and_edit_storage(
+        &mut self,
+        one_based_index: usize,
+        edit: impl FnOnce(&std::path::Path) -> Result<()>,
+    ) -> Result<()> {
+        self.node_mut(one_based_index)?
+            .stop_and_edit_storage(edit)
+            .with_context(|| format!("stop gateway {one_based_index} and edit its storage"))
     }
 
     fn node_mut(
@@ -1362,6 +1386,9 @@ async fn spawn_node(
     }
     if !egress_allowlist.is_empty() {
         extra_env.insert("AG_BDD_EGRESS_ALLOWLIST".to_string(), egress_allowlist.join(","));
+    }
+    if plan.local_oob {
+        extra_env.insert("AG_ALLOW_LOCAL_OOB".to_string(), "true".to_string());
     }
     match &plan.fabric_receive_only {
         None => {}

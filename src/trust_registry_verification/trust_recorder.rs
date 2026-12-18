@@ -217,7 +217,7 @@ fn classify_write_error(error: &TrustRegistryError) -> RecordOutcome {
     }
     let reason = match error {
         TrustRegistryError::Timeout(_) => RecorderReason::NoResponse,
-        TrustRegistryError::ProblemReport(..) => RecorderReason::Rejected,
+        TrustRegistryError::ProblemReport(..) | TrustRegistryError::MediatorRefusal(..) => RecorderReason::Rejected,
         _ => RecorderReason::Error,
     };
     RecordOutcome::Failed {

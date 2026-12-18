@@ -1541,6 +1541,15 @@ impl GatewayAdminClient {
             .await
     }
 
+    /// List a trust registry's records, which the gateway asks the registry for.
+    pub async fn list_trust_registry_records(
+        &self,
+        id: &str,
+    ) -> Result<serde_json::Value> {
+        self.send_json::<(), _>(Method::POST, &format!("/v1/trust-registries/{id}/list-records"), None)
+            .await
+    }
+
     pub async fn list_trust_registries(&self) -> Result<Vec<TrustRegistryRecord>> {
         self.send_json::<(), _>(Method::GET, "/v1/trust-registries", None)
             .await

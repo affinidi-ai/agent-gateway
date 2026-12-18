@@ -133,3 +133,34 @@ Feature: Trust Check on the Access Point request edge
     Then the response status is 403
     And the caller Trust Check reported error code "AUTHORITY_NOT_FOUND" for authority "did:web:authority-a"
     And the caller Trust Check reported error code "TRUST_REGISTRY_UNREACHABLE" for authority "did:web:authority-b"
+
+  # ── Trust registry not reached ─────────────────────────────────────
+
+  Scenario: A caller refused because its trust registry did not answer is told so
+    Given the surface has a caller-leg Trust Check for trust registry "alpha-registry" of type "recognition" with entity template "did:web:example.com:agent"
+    And the surface has a policy that denies unless every caller Trust Check succeeded
+    And trust registry "alpha-registry" is stored but cannot be reached
+    When the caller sends a request to the surface
+    Then the response status is 403
+    And the response body contains "trust registry could not be reached (TRUST_REGISTRY_UNREACHABLE)"
+    And managed agent "bravo" was not called
+
+  Scenario: A policy with its own deny reason does not tell the caller about the trust registry
+    Given the surface has a caller-leg Trust Check for trust registry "alpha-registry" of type "recognition" with entity template "did:web:example.com:agent"
+    And the surface has a policy that denies unless every caller Trust Check succeeded, with deny reason "caller is not trusted"
+    And trust registry "alpha-registry" is stored but cannot be reached
+    When the caller sends a request to the surface
+    Then the response status is 403
+    And the response body is error "request_policy_denied"
+    And the response body does not contain "trust registry could not be reached"
+    And managed agent "bravo" was not called
+
+  Scenario: A policy can let a request through when its trust registry did not answer
+    Given the surface has a caller-leg Trust Check for trust registry "alpha-registry" of type "recognition" with entity template "did:web:example.com:agent"
+    And the surface has a policy that lets a request through when a caller Trust Check got no answer from its trust registry
+    And the VP Audit Log keeps every audit event
+    And trust registry "alpha-registry" is stored but cannot be reached
+    When the caller sends a request to the surface
+    Then the response status is 200
+    And managed agent "bravo" received a forwarded request
+    And the caller Trust Check reported error code "TRUST_REGISTRY_UNREACHABLE"
