@@ -299,6 +299,21 @@ struct PendingQuery {
     in_flight: Option<InFlight>,
 }
 
+tokio::task_local! {
+    /// When the Trust Check running a query gives up on it, set by the Trust
+    /// Check executor around its own timeout. A query dropped from then on was
+    /// cut short by that timeout, not cancelled by its caller.
+    pub(crate) static TRUST_CHECK_DEADLINE: Instant;
+}
+
+/// When a query with `deadline` runs out of time: then, or at its Trust
+/// Check's timeout when that comes first.
+fn gives_up_at(deadline: Instant) -> Instant {
+    TRUST_CHECK_DEADLINE
+        .try_with(|trust_check| deadline.min(*trust_check))
+        .unwrap_or(deadline)
+}
+
 /// The `trust_registry_id` metric label of every temporary connection.
 pub(super) const TEMPORARY_METRIC_LABEL: &str = "temporary";
 
@@ -308,6 +323,9 @@ struct InFlight {
     liveness: Liveness,
     sent_at: Instant,
     forwarded: bool,
+    /// When the query runs out of time: its own deadline, or its Trust
+    /// Check's timeout when that comes first.
+    gives_up_at: Instant,
 }
 
 impl InFlight {
@@ -330,8 +348,13 @@ impl InFlight {
 }
 
 impl Drop for PendingQuery {
+    /// A query dropped once it ran out of time gave up as a timed-out one
+    /// does. One dropped earlier, as when its caller hangs up or the gateway
+    /// shuts down, says nothing about the connection and changes nothing.
     fn drop(&mut self) {
-        if let Some(in_flight) = self.in_flight.take() {
+        if let Some(in_flight) = self.in_flight.take()
+            && Instant::now() >= in_flight.gives_up_at
+        {
             in_flight.give_up(true);
         }
         if self.answered {
@@ -1216,9 +1239,15 @@ impl TrustRegistryListenerManager {
                 continue;
             }
 
-            if temporarily_failed {
-                self.begin_recovery_attempt(&tr.id)
+            if temporarily_failed
+                && !self
+                    .begin_recovery_attempt(&tr.id)
+                    .await
+            {
+                warn!("Trust registry: '{}' could not be shown Connecting; retrying it in the background", tr.id);
+                self.schedule_retry(&tr.id)
                     .await;
+                continue;
             }
             let outcome = match self
                 .request_build(BuildKey::Stored(tr.id.clone()), BuildPlan::Stored { allow_failed: false }, None)
@@ -1235,7 +1264,11 @@ impl TrustRegistryListenerManager {
                         awaiting_confirmation.push(tr.id.clone());
                     }
                 }
-                Err(e) => warn!("Trust registry: reconnect failed for '{}': {}", tr.id, e),
+                Err(e) => {
+                    warn!("Trust registry: reconnect failed for '{}': {}", tr.id, e);
+                    self.mark_temporarily_failed(&tr.id)
+                        .await;
+                }
             }
         }
 
@@ -2856,9 +2889,17 @@ impl TrustRegistryListenerManager {
                     .await;
                 return;
             }
-            manager
+            if !manager
                 .begin_recovery_attempt(&id)
-                .await;
+                .await
+            {
+                warn!(
+                    "Trust registry: '{}' could not be shown Connecting for its background retry; retrying later",
+                    id
+                );
+                manager.retry_later(id).await;
+                return;
+            }
             if let Err(e) = manager
                 .request_build(key, BuildPlan::Stored { allow_failed: false }, stale.as_ref())
                 .await
@@ -2883,6 +2924,18 @@ impl TrustRegistryListenerManager {
             previous.task.abort();
         }
         info!("Trust registry: retrying '{}' in {:?}", trust_registry_id, delay);
+    }
+
+    /// [`Self::schedule_retry`] from a retry's own task. Boxed because that task
+    /// is the one it schedules.
+    fn retry_later(
+        self: Arc<Self>,
+        trust_registry_id: String,
+    ) -> futures::future::BoxFuture<'static, ()> {
+        Box::pin(async move {
+            self.schedule_retry(&trust_registry_id)
+                .await
+        })
     }
 
     /// The refusal of a build a query would start while `trust_registry_id`'s
@@ -3306,23 +3359,29 @@ impl TrustRegistryListenerManager {
         .await;
         if marked.load(std::sync::atomic::Ordering::Relaxed) {
             warn!(
-                "Trust registry '{}': its connection is silent, its status check got no answer and it could not \
-                 be rebuilt; marked Failed, retrying automatically",
+                "Trust registry '{}': its connection could not be rebuilt; marked Failed, retrying automatically",
                 trust_registry_id
             );
         }
     }
 
     /// Before a background retry: a registry Failed for a temporary reason
-    /// shows Connecting while the attempt runs.
+    /// shows Connecting while the attempt runs. Whether the attempt may build:
+    /// not when the record could not be read or written and still shows Failed
+    /// for a temporary reason, since a build refuses a Failed record as a
+    /// rejection.
     async fn begin_recovery_attempt(
         &self,
         trust_registry_id: &str,
-    ) {
+    ) -> bool {
         self.change_status(trust_registry_id, |record| {
             record.begin_recovery_attempt();
         })
-        .await;
+        .await
+        .is_some_and(|record| {
+            !(record.connection_status == TrustRegistryConnectionStatus::Failed
+                && record.failure_kind == Some(super::types::FailureKind::Temporary))
+        })
     }
 
     /// After a background retry's build could not start: a registry that shows
@@ -3367,18 +3426,23 @@ impl TrustRegistryListenerManager {
 
     /// Apply `change` to the stored record of `trust_registry_id`, and refresh
     /// the dashboard when its status changed. The record as written, or `None`
-    /// without a store or a record, or when the write failed.
+    /// without a store or a record, or when the read or the write failed.
     async fn change_status(
         &self,
         trust_registry_id: &str,
         change: impl FnOnce(&mut super::types::TrustRegistry) + Send + 'static,
     ) -> Option<super::types::TrustRegistry> {
         let store = self.store().await?;
-        let before = store
+        let before = match store
             .get(trust_registry_id)
             .await
-            .ok()
-            .flatten()?;
+        {
+            Ok(before) => before?,
+            Err(e) => {
+                error!("Trust registry '{}': failed to read its status: {}", trust_registry_id, e);
+                return None;
+            }
+        };
         let written = match store
             .modify(
                 trust_registry_id,
@@ -3487,6 +3551,7 @@ impl TrustRegistryListenerManager {
                 liveness: connection.liveness.clone(),
                 sent_at,
                 forwarded: false,
+                gives_up_at: gives_up_at(deadline),
             }),
         };
 
@@ -5667,6 +5732,178 @@ mod tests {
         }
     }
 
+    /// The stored records, refusing every read and write while `unreadable` is
+    /// set, and the next `failing_writes` writes.
+    struct FlakyStore {
+        records: Arc<super::super::FileSystemTrustRegistryStore>,
+        unreadable: std::sync::atomic::AtomicBool,
+        failing_writes: std::sync::atomic::AtomicUsize,
+    }
+
+    impl FlakyStore {
+        fn readable(&self) -> anyhow::Result<()> {
+            if self
+                .unreadable
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(anyhow::anyhow!("the disk is busy"));
+            }
+            Ok(())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl TrustRegistryStore for FlakyStore {
+        async fn create(
+            &self,
+            trust_registry: &super::super::types::TrustRegistry,
+        ) -> anyhow::Result<()> {
+            self.readable()?;
+            self.records
+                .create(trust_registry)
+                .await
+        }
+
+        async fn get(
+            &self,
+            id: &str,
+        ) -> anyhow::Result<Option<super::super::types::TrustRegistry>> {
+            self.readable()?;
+            self.records.get(id).await
+        }
+
+        async fn get_by_did(
+            &self,
+            did: &str,
+        ) -> anyhow::Result<Option<super::super::types::TrustRegistry>> {
+            self.readable()?;
+            self.records
+                .get_by_did(did)
+                .await
+        }
+
+        async fn list_all(&self) -> anyhow::Result<Vec<super::super::types::TrustRegistry>> {
+            self.readable()?;
+            self.records.list_all().await
+        }
+
+        async fn delete(
+            &self,
+            id: &str,
+        ) -> anyhow::Result<()> {
+            self.readable()?;
+            self.records.delete(id).await
+        }
+
+        async fn modify(
+            &self,
+            id: &str,
+            change: super::super::store::RegistryChange,
+        ) -> anyhow::Result<Option<super::super::types::TrustRegistry>> {
+            self.readable()?;
+            if self
+                .failing_writes
+                .try_update(std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok()
+            {
+                return Err(anyhow::anyhow!("the disk is busy"));
+            }
+            self.records
+                .modify(id, change)
+                .await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_retry_that_cannot_show_the_registry_connecting_tries_again_later_instead_of_rejecting_it() {
+        let (mgr, store, _dir) = owned_manager(1).await;
+        let registry = temporarily_failed(&store).await;
+        let flaky = Arc::new(FlakyStore {
+            records: store.clone(),
+            unreadable: std::sync::atomic::AtomicBool::new(false),
+            failing_writes: std::sync::atomic::AtomicUsize::new(1),
+        });
+        mgr.set_store(flaky.clone())
+            .await;
+        super::super::test_builds::install(&registry.id, vec![super::super::test_builds::Outcome::Connect]);
+        mgr.schedule_retry(&registry.id)
+            .await;
+
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+
+        assert_eq!(super::super::test_builds::calls(&registry.id), 0, "nothing is built against the Failed record");
+        let stored = record_of(&store, &registry.id).await;
+        assert_eq!(stored.connection_status, TrustRegistryConnectionStatus::Failed);
+        assert_eq!(
+            stored.failure_kind,
+            Some(super::super::types::FailureKind::Temporary),
+            "a store error is not turned into a rejection"
+        );
+        assert!(
+            mgr.retries
+                .lock()
+                .await
+                .contains_key(&registry.id),
+            "another attempt is scheduled"
+        );
+
+        assert!(
+            eventually_status(&store, &registry.id, TrustRegistryConnectionStatus::Connected).await,
+            "the next attempt connects the registry"
+        );
+        assert_eq!(super::super::test_builds::calls(&registry.id), 1);
+        mgr.delete_registry(&registry.id)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_recovery_attempt_may_build_unless_the_record_still_shows_a_temporary_failure() {
+        let (mgr, store, _dir) = owned_manager(600).await;
+        let recovering = temporarily_failed(&store).await;
+        let rejected = failed_for(&store, super::super::types::FailureKind::Rejected).await;
+        let connected = stored_with_identity(&store, TrustRegistryConnectionStatus::Connected).await;
+        let unreadable = temporarily_failed(&store).await;
+        let flaky = Arc::new(FlakyStore {
+            records: store.clone(),
+            unreadable: std::sync::atomic::AtomicBool::new(false),
+            failing_writes: std::sync::atomic::AtomicUsize::new(0),
+        });
+        mgr.set_store(flaky.clone())
+            .await;
+
+        assert!(
+            mgr.begin_recovery_attempt(&recovering.id)
+                .await,
+            "shown Connecting"
+        );
+        assert!(
+            mgr.begin_recovery_attempt(&connected.id)
+                .await,
+            "nothing to show"
+        );
+        assert!(
+            mgr.begin_recovery_attempt(&rejected.id)
+                .await,
+            "a rejection is left to its build, which ends the retry"
+        );
+        flaky
+            .unreadable
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            !mgr.begin_recovery_attempt(&unreadable.id)
+                .await,
+            "the record could not be read"
+        );
+        assert_eq!(
+            record_of(&store, &unreadable.id)
+                .await
+                .connection_status,
+            TrustRegistryConnectionStatus::Failed
+        );
+    }
+
     #[tokio::test]
     async fn a_retry_due_on_a_standby_node_leaves_the_registry_failed() {
         let (mgr, store, _dir) = owned_manager(1).await;
@@ -5756,6 +5993,34 @@ mod tests {
                 .await
                 .contains_key(&registry.id),
             "a background retry is scheduled again"
+        );
+        mgr.delete_registry(&registry.id)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_restart_that_cannot_reconnect_a_connected_registry_marks_it_failed_for_a_temporary_reason() {
+        let (mgr, store, _dir) = owned_manager(600).await;
+        let registry = stored_with_identity(&store, TrustRegistryConnectionStatus::Connected).await;
+        super::super::test_builds::install(
+            &registry.id,
+            vec![super::super::test_builds::Outcome::Fail("mediator unreachable".to_string())],
+        );
+
+        let reconnected = mgr
+            .reconnect_all_from_store()
+            .await;
+
+        assert_eq!(reconnected, 0);
+        let stored = record_of(&store, &registry.id).await;
+        assert_eq!(stored.connection_status, TrustRegistryConnectionStatus::Failed);
+        assert_eq!(stored.failure_kind, Some(super::super::types::FailureKind::Temporary));
+        assert!(
+            mgr.retries
+                .lock()
+                .await
+                .contains_key(&registry.id),
+            "a background retry is scheduled"
         );
         mgr.delete_registry(&registry.id)
             .await;
@@ -8534,9 +8799,18 @@ mod tests {
         }
     }
 
+    /// A query that has run out of time.
     fn in_flight(
         connection: &TrustRegistryConnection,
         forwarded: bool,
+    ) -> InFlight {
+        in_flight_until(connection, forwarded, Instant::now())
+    }
+
+    fn in_flight_until(
+        connection: &TrustRegistryConnection,
+        forwarded: bool,
+        gives_up_at: Instant,
     ) -> InFlight {
         InFlight {
             metric_label: connection
@@ -8545,6 +8819,7 @@ mod tests {
             liveness: connection.liveness.clone(),
             sent_at: Instant::now(),
             forwarded,
+            gives_up_at,
         }
     }
 
@@ -8575,7 +8850,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_query_cancelled_while_awaiting_its_answer_makes_the_next_query_check_the_websocket() {
+    async fn a_query_cut_short_by_its_timeout_while_awaiting_its_answer_makes_the_next_query_check_the_websocket() {
         let connection = connection_to("tr-cancelled-wait", "did:example:registry").await;
         connection.liveness.heard();
         let waiters = empty_waiters();
@@ -8589,7 +8864,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_query_cancelled_while_forwarding_is_counted_as_a_forward_timeout() {
+    async fn a_query_cut_short_by_its_timeout_while_forwarding_is_counted_as_a_forward_timeout() {
         let connection = connection_to("tr-cancelled-forward", "did:example:registry").await;
         connection.liveness.heard();
         let waiters = empty_waiters();
@@ -8600,6 +8875,45 @@ mod tests {
 
         assert_eq!(forward_timeouts("tr-cancelled-forward"), 1);
         assert!(needs_preflight(&connection.liveness), "the forward stalled with nothing delivered");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_query_its_caller_drops_before_it_runs_out_of_time_counts_nothing_and_keeps_the_websocket_live() {
+        let connection = connection_to("tr-caller-hung-up", "did:example:registry").await;
+        connection.liveness.heard();
+        let waiters = empty_waiters();
+        let mut forwarding = pending_query(&waiters, "thid-hung-up-forwarding");
+        forwarding.in_flight = Some(in_flight_until(&connection, false, Instant::now() + Duration::from_secs(10)));
+        let mut awaiting = pending_query(&waiters, "thid-hung-up-awaiting");
+        awaiting.in_flight = Some(in_flight_until(&connection, true, Instant::now() + Duration::from_secs(10)));
+        tokio::time::advance(Duration::from_secs(1)).await;
+
+        drop(forwarding);
+        drop(awaiting);
+
+        assert_eq!(forward_timeouts("tr-caller-hung-up"), 0, "a caller hanging up is not the mediator");
+        assert!(!needs_preflight(&connection.liveness), "the websocket was not found quiet");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_query_runs_out_of_time_at_its_trust_checks_timeout_when_that_comes_first() {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let trust_check = Instant::now() + Duration::from_secs(2);
+
+        assert_eq!(gives_up_at(deadline), deadline, "no Trust Check is running");
+        assert_eq!(
+            TRUST_CHECK_DEADLINE
+                .scope(trust_check, async { gives_up_at(deadline) })
+                .await,
+            trust_check
+        );
+        assert_eq!(
+            TRUST_CHECK_DEADLINE
+                .scope(deadline + Duration::from_secs(5), async { gives_up_at(deadline) })
+                .await,
+            deadline,
+            "a later Trust Check timeout leaves the query's own deadline"
+        );
     }
 
     #[tokio::test(start_paused = true)]

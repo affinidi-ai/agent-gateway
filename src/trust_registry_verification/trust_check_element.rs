@@ -26,6 +26,16 @@ pub struct TrustCheckError {
     pub code: String,
     /// Human-readable error message
     pub message: String,
+    /// The check failed before any trust registry was queried: the registry it
+    /// names is unknown to the surface's tenant, or cannot be queried that way.
+    /// Not part of the policy input.
+    #[serde(skip)]
+    pub registry_not_queried: bool,
+    /// The registry's mediator refused the query, so the registry never saw
+    /// it; recorded under the code of a refusal from the registry itself. Not
+    /// part of the policy input.
+    #[serde(skip)]
+    pub refused_by_mediator: bool,
 }
 
 /// Per-element `name` cap: max code points (chars), not bytes.
@@ -497,7 +507,8 @@ pub fn unreachable_registry_reason(
         .iter()
         .chain(&results.managed_agent)
         .filter_map(|result| result.error.as_ref())
-        .find(|error| UNANSWERED_CODES.contains(&error.code.as_str()))
+        .filter(|error| !error.registry_not_queried)
+        .find(|error| error.refused_by_mediator || UNANSWERED_CODES.contains(&error.code.as_str()))
         .map(|error| format!("trust registry could not be reached ({})", error.code))
 }
 
@@ -1060,6 +1071,8 @@ mod unreachable_registry_reason_tests {
             query_type: TrqpQueryType::Recognition,
             ok: error.is_none(),
             error: error.map(|(code, message)| TrustCheckError {
+                registry_not_queried: false,
+                refused_by_mediator: false,
                 code: code.to_string(),
                 message: message.to_string(),
             }),
@@ -1128,6 +1141,51 @@ mod unreachable_registry_reason_tests {
         };
 
         assert_eq!(unreachable_registry_reason(None, Some(&target)), None);
+    }
+
+    #[test]
+    fn a_check_whose_registry_was_never_queried_is_never_named() {
+        let mut unknown = result(Some(("TRUST_REGISTRY_UNREACHABLE", "trust registry 'tr-gone' not found")));
+        if let Some(error) = unknown.error.as_mut() {
+            error.registry_not_queried = true;
+        }
+        let caller = TrustCheckResultsContext {
+            caller: vec![unknown.clone()],
+            ..Default::default()
+        };
+        let with_an_outage = TrustCheckResultsContext {
+            caller: vec![unknown, result(Some(("QUERY_TIMEOUT", "exceeded 2s budget")))],
+            ..Default::default()
+        };
+
+        assert_eq!(unreachable_registry_reason(None, Some(&caller)), None);
+        assert_eq!(
+            unreachable_registry_reason(None, Some(&with_an_outage)),
+            Some("trust registry could not be reached (QUERY_TIMEOUT)".to_string()),
+            "a registry that did not answer is still named"
+        );
+    }
+
+    #[test]
+    fn a_query_the_mediator_refused_is_named_but_a_refusal_from_the_registry_is_not() {
+        let mut mediator = result(Some(("TRUST_REGISTRY_PROBLEM_REPORT", "mediator refused [e.p.limits.queue.peer]")));
+        if let Some(error) = mediator.error.as_mut() {
+            error.refused_by_mediator = true;
+        }
+        let refused_by_the_mediator = TrustCheckResultsContext {
+            caller: vec![mediator],
+            ..Default::default()
+        };
+        let refused_by_the_registry = TrustCheckResultsContext {
+            caller: vec![result(Some(("TRUST_REGISTRY_PROBLEM_REPORT", "[e.p.trust.denied] no")))],
+            ..Default::default()
+        };
+
+        assert_eq!(
+            unreachable_registry_reason(None, Some(&refused_by_the_mediator)),
+            Some("trust registry could not be reached (TRUST_REGISTRY_PROBLEM_REPORT)".to_string())
+        );
+        assert_eq!(unreachable_registry_reason(None, Some(&refused_by_the_registry)), None);
     }
 
     #[test]

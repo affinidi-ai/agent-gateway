@@ -124,9 +124,18 @@ impl GatewayNode {
         &mut self,
         edit: impl FnOnce(&std::path::Path) -> Result<()>,
     ) -> Result<()> {
-        self.gateway.stop();
-        edit(&self.base_dir)?;
+        self.stop_and_edit_storage(edit)?;
         self.restart().await
+    }
+
+    /// Stop the gateway and let `edit` change what it stored under its base
+    /// directory, so its next start reads the edit.
+    pub fn stop_and_edit_storage(
+        &mut self,
+        edit: impl FnOnce(&std::path::Path) -> Result<()>,
+    ) -> Result<()> {
+        self.gateway.stop();
+        edit(&self.base_dir)
     }
 }
 
@@ -443,6 +452,18 @@ impl MultiGatewayHarness {
             .restart_after_storage_edit(edit)
             .await
             .with_context(|| format!("restart gateway {one_based_index} after editing its storage"))
+    }
+
+    /// Stop one gateway with its stored records changed by `edit`; see
+    /// [`GatewayNode::stop_and_edit_storage`].
+    pub fn stop_gateway_and_edit_storage(
+        &mut self,
+        one_based_index: usize,
+        edit: impl FnOnce(&std::path::Path) -> Result<()>,
+    ) -> Result<()> {
+        self.node_mut(one_based_index)?
+            .stop_and_edit_storage(edit)
+            .with_context(|| format!("stop gateway {one_based_index} and edit its storage"))
     }
 
     fn node_mut(

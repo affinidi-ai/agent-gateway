@@ -14,7 +14,16 @@ Feature: A trust registry stays connected through passing conditions
     And gateway 1 keeps the trust registry connected
     And gateway 1 does not count the mediator limiting the trust registry as "queue_full"
 
-  Scenario: A trust registry stays connected when a replaced websocket is closed
+  Scenario: A trust registry the mediator limits stays connected and is counted as the mediator
+    Given a fabric with 1 gateway
+    And the mediator holds at most 2 messages from one sender for one recipient
+    And gateway 1 is connected to a trust registry through its connection point
+    And the trust registry has stopped collecting its messages
+    When gateway 1 sends the trust registry 5 queries at once
+    Then gateway 1 counts the mediator limiting the trust registry as "queue_full"
+    And gateway 1 keeps the trust registry connected
+
+  Scenario: A trust registry that itself sends the gateway a replaced-websocket warning stays connected
     Given a fabric with 1 gateway
     And gateway 1 is connected to a trust registry through its connection point
     When the trust registry reports "w.websocket.duplicate-channel" to the gateway

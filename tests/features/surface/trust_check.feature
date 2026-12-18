@@ -139,6 +139,7 @@ Feature: Trust Check on the Access Point request edge
   Scenario: A caller refused because its trust registry did not answer is told so
     Given the surface has a caller-leg Trust Check for trust registry "alpha-registry" of type "recognition" with entity template "did:web:example.com:agent"
     And the surface has a policy that denies unless every caller Trust Check succeeded
+    And trust registry "alpha-registry" is stored but cannot be reached
     When the caller sends a request to the surface
     Then the response status is 403
     And the response body contains "trust registry could not be reached (TRUST_REGISTRY_UNREACHABLE)"

@@ -10,7 +10,8 @@ changes:
         deliver to a trust registry connection; every temporary connection to a public registry
         shares the label temporary, so it adds no series per connection. Each is logged as a warning that says what
         to check on the mediator. A limit the trust registry sends itself is logged as the
-        registry's and not counted. The registry stays Connected through these, so this is how an
+        registry's and not counted, and so is a query its caller abandons before it runs out of
+        time, as when a client hangs up. The registry stays Connected through these, so this is how an
         operator sees that trust checks fail because of the mediator rather than the registry.
   changed: []
   fixed:
@@ -57,15 +58,19 @@ changes:
         when the cause was a mediator unreachable for a few minutes. When a registry's websocket
         goes silent, a status check gets no answer and the connection cannot be rebuilt, a
         Connected registry is now marked Failed for a temporary reason, even when the rebuild outlasts the
-        query that started it, and retried in the background with
+        query that started it, as is one a restart or a return from Standby cannot reconnect, and retried in the background with
         the reconnect backoff: it shows Connecting during each attempt, Failed between attempts,
         and Connected again once a connection is built or the old one recovers. A restart or a
         return from Standby picks the retries up again, and a retry that falls due on a Standby
-        node or cannot start leaves the registry Failed rather than Connecting. Queries meanwhile
+        node or cannot start leaves the registry Failed rather than Connecting, and one that cannot
+        show the registry Connecting, as on a storage error, waits for the next attempt instead of
+        failing the registry as a rejection. Queries meanwhile
         say the registry is retrying automatically and when the next attempt is. A registry still waiting for its setup to be approved is retried
         too but stays Connecting until the registry approves it. A registry rejected by the
         registry or its mediator still needs a reconnect. A registry a busy mediator left Failed before this release has no recorded
         reason, so it needs one reconnect after the upgrade and recovers by itself from then on.
+        A registry that leaves Failed forgets why it failed, and a background retry changes only a
+        registry it is still recovering.
     - timestamp: '2026-12-08T12:00:00Z'
       title: Say whether the gateway, the mediator or the registry failed a trust check
       description: >-
@@ -80,20 +85,14 @@ changes:
         A caller refused by a surface policy because a trust check got no answer saw only "Agent
         trust policy denied the request", or a generic tool refusal, with nothing pointing at the
         trust registry. When the policy gives no deny reason of its own, the caller is now told
-        "trust registry could not be reached" with the trust check's code, never its detail, on
+        "trust registry could not be reached" with the trust check's code, never its detail, also
+        when the registry's mediator refused the query, as with a full forwarding queue, on
         the direct, MCP proxy and outbound paths, and by the receiving gateway of a request that
-        arrived over Fabric. Only a check about the caller counts (a caller-leg check, or a
+        arrived over Fabric outside a Legacy SSE session. Only a check about the caller counts (a caller-leg check, or a
         Transit Point's managed-agent check); a target-leg check concerns the operator's own
-        registry and is never named. A policy's own deny reason still wins. MCP tool gating keeps its own answer,
+        registry and is never named, and neither is a check that never reached a registry, such as
+        one naming an unknown or deleted registry, which is the surface's configuration. A policy's own deny reason still wins. MCP tool gating keeps its own answer,
         "Tool is not available", so a gated tool is never told apart from a missing one.
-    - timestamp: '2026-12-16T10:00:00Z'
-      title: Forget why a trust registry failed once it is connected again
-      description: >-
-        A trust registry made Connected by an access check, or by the registry answering a
-        reconnect, kept the reason it had last failed for. A registry that had failed for a
-        temporary reason could then be moved back to Failed by a background retry that finished
-        later. Every status change now keeps that reason in step, and a background retry changes
-        only a registry it is still recovering.
   removed: []
   security: []
   breaking: []

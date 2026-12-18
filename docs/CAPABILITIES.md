@@ -361,7 +361,13 @@ one has recovered by itself, Connected, with no reconnect needed. A registry sti
 has yet to approve, is retried the same way but stays Connecting: only the registry's approval,
 or for an admin DID registry an access check, makes it Connected. A restart, or a return from
 Standby to Active, tries such a registry again at once and goes on retrying it; a retry that
-falls due on a Standby node, or cannot start, leaves it Failed. Queries meanwhile fail at once
+falls due on a Standby node, or cannot start, leaves it Failed. An attempt that cannot show the
+registry Connecting, as when its record cannot be read or written, builds nothing and is tried
+again at the next backoff, so a passing storage error never turns the failure into a rejection. A Connected registry that the
+restart or the return from Standby cannot reconnect is marked Failed for a temporary reason and
+retried the same way, rather than shown Connected while it is unreachable. A failed first build
+for a query, or a failed manual reconnect, leaves the status as it was: no connection was found
+dead. Queries meanwhile fail at once
 with "temporarily unavailable; retrying automatically", followed by "next attempt in Ns" while
 a retry is waiting. A registry Failed
 by a rejection (`failure_kind: "rejected"`), or Failed with no recorded kind, is not retried and

@@ -346,6 +346,8 @@ mod tests {
                 query_type: TrqpQueryType::Recognition,
                 ok,
                 error: code.map(|c| TrustCheckError {
+                    registry_not_queried: false,
+                    refused_by_mediator: false,
                     code: c.to_string(),
                     message: String::new(),
                 }),

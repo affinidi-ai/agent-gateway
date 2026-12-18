@@ -57,8 +57,10 @@ Feature: MCP policy refusals
   Scenario: A tool call refused because the trust registry did not answer is told so
     Given the surface has a caller-leg Trust Check for trust registry "alpha-registry" of type "recognition" with entity template "did:web:example.com:agent"
     And the surface has a policy that denies unless every caller Trust Check succeeded
+    And trust registry "alpha-registry" is stored but cannot be reached
     When the caller invokes MCP tool "get_news"
-    Then the MCP response is a JSON-RPC error with code -32001
+    Then the response status is 200
+    And the MCP response is a JSON-RPC error with code -32001
     And the MCP response id matches the request id
     And the response says "trust registry could not be reached (TRUST_REGISTRY_UNREACHABLE)"
     And MCP server "bravo" was not called
@@ -67,7 +69,8 @@ Feature: MCP policy refusals
     Given the surface has a caller-leg Trust Check for trust registry "alpha-registry" of type "recognition" with entity template "did:web:example.com:agent"
     And the surface has a policy that denies unless every caller Trust Check succeeded, with deny reason "caller is not trusted"
     When the caller invokes MCP tool "get_news"
-    Then the MCP response is a JSON-RPC error with code -32001
+    Then the response status is 200
+    And the MCP response is a JSON-RPC error with code -32001
     And the MCP response id matches the request id
     And the response says "caller is not trusted"
     And the response does not say "trust registry could not be reached"

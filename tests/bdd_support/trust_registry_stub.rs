@@ -42,7 +42,7 @@ pub struct TrustRegistryStub {
     profile: Arc<ATMProfile>,
     gateway_did: Arc<Mutex<Option<String>>>,
     answered: Arc<AtomicUsize>,
-    reader: JoinHandle<()>,
+    reader: std::sync::Mutex<Option<JoinHandle<()>>>,
 }
 
 impl std::fmt::Debug for TrustRegistryStub {
@@ -139,7 +139,7 @@ impl TrustRegistryStub {
             profile,
             gateway_did,
             answered,
-            reader,
+            reader: std::sync::Mutex::new(Some(reader)),
         })
     }
 
@@ -151,6 +151,22 @@ impl TrustRegistryStub {
     pub fn answered(&self) -> usize {
         self.answered
             .load(Ordering::SeqCst)
+    }
+
+    /// Stop collecting messages from the mediator and close the stand-in's
+    /// websocket, so what the gateway sends it stays queued at the mediator.
+    pub async fn stop_collecting(&self) {
+        if let Some(reader) = self
+            .reader
+            .lock()
+            .ok()
+            .and_then(|mut reader| reader.take())
+        {
+            reader.abort();
+        }
+        self.atm
+            .graceful_shutdown()
+            .await;
     }
 
     /// Send the connected gateway a problem report with `code` on a thread none
@@ -180,7 +196,14 @@ impl TrustRegistryStub {
 
 impl Drop for TrustRegistryStub {
     fn drop(&mut self) {
-        self.reader.abort();
+        if let Some(reader) = self
+            .reader
+            .get_mut()
+            .ok()
+            .and_then(Option::take)
+        {
+            reader.abort();
+        }
         let atm = Arc::clone(&self.atm);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move { atm.graceful_shutdown().await });

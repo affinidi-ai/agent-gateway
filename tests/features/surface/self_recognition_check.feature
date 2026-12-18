@@ -31,6 +31,7 @@ Feature: Self recognition check on a Transit Point
     Given transit point "tp1" has a managed-agent Trust Check for trust registry "alpha-registry"
     And transit point "tp1" has a policy that denies unless every managed-agent Trust Check succeeded, with no deny reason
     And transit point "tp1" presents the surface's managed agent identity on its outbound calls
+    And trust registry "alpha-registry" is stored but cannot be reached
     When managed agent "bravo" sends an A2A message/send request with the agent-identity extension through Transit Point "tp1"
     Then the response status is 403
     And the response body contains "Request blocked by surface policy: trust registry could not be reached (TRUST_REGISTRY_UNREACHABLE)"

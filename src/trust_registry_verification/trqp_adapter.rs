@@ -173,13 +173,12 @@ fn map_authorization_outcome(
 
 fn map_error(err: TrustRegistryError) -> TrqpClientError {
     match err {
-        TrustRegistryError::NotFound(msg)
-        | TrustRegistryError::NoConnection(msg)
+        TrustRegistryError::NotFound(msg) => TrqpClientError::UnknownRegistry(msg),
+        TrustRegistryError::NoConnection(msg)
         | TrustRegistryError::StaleConnection(msg)
         | TrustRegistryError::ConnectionError(msg) => TrqpClientError::Unreachable(msg),
-        TrustRegistryError::SendError(msg)
-        | TrustRegistryError::Timeout(msg)
-        | TrustRegistryError::Unsupported(msg) => TrqpClientError::QueryFailed(msg),
+        TrustRegistryError::SendError(msg) | TrustRegistryError::Timeout(msg) => TrqpClientError::QueryFailed(msg),
+        TrustRegistryError::Unsupported(msg) => TrqpClientError::UnsupportedQuery(msg),
         TrustRegistryError::ParseError(msg) => TrqpClientError::ParseError(msg),
         TrustRegistryError::ProblemReport(code, message) => TrqpClientError::ProblemReport { code, message },
         TrustRegistryError::MediatorRefusal(code, message) => TrqpClientError::MediatorRefusal { code, message },
@@ -192,7 +191,6 @@ mod tests {
 
     #[test]
     fn map_error_partitions_connection_failures_as_unreachable() {
-        assert!(matches!(map_error(TrustRegistryError::NotFound("x".into())), TrqpClientError::Unreachable(_)));
         assert!(matches!(map_error(TrustRegistryError::NoConnection("x".into())), TrqpClientError::Unreachable(_)));
         assert!(matches!(map_error(TrustRegistryError::StaleConnection("x".into())), TrqpClientError::Unreachable(_)));
         assert!(matches!(map_error(TrustRegistryError::ConnectionError("x".into())), TrqpClientError::Unreachable(_)));
@@ -202,7 +200,12 @@ mod tests {
     fn map_error_partitions_transport_failures_as_query_failed() {
         assert!(matches!(map_error(TrustRegistryError::SendError("x".into())), TrqpClientError::QueryFailed(_)));
         assert!(matches!(map_error(TrustRegistryError::Timeout("x".into())), TrqpClientError::QueryFailed(_)));
-        assert!(matches!(map_error(TrustRegistryError::Unsupported("x".into())), TrqpClientError::QueryFailed(_)));
+    }
+
+    #[test]
+    fn map_error_keeps_a_registry_that_was_never_queried_apart() {
+        assert!(matches!(map_error(TrustRegistryError::NotFound("x".into())), TrqpClientError::UnknownRegistry(_)));
+        assert!(matches!(map_error(TrustRegistryError::Unsupported("x".into())), TrqpClientError::UnsupportedQuery(_)));
     }
 
     #[test]

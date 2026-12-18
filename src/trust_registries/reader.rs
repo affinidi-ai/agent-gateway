@@ -409,6 +409,14 @@ fn is_warning(code: &str) -> bool {
     code.starts_with("w.")
 }
 
+/// The mediator's descriptor for a message it refused under one of its limits,
+/// such as `e.p.limits.rate`.
+const LIMITS: &str = "limits";
+
+/// The mediator's descriptor for a message it refused because a queue is full:
+/// `e.p.limits.queue`, or that with `.peer`, `.sender` or `.recipient`.
+const LIMITS_QUEUE: &str = "limits.queue";
+
 /// The mediator's descriptor for a message it dropped after its forwarding retries ran out.
 const FORWARDING_ABANDONED: &str = "me.res.forwarding.abandoned";
 
@@ -477,9 +485,9 @@ fn mediator_limit(
     refusal: Option<&TrustTaskRefusal>,
 ) -> Option<MediatorLimit> {
     let (code, _) = refusal_reason(message, refusal);
-    if code.contains(".limits.queue") || has_descriptor(&code, FORWARDING_QUEUE_LIMIT) {
+    if has_descriptor(&code, LIMITS_QUEUE) || has_descriptor(&code, FORWARDING_QUEUE_LIMIT) {
         Some(MediatorLimit::QueueFull)
-    } else if code.contains(".limits.") {
+    } else if has_descriptor(&code, LIMITS) {
         Some(MediatorLimit::RateLimited)
     } else if has_descriptor(&code, FORWARDING_ABANDONED) {
         Some(MediatorLimit::ForwardAbandoned)
@@ -1387,6 +1395,18 @@ mod tests {
         assert_eq!(counted("queue_full"), 1);
         assert_eq!(counted("rate_limited"), 1);
         assert_eq!(counted("forward_abandoned"), 1);
+    }
+
+    #[test]
+    fn a_limit_is_read_only_where_the_mediator_names_its_limits() {
+        let limit = |code: &str| mediator_limit(&problem_report_coded(code, "did:example:mediator"), None);
+
+        assert_eq!(limit("e.p.limits.queue.sender"), Some(MediatorLimit::QueueFull));
+        assert_eq!(limit("e.p.limits.queue"), Some(MediatorLimit::QueueFull));
+        assert_eq!(limit("e.p.limits.rate"), Some(MediatorLimit::RateLimited));
+        assert_eq!(limit("e.p.me.limits.queue.peer"), None);
+        assert_eq!(limit("e.p.api.limits.listed"), None);
+        assert_eq!(limit("e.p.limitsx.queue"), None);
     }
 
     const MEDIATOR_SIDE_CODES: [(&str, &str); 3] = [

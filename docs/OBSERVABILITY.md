@@ -258,7 +258,7 @@ that trust checks fail because of the mediator rather than the registry's answer
 | `storage_full` | The mediator refuses a message because its storage is full (`me.res.storage.full`); its operator must free storage |
 | `did_resolve` | The mediator could not resolve a DID, such as a forward's next hop (`did.resolve`) |
 | `retryable` | A Trust Tasks refusal marked `retryable` |
-| `forward_timeout` | A query could not be handed to the mediator before its deadline or its Trust Check's own timeout, as when the mediator slows a websocket that sends over its rate |
+| `forward_timeout` | A query could not be handed to the mediator before its deadline or its Trust Check's own timeout, as when the mediator slows a websocket that sends over its rate. A query abandoned earlier, as when its caller hangs up or the gateway shuts down, is not counted |
 
 A Connected registry also stays Connected through `storage_full` and `did_resolve`, since
 reconnecting changes neither, and so do a registry approved before and one being retried after a

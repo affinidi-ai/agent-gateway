@@ -725,6 +725,64 @@ fn caller_has_did(
     world.caller_did = Some(caller_did);
 }
 
+/// Stores a trust registry the gateway cannot connect to and points the surface's
+/// Trust Checks naming `name` at it, so they reach the gateway's connection code
+/// and get no answer.
+#[given(expr = "trust registry {string} is stored but cannot be reached")]
+async fn trust_registry_is_stored_but_cannot_be_reached(
+    world: &mut SurfaceWorld,
+    name: String,
+) {
+    let trust_registry_id = create_unconnected_trust_registry(world).await;
+    let surface_id = world
+        .surface_under_test_id
+        .clone()
+        .unwrap_or_else(|| crate::bdd_support::config::single_surface_fixture::SEEDED_SURFACE_ID.to_string());
+    let client = world
+        .admin_client
+        .as_ref()
+        .expect("admin session");
+    let path = format!("/v1/surfaces/{surface_id}");
+    let mut surface: serde_json::Value = client
+        .send_json::<(), _>(reqwest::Method::GET, &path, None)
+        .await
+        .expect("read surface");
+    assert!(
+        rename_trust_registry(&mut surface, &name, &trust_registry_id),
+        "the surface has no Trust Check for trust registry {name:?}"
+    );
+    surface["trust_check_split"] = serde_json::json!(true);
+    let _: serde_json::Value = client
+        .send_json(reqwest::Method::PUT, &path, Some(&surface))
+        .await
+        .expect("point the surface's Trust Checks at the stored trust registry");
+}
+
+fn rename_trust_registry(
+    value: &mut serde_json::Value,
+    from: &str,
+    to: &str,
+) -> bool {
+    match value {
+        serde_json::Value::Object(fields) => {
+            let mut renamed = false;
+            for (key, field) in fields.iter_mut() {
+                if key == "trust_registry_id" && field == from {
+                    *field = serde_json::json!(to);
+                    renamed = true;
+                } else {
+                    renamed |= rename_trust_registry(field, from, to);
+                }
+            }
+            renamed
+        }
+        serde_json::Value::Array(items) => items
+            .iter_mut()
+            .fold(false, |renamed, item| rename_trust_registry(item, from, to) | renamed),
+        _ => false,
+    }
+}
+
 #[given(
     expr = "the surface has a caller-leg Trust Check for trust registry {string} of type {string} with entity template {string}"
 )]
