@@ -94,6 +94,15 @@ Feature: Sign-in integration events
     And the integration receives a "user.login_failed" event with login method "saml" and failure reason "saml_rejected"
     And the integration receives no other sign-in event besides the first user's
 
+  Scenario: A signed SAML response sent again around the request of another sign-in is refused
+    Given human users sign in with SAML
+    When "alpha" signs in with SAML and that signed response is sent again around the request of another sign-in
+    Then the response status is 401
+    And the gateway issues no session cookie
+    And the integration receives a "user.login" event with login method "saml" for user "alpha"
+    And the integration receives a "user.login_failed" event with login method "saml" and failure reason "saml_rejected"
+    And the integration receives no other sign-in event besides the first user's
+
   Scenario: A SAML response that carries no signing certificate signs in
     Given human users sign in with SAML
     And "alpha" has signed in with SAML as the first user and that event was received
