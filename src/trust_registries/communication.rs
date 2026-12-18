@@ -650,9 +650,15 @@ impl TrustRegistryError {
         )
     }
 
-    /// True only for a Trust Task refused because the gateway may not do what it asked.
+    /// True only for a Trust Task refused because the gateway may not do what
+    /// it asked. A refusal the mediator sent counts too, since the mediator
+    /// relays the registry's verdict under that code when it translates the
+    /// registry's answer.
     pub fn is_permission_denied(&self) -> bool {
-        matches!(self, Self::ProblemReport(code, _) if code == PERMISSION_DENIED)
+        matches!(
+            self,
+            Self::ProblemReport(code, _) | Self::MediatorRefusal(code, _) if code == PERMISSION_DENIED
+        )
     }
 }
 
@@ -893,6 +899,7 @@ struct Retry {
 }
 
 /// The live client a request can use, or the build it waits for.
+#[derive(Clone)]
 enum Pending {
     Ready(TrustRegistryConnection),
     Building(watch::Receiver<Option<BuildOutcome>>),
@@ -1268,14 +1275,19 @@ impl TrustRegistryListenerManager {
                     RecoveryStart::Gone => continue,
                 }
             }
-            let outcome = match self
+            let pending = match self
                 .request_build(BuildKey::Stored(tr.id.clone()), BuildPlan::Stored { allow_failed: false }, None)
                 .await
             {
-                Ok(pending) => Self::await_build(pending, Some(Instant::now() + RECONNECT_TIMEOUT)).await,
-                Err(e) => Err(e),
+                Ok(pending) => pending,
+                Err(e) => {
+                    warn!("Trust registry: reconnect failed for '{}': {}", tr.id, e);
+                    self.mark_temporarily_failed(&tr.id)
+                        .await;
+                    continue;
+                }
             };
-            match outcome {
+            match Self::await_build(pending.clone(), Some(Instant::now() + RECONNECT_TIMEOUT)).await {
                 Ok(_) => {
                     info!("🔗 Trust registry: reconnected to '{}'", tr.id);
                     reconnected += 1;
@@ -1285,7 +1297,7 @@ impl TrustRegistryListenerManager {
                 }
                 Err(e) => {
                     warn!("Trust registry: reconnect failed for '{}': {}", tr.id, e);
-                    self.mark_temporarily_failed(&tr.id)
+                    self.mark_temporarily_failed_once_built(&tr.id, pending)
                         .await;
                 }
             }
@@ -3392,6 +3404,38 @@ impl TrustRegistryListenerManager {
                 trust_registry_id
             );
         }
+    }
+
+    /// After a reconnect to `trust_registry_id` failed: once its build
+    /// `pending` has failed, and so scheduled its retry, the registry is
+    /// marked Failed for a temporary reason, also when the reconnect stopped
+    /// waiting before the build ended.
+    async fn mark_temporarily_failed_once_built(
+        &self,
+        trust_registry_id: &str,
+        pending: Pending,
+    ) {
+        if let Pending::Building(outcome) = &pending
+            && outcome.borrow().is_none()
+        {
+            let Some(manager) = self.self_ref.upgrade() else {
+                return;
+            };
+            let id = trust_registry_id.to_string();
+            tokio::spawn(async move {
+                if Self::await_build(pending, None)
+                    .await
+                    .is_err()
+                {
+                    manager
+                        .mark_temporarily_failed(&id)
+                        .await;
+                }
+            });
+            return;
+        }
+        self.mark_temporarily_failed(trust_registry_id)
+            .await;
     }
 
     /// Before a background retry: a registry Failed for a temporary reason
@@ -6107,6 +6151,44 @@ mod tests {
             .await;
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_restart_that_stops_waiting_marks_a_connected_registry_failed_once_its_build_fails() {
+        let (mgr, store, _dir) = owned_manager(600).await;
+        let registry = stored_with_identity(&store, TrustRegistryConnectionStatus::Connected).await;
+        let gate = Arc::new(tokio::sync::Notify::new());
+        super::super::test_builds::install(
+            &registry.id,
+            vec![super::super::test_builds::Outcome::HoldThenFail(gate.clone(), "mediator unreachable".to_string())],
+        );
+
+        let reconnected = mgr
+            .reconnect_all_from_store()
+            .await;
+        assert_eq!(reconnected, 0);
+        assert_eq!(
+            record_of(&store, &registry.id)
+                .await
+                .connection_status,
+            TrustRegistryConnectionStatus::Connected,
+            "the build is still running"
+        );
+
+        gate.notify_one();
+
+        assert!(
+            eventually_status(&store, &registry.id, TrustRegistryConnectionStatus::Failed).await,
+            "the failed build marks the registry Failed"
+        );
+        assert_eq!(
+            record_of(&store, &registry.id)
+                .await
+                .failure_kind,
+            Some(super::super::types::FailureKind::Temporary)
+        );
+        mgr.delete_registry(&registry.id)
+            .await;
+    }
+
     #[tokio::test]
     async fn a_restart_leaves_a_rejected_registry_for_a_manual_reconnect() {
         let (mgr, store, _dir) = owned_manager(600).await;
@@ -7960,6 +8042,22 @@ mod tests {
         ] {
             assert!(admin_access_from::<()>(Err(error.clone())).is_err(), "{error:?} says nothing about the list");
         }
+    }
+
+    #[test]
+    fn an_access_check_reads_a_permission_denied_the_mediator_relayed_as_not_listed() {
+        assert!(matches!(
+            admin_access_from::<()>(Err(TrustRegistryError::MediatorRefusal(PERMISSION_DENIED.into(), "no".into()))),
+            Ok(false)
+        ));
+        assert!(
+            admin_access_from::<()>(Err(TrustRegistryError::MediatorRefusal(
+                "e.p.me.res.forwarding.refused".into(),
+                String::new()
+            )))
+            .is_err(),
+            "a refusal of the mediator's own says nothing about the list"
+        );
     }
 
     fn listed_page(

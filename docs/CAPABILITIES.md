@@ -432,7 +432,7 @@ leaves the registry to the Active node, does not.
 `POST /v1/trust-registries/{id}/check-access` (`trust_registries.edit`) asks the registry, over
 that registry's own connection, for one record under the admin DID, signed by it, and stores the
 answer: Connected when the registry answers, Awaiting approval when it refuses with
-`permissionDenied`. Connected therefore means the registry lists the admin DID. A check without
+`permissionDenied`, also when its mediator relays that refusal. Connected therefore means the registry lists the admin DID. A check without
 a verdict keeps the stored status and answers `409` when the connection is Failed or signs as
 another DID, so it must be reconnected first; `502` naming the code when the registry refused for
 another reason; `504` when it did not answer; and `502` when it could not be reached. The

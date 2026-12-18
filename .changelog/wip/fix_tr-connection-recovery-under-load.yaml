@@ -79,7 +79,9 @@ changes:
         trust registry's mediator looked like one from the registry. The `trust check: error` log
         line now carries `failure_layer` (`gateway`, `mediator` or `trust_registry`), the detail
         of a mediator's refusal says the mediator refused, and an access check the mediator
-        refuses names the mediator. Error codes seen by policies are unchanged.
+        refuses names the mediator, except a `permissionDenied` the mediator relays from the
+        registry, which still records the registry as Awaiting approval. Error codes seen by
+        policies are unchanged.
     - timestamp: '2026-12-08T13:00:00Z'
       title: Tell a refused caller when a trust registry could not be reached
       description: >-
