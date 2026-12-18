@@ -136,6 +136,9 @@ jobs:
       - name: Test the stale build artifact prune behind make clean-stale
         run: bash scripts/local/test-clean-stale.sh
 
+      - name: Test make install-deps, install-python-deps, install-git-hooks and lint-changelog
+        run: bash scripts/local/test-setup-targets.sh
+
   gherkin:
     name: BDD Gherkin lint
     runs-on: ubuntu-latest
@@ -164,7 +167,7 @@ jobs:
           python-version: '3.x'
 
       - name: Install validator dependencies
-        run: python3 -m pip install PyYAML==6.0.2
+        run: python3 -m pip install --require-hashes -r .github/scripts/requirements.txt
 
       - name: Test changelog fragment validation
         run: python3 -m unittest discover -s .github/scripts -p 'test_*.py'
