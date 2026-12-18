@@ -422,10 +422,6 @@ fn stage_failure(
     synthesize_failure(elem, code, message)
 }
 
-/// Build a stage-failure result for one element using the **resolved**
-/// query values. Used by the executor's post-dispatch error arms so the
-/// evaluated `authority_id`/`entity_id`/`action`/`resource` still reach
-/// OPA even on a transport / registry / timeout failure.
 /// `result` was refused by its trust registry's mediator.
 fn mediator_refused(mut result: TrustCheckResult) -> TrustCheckResult {
     if let Some(error) = result.error.as_mut() {
@@ -442,6 +438,10 @@ fn not_queried(mut result: TrustCheckResult) -> TrustCheckResult {
     result
 }
 
+/// Build a stage-failure result for one element using the **resolved**
+/// query values. Used by the executor's post-dispatch error arms so the
+/// evaluated `authority_id`/`entity_id`/`action`/`resource` still reach
+/// OPA even on a transport / registry / timeout failure.
 fn resolved_failure(
     elem: &TrustCheckElement,
     resolved: &TrqpQueryParams,

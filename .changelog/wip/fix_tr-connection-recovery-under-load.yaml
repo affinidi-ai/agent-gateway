@@ -64,7 +64,8 @@ changes:
         return from Standby picks the retries up again, and a retry that falls due on a Standby
         node or cannot start leaves the registry Failed rather than Connecting, and one that cannot
         show the registry Connecting, as on a storage error, waits for the next attempt instead of
-        failing the registry as a rejection. Queries meanwhile
+        failing the registry as a rejection. A retry of a registry no longer stored, as one
+        removed from storage by hand or deleted on another node, ends. Queries meanwhile
         say the registry is retrying automatically and when the next attempt is. A registry still waiting for its setup to be approved is retried
         too but stays Connecting until the registry approves it. A registry rejected by the
         registry or its mediator still needs a reconnect. A registry a busy mediator left Failed before this release has no recorded

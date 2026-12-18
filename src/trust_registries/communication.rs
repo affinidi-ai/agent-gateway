@@ -299,6 +299,17 @@ struct PendingQuery {
     in_flight: Option<InFlight>,
 }
 
+/// Whether a background retry's attempt builds: see
+/// [`TrustRegistryListenerManager::begin_recovery_attempt`].
+#[derive(Debug, PartialEq, Eq)]
+enum RecoveryStart {
+    Build,
+    /// The store failed; another attempt follows on the backoff.
+    RetryLater,
+    /// The store no longer holds the registry; its retry ends.
+    Gone,
+}
+
 tokio::task_local! {
     /// When the Trust Check running a query gives up on it, set by the Trust
     /// Check executor around its own timeout. A query dropped from then on was
@@ -1239,15 +1250,23 @@ impl TrustRegistryListenerManager {
                 continue;
             }
 
-            if temporarily_failed
-                && !self
+            if temporarily_failed {
+                match self
                     .begin_recovery_attempt(&tr.id)
                     .await
-            {
-                warn!("Trust registry: '{}' could not be shown Connecting; retrying it in the background", tr.id);
-                self.schedule_retry(&tr.id)
-                    .await;
-                continue;
+                {
+                    RecoveryStart::Build => {}
+                    RecoveryStart::RetryLater => {
+                        warn!(
+                            "Trust registry: '{}' could not be shown Connecting; retrying it in the background",
+                            tr.id
+                        );
+                        self.schedule_retry(&tr.id)
+                            .await;
+                        continue;
+                    }
+                    RecoveryStart::Gone => continue,
+                }
             }
             let outcome = match self
                 .request_build(BuildKey::Stored(tr.id.clone()), BuildPlan::Stored { allow_failed: false }, None)
@@ -2889,16 +2908,26 @@ impl TrustRegistryListenerManager {
                     .await;
                 return;
             }
-            if !manager
+            match manager
                 .begin_recovery_attempt(&id)
                 .await
             {
-                warn!(
-                    "Trust registry: '{}' could not be shown Connecting for its background retry; retrying later",
-                    id
-                );
-                manager.retry_later(id).await;
-                return;
+                RecoveryStart::Build => {}
+                RecoveryStart::RetryLater => {
+                    warn!(
+                        "Trust registry: '{}' could not be shown Connecting for its background retry; retrying later",
+                        id
+                    );
+                    manager.retry_later(id).await;
+                    return;
+                }
+                RecoveryStart::Gone => {
+                    debug!("Trust registry: '{}' is no longer stored, ending its retry", id);
+                    manager
+                        .end_retry(&id, failures)
+                        .await;
+                    return;
+                }
             }
             if let Err(e) = manager
                 .request_build(key, BuildPlan::Stored { allow_failed: false }, stale.as_ref())
@@ -3366,22 +3395,41 @@ impl TrustRegistryListenerManager {
     }
 
     /// Before a background retry: a registry Failed for a temporary reason
-    /// shows Connecting while the attempt runs. Whether the attempt may build:
-    /// not when the record could not be read or written and still shows Failed
-    /// for a temporary reason, since a build refuses a Failed record as a
-    /// rejection.
+    /// shows Connecting while the attempt runs. The attempt builds unless the
+    /// record could not be read or written and still shows Failed for a
+    /// temporary reason, since a build refuses a Failed record as a rejection,
+    /// or the store no longer holds the record.
     async fn begin_recovery_attempt(
         &self,
         trust_registry_id: &str,
-    ) -> bool {
-        self.change_status(trust_registry_id, |record| {
-            record.begin_recovery_attempt();
-        })
-        .await
-        .is_some_and(|record| {
-            !(record.connection_status == TrustRegistryConnectionStatus::Failed
-                && record.failure_kind == Some(super::types::FailureKind::Temporary))
-        })
+    ) -> RecoveryStart {
+        match self
+            .change_status(trust_registry_id, |record| {
+                record.begin_recovery_attempt();
+            })
+            .await
+        {
+            Some(record)
+                if record.connection_status == TrustRegistryConnectionStatus::Failed
+                    && record.failure_kind == Some(super::types::FailureKind::Temporary) =>
+            {
+                RecoveryStart::RetryLater
+            }
+            Some(_) => RecoveryStart::Build,
+            None => match self.store().await {
+                Some(store)
+                    if !matches!(
+                        store
+                            .get(trust_registry_id)
+                            .await,
+                        Ok(None)
+                    ) =>
+                {
+                    RecoveryStart::RetryLater
+                }
+                _ => RecoveryStart::Gone,
+            },
+        }
     }
 
     /// After a background retry's build could not start: a registry that shows
@@ -5873,27 +5921,36 @@ mod tests {
         mgr.set_store(flaky.clone())
             .await;
 
-        assert!(
+        assert_eq!(
             mgr.begin_recovery_attempt(&recovering.id)
                 .await,
+            RecoveryStart::Build,
             "shown Connecting"
         );
-        assert!(
+        assert_eq!(
             mgr.begin_recovery_attempt(&connected.id)
                 .await,
+            RecoveryStart::Build,
             "nothing to show"
         );
-        assert!(
+        assert_eq!(
             mgr.begin_recovery_attempt(&rejected.id)
                 .await,
+            RecoveryStart::Build,
             "a rejection is left to its build, which ends the retry"
+        );
+        assert_eq!(
+            mgr.begin_recovery_attempt("never-stored")
+                .await,
+            RecoveryStart::Gone
         );
         flaky
             .unreadable
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        assert!(
-            !mgr.begin_recovery_attempt(&unreadable.id)
+        assert_eq!(
+            mgr.begin_recovery_attempt(&unreadable.id)
                 .await,
+            RecoveryStart::RetryLater,
             "the record could not be read"
         );
         assert_eq!(
@@ -5902,6 +5959,30 @@ mod tests {
                 .connection_status,
             TrustRegistryConnectionStatus::Failed
         );
+    }
+
+    #[tokio::test]
+    async fn a_retry_of_a_registry_removed_outside_the_api_ends() {
+        let (mgr, store, _dir) = owned_manager(1).await;
+        let registry = temporarily_failed(&store).await;
+        super::super::test_builds::install(&registry.id, vec![super::super::test_builds::Outcome::Connect]);
+        mgr.schedule_retry(&registry.id)
+            .await;
+        store
+            .delete(&registry.id)
+            .await
+            .expect("the record is removed on disk");
+
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+
+        assert!(
+            !mgr.retries
+                .lock()
+                .await
+                .contains_key(&registry.id),
+            "no further attempt is scheduled"
+        );
+        assert_eq!(super::super::test_builds::calls(&registry.id), 0);
     }
 
     #[tokio::test]

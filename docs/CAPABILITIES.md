@@ -363,7 +363,9 @@ or for an admin DID registry an access check, makes it Connected. A restart, or 
 Standby to Active, tries such a registry again at once and goes on retrying it; a retry that
 falls due on a Standby node, or cannot start, leaves it Failed. An attempt that cannot show the
 registry Connecting, as when its record cannot be read or written, builds nothing and is tried
-again at the next backoff, so a passing storage error never turns the failure into a rejection. A Connected registry that the
+again at the next backoff, so a passing storage error never turns the failure into a rejection. A
+retry of a registry no longer stored, as one removed from storage by hand or deleted on another
+node, ends. A Connected registry that the
 restart or the return from Standby cannot reconnect is marked Failed for a temporary reason and
 retried the same way, rather than shown Connected while it is unreachable. A failed first build
 for a query, or a failed manual reconnect, leaves the status as it was: no connection was found
