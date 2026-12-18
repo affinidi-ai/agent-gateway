@@ -909,10 +909,21 @@ async fn dynamodb_expiry(
     namespace: Namespace,
     key: &[u8; 32],
 ) -> Result<Option<u64>, SingleUseError> {
-    use crate::storage::dynamodb_generic_repository::{PK, SK};
+    dynamodb_record_expiry(client, table, namespace.record_type(), key).await
+}
+
+/// The expiry of the record of `key` under `record_type` in `table`, read
+/// consistently: `None` when there is none.
+pub(crate) async fn dynamodb_record_expiry(
+    client: &aws_sdk_dynamodb::Client,
+    table: &str,
+    record_type: &str,
+    key: &[u8; 32],
+) -> Result<Option<u64>, SingleUseError> {
+    use crate::storage::dynamodb_generic_repository::{PK, SK, object_key};
     use aws_sdk_dynamodb::types::AttributeValue;
 
-    let (partition, sort) = dynamodb_key(namespace, key);
+    let (partition, sort) = object_key(record_type, &hex::encode(key));
     let output = tokio::time::timeout(
         DYNAMODB_TIMEOUT,
         client
