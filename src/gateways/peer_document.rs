@@ -325,7 +325,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn after_a_post_quantum_message_refreshes_a_classical_document_the_next_pack_is_hybrid() {
+    async fn replacing_a_cached_classical_document_in_a_client_makes_its_next_pack_hybrid() {
         use crate::gateways::peer_envelope::test_identities::{envelope_alg, identity, introduce, message};
         use affinidi_messaging_didcomm::jwe::envelope::{ALG_AUTHCRYPT, ALG_AUTHCRYPT_PQ_1024};
 

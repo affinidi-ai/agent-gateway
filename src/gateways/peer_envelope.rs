@@ -541,8 +541,7 @@ async fn alert(
     }
 }
 
-/// Two offline DIDComm clients with ML-KEM identities, for tests that pack and unpack real
-/// envelopes.
+/// Offline DIDComm identities with ML-KEM keys, for tests that pack and unpack real envelopes.
 #[cfg(test)]
 pub(crate) mod test_identities {
     use affinidi_did_common::Document;
@@ -551,8 +550,8 @@ pub(crate) mod test_identities {
     use serde_json::{Value, json};
 
     use crate::comm::didcomm::client::DIDCommClient;
-    use crate::identity::didwebvh::create::extract_public_jwk;
     use crate::identity::key_agreement::{KeyAgreementAlgorithm, add_ml_kem_keys};
+    use crate::trust_registries::did_manager::build_did_web_document;
 
     /// A `did:web` identity that holds ML-KEM keys. `classical` is its document before it
     /// published them, `post_quantum` after.
@@ -567,28 +566,8 @@ pub(crate) mod test_identities {
         let did = format!("did:web:{host}");
         let ed25519 = Secret::generate_ed25519(Some(&format!("{did}#key-1")), None);
         let x25519 = Secret::generate_x25519(Some(&format!("{did}#key-2")), None).unwrap();
-        let classical = json!({
-            "@context": ["https://www.w3.org/ns/did/v1"],
-            "id": did,
-            "verificationMethod": [
-                {
-                    "id": format!("{did}#key-1"), "type": "JsonWebKey2020", "controller": did,
-                    "publicKeyJwk": extract_public_jwk(&ed25519).unwrap()
-                },
-                {
-                    "id": format!("{did}#key-2"), "type": "JsonWebKey2020", "controller": did,
-                    "publicKeyJwk": extract_public_jwk(&x25519).unwrap()
-                }
-            ],
-            "authentication": [format!("{did}#key-1")],
-            "assertionMethod": [format!("{did}#key-1")],
-            "keyAgreement": [format!("{did}#key-2")],
-            "service": [{
-                "id": format!("{did}#service"),
-                "type": ["DIDCommMessaging"],
-                "serviceEndpoint": [{ "uri": "did:web:mediator.example.com", "accept": ["didcomm/v2"], "routingKeys": [] }]
-            }]
-        });
+        let classical =
+            build_did_web_document(&did, &[ed25519.clone(), x25519.clone()], "did:web:mediator.example.com").unwrap();
         let mut post_quantum = classical.clone();
         let ml_kem = add_ml_kem_keys(&mut post_quantum, &did, 3, KeyAgreementAlgorithm::Mlkem1024).unwrap();
         let mut secrets = vec![ed25519, x25519];
@@ -1117,6 +1096,20 @@ mod tests {
         (store, tmp)
     }
 
+    #[cfg(unix)]
+    fn make_read_only(dir: &std::path::Path) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let probe = dir.join("probe");
+        if std::fs::write(&probe, b"").is_ok() {
+            std::fs::remove_file(&probe).unwrap();
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            return false;
+        }
+        true
+    }
+
     #[tokio::test]
     async fn a_real_post_quantum_authcrypt_message_is_recorded_for_its_sender_and_recipient() {
         let (alice, bob) = (identity("alice.pq-tests.example").await, identity("bob.pq-tests.example").await);
@@ -1254,6 +1247,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_classical_authcrypt_message_in_a_post_quantum_anoncrypt_wrapper_is_a_downgrade() {
+        use affinidi_did_common::DocumentExt;
+        use affinidi_did_common::key_negotiation::{
+            DEFAULT_CURVE_PREFERENCE, recipient_ml_kem_key, select_anoncrypt_key,
+        };
+        use affinidi_messaging_didcomm::jwe::encrypt::{PqRecipient, anoncrypt_pq_for};
+
+        let (alice, bob) = (identity("alice.pq-tests.example").await, identity("bob.pq-tests.example").await);
+        introduce(&[&alice, &bob]).await;
+        let (store, _tmp) = refusing_store(true).await;
+        let admitted = |sender: &str| sender == alice.did;
+        let (_, post_quantum) = send(&alice, &bob).await;
+        assert!(!check_inbound_in(Some(&store), "test", &post_quantum, Some(&bob.did), admitted).await);
+
+        alice
+            .client
+            .cache_did_document(&bob.did, bob.classical.clone())
+            .await
+            .unwrap();
+        let inner = alice
+            .client
+            .pack_for(&message(&alice, &bob), &bob.did, &alice.did)
+            .await
+            .unwrap();
+        assert_eq!(envelope_alg(&inner), affinidi_messaging_didcomm::jwe::envelope::ALG_AUTHCRYPT);
+        let bob_document = document(&bob.post_quantum);
+        let kids = bob_document.find_key_agreement(None);
+        let (kid, public) = select_anoncrypt_key(&bob_document, &kids, &DEFAULT_CURVE_PREFERENCE).unwrap();
+        let (pq_kid, pq_public) = recipient_ml_kem_key(&bob_document, &kids).unwrap();
+        let wrapped = anoncrypt_pq_for(
+            inner.as_bytes(),
+            &[PqRecipient {
+                kid,
+                public: &public,
+                pq_kid,
+                pq_public: &pq_public,
+            }],
+        )
+        .unwrap();
+
+        let (_, metadata) = bob
+            .client
+            .atm()
+            .unpack(&wrapped)
+            .await
+            .unwrap();
+
+        assert!(metadata.authenticated && !metadata.post_quantum, "a classical inner layer makes it classical");
+        assert!(check_inbound_in(Some(&store), "test", &metadata, Some(&bob.did), admitted).await);
+        let record = store
+            .get(&alice.did, &bob.did)
+            .unwrap();
+        assert_eq!((record.last_envelope, record.downgrades), (Envelope::Classical, 1));
+    }
+
+    #[tokio::test]
     async fn a_downgrade_is_recorded_and_delivered_while_refusal_is_off() {
         let (store, _tmp) = refusing_store(false).await;
         let check = |post_quantum: bool| {
@@ -1311,7 +1360,9 @@ mod tests {
         };
         let newcomer = "did:web:newcomer.example.com";
         assert!(!check(PEER, true).await);
-        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        if !make_read_only(tmp.path()) {
+            return;
+        }
 
         let classical = check(PEER, false).await;
         let classical_again = check(PEER, false).await;
@@ -1325,27 +1376,34 @@ mod tests {
         assert!(!post_quantum, "a post-quantum message is admitted");
         assert!(!new_post_quantum, "a new peer's post-quantum message is admitted");
         assert!(!new_classical, "a classical peer that was never recorded is admitted");
-        assert_eq!(
-            store
-                .get(PEER, US)
-                .unwrap()
-                .last_envelope,
-            Envelope::PostQuantum
-        );
+        let record = store.get(PEER, US).unwrap();
+        assert_eq!((record.last_envelope, record.downgrades), (Envelope::PostQuantum, 0), "no failed save is recorded");
     }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn a_store_that_cannot_write_delivers_every_message_while_refusal_is_off() {
-        use std::os::unix::fs::PermissionsExt;
-
         let (store, tmp) = refusing_store(false).await;
-        assert!(!check_inbound_in(Some(&store), "test", &metadata(PEER, US, true), Some(US), |_| true).await);
-        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+        let check = |post_quantum: bool| {
+            let store = &store;
+            async move { check_inbound_in(Some(store), "test", &metadata(PEER, US, post_quantum), Some(US), |_| true).await }
+        };
+        assert!(!check(true).await);
+        if !make_read_only(tmp.path()) {
+            return;
+        }
 
-        let classical = check_inbound_in(Some(&store), "test", &metadata(PEER, US, false), Some(US), |_| true).await;
-        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let classical = check(false).await;
+        let classical_again = check(false).await;
+        let post_quantum = check(true).await;
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
 
-        assert!(!classical);
+        assert!(!classical && !classical_again, "classical messages are delivered");
+        assert!(!post_quantum, "a post-quantum message is delivered");
+        let record = store.get(PEER, US).unwrap();
+        assert_eq!((record.last_envelope, record.downgrades), (Envelope::PostQuantum, 0), "no failed save is recorded");
     }
 }

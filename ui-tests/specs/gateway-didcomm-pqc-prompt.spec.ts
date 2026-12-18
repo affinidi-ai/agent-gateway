@@ -101,6 +101,7 @@ test.describe("Gateways: make DIDComm with a remote gateway PQC safe", () => {
 
     await expect.poll(() => posts).toEqual([`POST ${ML_KEM_PATH}`]);
     await expect(page.getByText(/DIDComm keys updated/)).toBeVisible();
+    await expect(page.getByTestId(`gateways-row-${CLASSICAL}`)).toBeVisible();
     await expect(
       page.getByTestId(`gateway-didcomm-pqc-${CLASSICAL}`),
     ).toHaveCount(0);
