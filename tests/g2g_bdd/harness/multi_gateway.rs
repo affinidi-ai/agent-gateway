@@ -19,6 +19,7 @@ use url::Url;
 use crate::bdd_support::admin_client::{ExternalMediatorBlob, GatewayAdminClient, GatewayRecord, GatewayStatus};
 use crate::bdd_support::config;
 use crate::bdd_support::config::ReservedPort;
+use crate::bdd_support::config::fabric_gateway_writer::DidcommPlan;
 use crate::bdd_support::config::fabric_surface_fixture::SurfaceSpec;
 use crate::bdd_support::config::modern_consent::{
     ModernConsentFixture, oauth_endpoint_allowlist, write_modern_consent_config,
@@ -29,6 +30,7 @@ use crate::bdd_support::gateway_process::GatewayProcess;
 use crate::bdd_support::json_rpc::McpVersion;
 use crate::bdd_support::mock_server::{MockResponse, MockServer};
 use crate::bdd_support::temp::{TempDirGuard, create_project_temp_dir};
+use crate::harness::classical_peer::{ClassicalPeer, PeerBehaviour};
 
 use crate::bdd_support::mediator::{
     Mediator, MediatorCrossBridge, RemoteMediator, ScenarioDockerMediator, bridge_mediator_pairs,
@@ -42,6 +44,8 @@ const FABRIC_ROUTE_READY_TIMEOUT_ENV: &str = "G2G_BDD_FABRIC_ROUTE_READY_TIMEOUT
 const FABRIC_ROUTE_READY_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(5);
 const CHANNEL_RELOAD_SETTLE: Duration = Duration::from_millis(300);
 const READY_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long a classical peer waits for the pong to its ping.
+const CLASSICAL_PING_WAIT: Duration = Duration::from_secs(8);
 /// The `target_endpoint` of a Transit Point that reaches the managed agent
 /// behind surface `<id>` of the same gateway directly, until boot replaces it
 /// with that agent's URL.
@@ -118,6 +122,11 @@ impl GatewayNode {
             .with_context(|| format!("bootstrap test session on restarted gateway port {}", self.port))
     }
 
+    /// Stop the gateway process; its storage stays as it was.
+    pub fn stop(&mut self) {
+        self.gateway.stop();
+    }
+
     /// Stop the gateway, let `edit` change what it stored under its base
     /// directory, then start it again, so the new process reads the edit.
     pub async fn restart_after_storage_edit(
@@ -145,6 +154,8 @@ pub struct GatewayPlan {
     pub fabric_receive_only: Option<McpVersion>,
     /// Modern MCP consent for the gateway's surfaces with delegated credentials.
     pub modern_consent: Option<ModernConsentFixture>,
+    /// Set for the in-process mediator's scenarios, whose gateways have `did:webvh` Connection Points.
+    pub didcomm: Option<DidcommPlan>,
 }
 
 impl GatewayPlan {
@@ -179,6 +190,7 @@ pub struct FabricRouteReadyProbe {
 pub enum HarnessMediator {
     Docker(ScenarioDockerMediator),
     Remote(RemoteMediator),
+    InProcess(crate::bdd_support::inprocess_mediator::InProcessMediator),
 }
 
 impl HarnessMediator {
@@ -186,13 +198,14 @@ impl HarnessMediator {
         match self {
             Self::Docker(mediator) => mediator,
             Self::Remote(mediator) => mediator,
+            Self::InProcess(mediator) => mediator,
         }
     }
 
     pub fn as_docker(&self) -> Option<&ScenarioDockerMediator> {
         match self {
             Self::Docker(mediator) => Some(mediator),
-            Self::Remote(_) => None,
+            Self::Remote(_) | Self::InProcess(_) => None,
         }
     }
 }
@@ -219,6 +232,8 @@ pub struct MultiGatewayHarness {
     pub restart_while_paused: bool,
     /// gw_index -> the roles of the DIDs its pause waited for, in order.
     pub mediator_access_pauses: HashMap<usize, Vec<String>>,
+    /// Gateways stopped and replaced by a peer that sends the classical envelope, by index.
+    classical_peers: HashMap<usize, ClassicalPeer>,
     /// Held while this scenario's mediators use the shared tunnels; declared
     /// last so it is released only after the mediators are torn down.
     _tunnel_lock: Option<tokio::sync::OwnedMutexGuard<()>>,
@@ -239,9 +254,12 @@ impl MultiGatewayHarness {
     /// `None`/same-alias gateway; a distinct `Some(alias)` gets its own
     /// independent `ScenarioDockerMediator` (per-gateway mediator
     /// federation).
+    ///
+    /// `default_mediator`, when given, is the first mediator instead of one started here.
     pub async fn spawn(
         plans: Vec<GatewayPlan>,
         mediator_aliases: Vec<Option<String>>,
+        mut default_mediator: Option<HarnessMediator>,
     ) -> Result<Self> {
         if plans.is_empty() {
             bail!("MultiGatewayHarness::spawn requires at least one gateway plan");
@@ -299,6 +317,9 @@ impl MultiGatewayHarness {
                 // free port so it never collides with an already-running
                 // mediator in this same test process.
                 let mediator = match &remote_urls {
+                    _ if mediators.is_empty() && default_mediator.is_some() => default_mediator
+                        .take()
+                        .expect("checked above"),
                     Some(urls) => {
                         let url = urls
                             .get(mediators.len())
@@ -374,6 +395,7 @@ impl MultiGatewayHarness {
             pause_for_mediator_access: false,
             restart_while_paused: false,
             mediator_access_pauses: HashMap::new(),
+            classical_peers: HashMap::new(),
             _tunnel_lock: tunnel_lock,
         })
     }
@@ -385,9 +407,9 @@ impl MultiGatewayHarness {
         self.mediators[0].as_mediator()
     }
 
-    /// The shared mediator when this harness started it, and `None` when the
-    /// run is against a deployed one. A step that drives the mediator itself,
-    /// such as flushing its store, asks for this and says so when it is
+    /// The shared mediator when this harness started it as a Docker mediator, and `None` when the
+    /// run is against a deployed one or the scenario uses the in-process one. A step that drives
+    /// the mediator itself, such as flushing its store, asks for this and says so when it is
     /// absent, rather than pretending the run covered it.
     pub fn managed_mediator(&self) -> Option<&ScenarioDockerMediator> {
         self.mediators[0].as_docker()
@@ -533,6 +555,19 @@ impl MultiGatewayHarness {
             .and_then(|record| record.did.as_deref())
     }
 
+    /// The remote gateway id `from_index` holds for `to_index`, or an error naming the pair.
+    fn remote_id_for_ping(
+        &self,
+        from_index: usize,
+        to_index: usize,
+    ) -> Result<String> {
+        self.remote_id(from_index, to_index)
+            .map(str::to_string)
+            .with_context(|| {
+                format!("no remote gateway id for gateway {to_index} from gateway {from_index}; federate first")
+            })
+    }
+
     /// GW `from_index` pings GW `to_index` over the fabric (admin trust-ping),
     /// retrying until success or timeout.
     pub async fn ping(
@@ -540,12 +575,7 @@ impl MultiGatewayHarness {
         from_index: usize,
         to_index: usize,
     ) -> Result<bool> {
-        let remote_id = self
-            .remote_id(from_index, to_index)
-            .map(str::to_string)
-            .with_context(|| {
-                format!("no remote gateway id for gateway {to_index} from gateway {from_index}; federate first")
-            })?;
+        let remote_id = self.remote_id_for_ping(from_index, to_index)?;
         let response = self
             .gw(from_index)
             .admin
@@ -553,6 +583,82 @@ impl MultiGatewayHarness {
             .await
             .with_context(|| format!("gateway {from_index} ping gateway {to_index}"))?;
         Ok(response.success)
+    }
+
+    /// GW `from_index` pings GW `to_index` once, and reports whether the pong came back.
+    pub async fn ping_once(
+        &self,
+        from_index: usize,
+        to_index: usize,
+    ) -> Result<bool> {
+        let remote_id = self.remote_id_for_ping(from_index, to_index)?;
+        let response = self
+            .gw(from_index)
+            .admin
+            .ping_gateway(&remote_id)
+            .await
+            .with_context(|| format!("gateway {from_index} ping gateway {to_index}"))?;
+        Ok(response.success)
+    }
+
+    /// Stop gateway `index` and put in its place a peer that holds the DID it presented to gateway
+    /// `toward` and sends only the classical envelope.
+    pub async fn replace_with_classical_peer(
+        &mut self,
+        index: usize,
+        toward: usize,
+        behaviour: PeerBehaviour,
+    ) -> Result<()> {
+        if let Some(peer) = self
+            .classical_peers
+            .get(&index)
+        {
+            bail!("gateway {index} is already replaced by a peer that behaves as {:?}", peer.behaviour());
+        }
+        let did = self
+            .remote_peer_did(toward, index)
+            .map(str::to_string)
+            .with_context(|| format!("gateway {toward} holds no DID for gateway {index}; federate first"))?;
+        let node = self.node_mut(index)?;
+        node.stop();
+        let (base_dir, port) = (node.base_dir.clone(), node.port);
+        let mediator_index = node.mediator_index;
+        let peer =
+            ClassicalPeer::take_over(&base_dir, port, &did, self.mediators[mediator_index].as_mediator(), behaviour)
+                .await
+                .with_context(|| format!("replace gateway {index} with a classical peer"))?;
+        self.classical_peers
+            .insert(index, peer);
+        Ok(())
+    }
+
+    /// The first error that stopped a classical peer's pong loop or failed a pong, naming the
+    /// gateway it stands in for.
+    pub fn classical_peer_failure(&self) -> Option<String> {
+        self.classical_peers
+            .iter()
+            .find_map(|(index, peer)| {
+                peer.failure()
+                    .map(|failure| format!("the classical peer standing in for gateway {index}: {failure}"))
+            })
+    }
+
+    /// The classical peer standing in for gateway `from_index` pings gateway `to_index`, and
+    /// reports whether the pong came back.
+    pub async fn classical_peer_pings(
+        &self,
+        from_index: usize,
+        to_index: usize,
+    ) -> Result<bool> {
+        let peer = self
+            .classical_peers
+            .get(&from_index)
+            .with_context(|| format!("gateway {from_index} has not been replaced by a classical peer"))?;
+        let to = self
+            .remote_peer_did(from_index, to_index)
+            .with_context(|| format!("gateway {from_index} holds no DID for gateway {to_index}"))?;
+        peer.ping(to, CLASSICAL_PING_WAIT)
+            .await
     }
 
     /// Federate gateway pairs as `(inviter_index, acceptor_index)`.
@@ -1349,6 +1455,9 @@ async fn spawn_node(
     };
     let temp_dir = create_project_temp_dir(name)?;
     config::fabric_gateway_writer::write_fabric_gateway_config(temp_dir.path(), gateway_port, outbound_port, &surfaces);
+    if let Some(didcomm) = &plan.didcomm {
+        config::fabric_gateway_writer::write_didcomm_settings(temp_dir.path(), didcomm);
+    }
     if let Some(consent) = &plan.modern_consent {
         write_modern_consent_config(temp_dir.path(), consent);
     }

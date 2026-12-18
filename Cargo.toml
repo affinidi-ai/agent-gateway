@@ -292,6 +292,7 @@ rcgen = "0.14"
 time = "0.3"
 rsa = { version = "0.9", features = ["pem", "getrandom"] }
 tokio-tungstenite = "0.29"
+affinidi-messaging-mediator = { version = "=0.66.0", default-features = false, features = ["didcomm", "post-quantum", "memory-backend"] }
 
 [[test]]
 name = "surface_bdd"
