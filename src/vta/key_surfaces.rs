@@ -203,10 +203,15 @@ pub fn surfaces(vta_enabled: bool) -> Vec<KeySurface> {
         },
         KeySurface {
             id: "didcomm_key_agreement",
-            name: "DIDComm key-agreement keys (X25519, P-256)",
+            name: "DIDComm key-agreement keys (X25519, P-256, ML-KEM-768, ML-KEM-1024)",
             disposition: Disposition::Stays,
             severity: Severity::Confidentiality,
-            location: "_storage/x25519_key.json, _storage/p256_key.json",
+            location: "the gateway DID: _storage/vc_keys/x25519_key.json and p256_key.json (X25519 and \
+                       P-256 only); connection points: _storage/connection_points/{cp_id}/key_{n}.json; \
+                       trust registry DIDs: _storage/trust_registries/{tr_id}/key_{n}.json. The ML-KEM \
+                       keys exist only for did:web and did:webvh connection points and trust registries \
+                       created while did.key_agreement_algorithm is mlkem1024, and for connection \
+                       points upgraded to ML-KEM later",
             forgeable: "Nothing. They decrypt rather than sign.",
             rationale: "Stays: these establish transport confidentiality for messages the gateway \
                         is the intended reader of. Moving them would mean a round trip to the trust \
@@ -379,6 +384,36 @@ mod tests {
             .expect("the connection point signing keys must be inventoried");
         assert_eq!(surface.disposition, Disposition::Stays);
         assert_eq!(surface.migrated, Some(false));
+        assert!(!residual_exceptions(true).contains(&surface.id));
+    }
+
+    /// The inventory names every DIDComm key-agreement key the gateway holds and every place
+    /// it keeps them.
+    #[test]
+    fn the_didcomm_key_agreement_entry_lists_every_key_type_and_storage_location() {
+        let surface = surfaces(true)
+            .into_iter()
+            .find(|s| s.id == "didcomm_key_agreement")
+            .expect("the key-agreement keys must be inventoried");
+        for key_type in ["X25519", "P-256", "ML-KEM-768", "ML-KEM-1024"] {
+            assert!(
+                surface
+                    .name
+                    .contains(key_type),
+                "name omits {key_type}: {}",
+                surface.name
+            );
+        }
+        for location in ["vc_keys/x25519_key.json", "_storage/connection_points/", "_storage/trust_registries/"] {
+            assert!(
+                surface
+                    .location
+                    .contains(location),
+                "location omits {location}: {}",
+                surface.location
+            );
+        }
+        assert_eq!(surface.disposition, Disposition::Stays);
         assert!(!residual_exceptions(true).contains(&surface.id));
     }
 
