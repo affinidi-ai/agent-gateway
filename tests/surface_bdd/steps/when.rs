@@ -4612,6 +4612,73 @@ async fn caller_sends_two_mcp_tool_calls_over_legacy_sse(world: &mut SurfaceWorl
     send_over_legacy_sse_session_and_record(world, vec![body.clone(), body]).await;
 }
 
+/// Opens a Legacy SSE session as caller `caller`, with a valid token of its
+/// own, and keeps it open for later steps.
+pub(crate) async fn open_legacy_sse_session_as(
+    world: &mut SurfaceWorld,
+    caller: &str,
+) {
+    ensure_gateway_running(world).await;
+    let token = create_valid_jwt_for_subject_with_world_claims(world, caller, serde_json::json!({}));
+    let gateway_base = format!(
+        "http://127.0.0.1:{}",
+        world
+            .infra
+            .as_ref()
+            .expect("scenario infrastructure")
+            .gateway_port
+    );
+    let session = crate::bdd_support::sse_client::open_legacy_sse_session(
+        &gateway_base,
+        &world.surface_config.route,
+        &[("authorization".to_string(), format!("Bearer {token}"))],
+    )
+    .await
+    .unwrap_or_else(|error| panic!("setup failed: caller '{caller}' could not open a Legacy SSE session: {error:#}"));
+    world.legacy_sse_session = Some(session);
+}
+
+#[when(expr = "caller {string} sends an MCP tool call on that Legacy SSE session")]
+async fn caller_sends_mcp_tool_call_on_that_legacy_sse_session(
+    world: &mut SurfaceWorld,
+    caller: String,
+) {
+    let token = create_valid_jwt_for_subject_with_world_claims(world, &caller, serde_json::json!({}));
+    let endpoint_path = world
+        .legacy_sse_session
+        .as_ref()
+        .expect("a Legacy SSE session is open")
+        .endpoint_path
+        .clone();
+    let url = format!(
+        "http://127.0.0.1:{}{endpoint_path}",
+        world
+            .infra
+            .as_ref()
+            .expect("scenario infrastructure")
+            .gateway_port
+    );
+    let body = build_mcp_tool_call_body("get_weather", serde_json::json!({ "city": "Paris" }));
+    world.sent_body = Some(body.clone());
+
+    let response = reqwest::Client::new()
+        .post(&url)
+        .header("authorization", format!("Bearer {token}"))
+        .json(&body)
+        .send()
+        .await
+        .expect("send the Legacy SSE session message");
+    let status = response.status().as_u16();
+    let headers = collect_headers(response.headers());
+    let body = response
+        .json()
+        .await
+        .unwrap_or(serde_json::Value::Null);
+    world.caller_response = Some(RecordedResponse { status, headers, body });
+
+    record_mock_observation(world).await;
+}
+
 #[when("the caller sends an MCP initialize request over Streamable HTTP")]
 async fn mcp_initialize_sent_over_streamable_http(world: &mut SurfaceWorld) {
     let body = build_mcp_initialize_body(serde_json::json!(4242));

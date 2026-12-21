@@ -4151,6 +4151,14 @@ fn mcp_surface_targeting_mcp_proxy_backed_by_rest_api(
     configure_mcp_surface_protocol(world);
 }
 
+#[given(expr = "caller {string} has opened a Legacy SSE session")]
+async fn caller_has_opened_a_legacy_sse_session(
+    world: &mut SurfaceWorld,
+    caller: String,
+) {
+    crate::steps::when::open_legacy_sse_session_as(world, &caller).await;
+}
+
 #[given(expr = "MCP server {string} publishes a tool catalog")]
 fn mcp_server_publishes_tool_catalog(
     world: &mut SurfaceWorld,

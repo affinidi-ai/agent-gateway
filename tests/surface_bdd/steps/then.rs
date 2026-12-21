@@ -3644,6 +3644,36 @@ fn sse_stream_emits_endpoint_event(world: &mut SurfaceWorld) {
     );
 }
 
+#[then("the Legacy SSE session received no message")]
+async fn legacy_sse_session_received_no_message(world: &mut SurfaceWorld) {
+    let message = world
+        .legacy_sse_session
+        .as_mut()
+        .expect("a Legacy SSE session is open")
+        .next_message(std::time::Duration::from_secs(1))
+        .await;
+    assert!(message.is_none(), "the Legacy SSE session received {message:?}");
+}
+
+#[then("the Legacy SSE session received the answer")]
+async fn legacy_sse_session_received_the_answer(world: &mut SurfaceWorld) {
+    let sent_id = world
+        .sent_body
+        .as_ref()
+        .and_then(|body| body.get("id"))
+        .cloned();
+    let message = world
+        .legacy_sse_session
+        .as_mut()
+        .expect("a Legacy SSE session is open")
+        .next_message(std::time::Duration::from_secs(10))
+        .await
+        .expect("the Legacy SSE session received no answer");
+    let reply: serde_json::Value = serde_json::from_str(&message).expect("the answer is JSON");
+    assert_eq!(reply.get("id").cloned(), sent_id, "{reply}");
+    assert!(reply.get("result").is_some(), "the answer carries a result: {reply}");
+}
+
 #[then("both calls receive a reply as an SSE message event")]
 fn both_calls_receive_sse_message_reply(world: &mut SurfaceWorld) {
     let sent_id = world

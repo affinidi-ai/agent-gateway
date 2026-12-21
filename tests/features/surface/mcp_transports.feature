@@ -18,6 +18,25 @@ Feature: MCP transport contracts
     And both calls receive a reply as an SSE message event
     And REST API "bravo" received exactly 2 requests
 
+  Scenario: A Legacy SSE session answers the caller that opened it
+    Given REST API "bravo" exposes a Weather OpenAPI
+    And MCP surface "alpha" exists for route "/example" targeting an MCP proxy endpoint backed by REST API "bravo"
+    And the surface requires "JWT Bearer" source authentication
+    And caller "alice" has opened a Legacy SSE session
+    When caller "alice" sends an MCP tool call on that Legacy SSE session
+    Then the response status is 202
+    And the Legacy SSE session received the answer
+
+  Scenario: A Legacy SSE session refuses a message from another caller
+    Given REST API "bravo" exposes a Weather OpenAPI
+    And MCP surface "alpha" exists for route "/example" targeting an MCP proxy endpoint backed by REST API "bravo"
+    And the surface requires "JWT Bearer" source authentication
+    And caller "alice" has opened a Legacy SSE session
+    When caller "mallory" sends an MCP tool call on that Legacy SSE session
+    Then the response status is 404
+    And the Legacy SSE session received no message
+    And REST API "bravo" was not called
+
   Scenario: Streamable HTTP initialize response is SSE-wrapped and carries Mcp-Session-Id
     Given MCP surface "alpha" targets MCP server "bravo"
     And MCP server "bravo" supports initialization

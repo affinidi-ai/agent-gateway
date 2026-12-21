@@ -1,0 +1,27 @@
+branch: fix/legacy-sse-session-isolation
+changes:
+  added: []
+  changed: []
+  fixed: []
+  removed: []
+  security:
+    - timestamp: '2026-12-21T12:00:00Z'
+      title: Stop one stalled Legacy SSE client from blocking every Legacy SSE session
+      description: >-
+        A response to a Legacy SSE session waited for room in that session's buffer while holding
+        the lock every session shares, with no time limit, so one client that stopped reading
+        stalled every Legacy SSE session on the gateway, new ones included, and the idle cleanup
+        with them. A response now waits without the lock and for at most 5 seconds; a client that
+        has not read by then loses its own session and its stream ends, and no other session waits
+        on it.
+  breaking:
+    - timestamp: '2026-12-21T12:00:00Z'
+      title: Accept Legacy SSE messages only from the session's own surface and caller
+      description: >-
+        A message POST for a Legacy SSE session was accepted on any surface or standalone MCP
+        proxy and from any caller that knew the session id, and its answer went to that session's
+        stream. A session now belongs to the surface or MCP proxy it was opened on and to the
+        caller that opened it, when that caller authenticated. A POST through another surface or
+        proxy, or from another caller, is answered `404` as an unknown session is, and nothing
+        reaches the Target or the stream. A client that opened its stream with one credential or
+        route and posted with another must use the same for both.

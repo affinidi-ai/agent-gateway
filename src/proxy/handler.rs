@@ -49,8 +49,17 @@ use response_policy::{
 static CHANNEL_SSE_SESSION_MGR: std::sync::LazyLock<crate::mcp::sse_server::SseSessionManager> =
     std::sync::LazyLock::new(|| crate::mcp::sse_server::SseSessionManager::new(None));
 
+/// The owner of a Legacy SSE session opened on `surface` by `caller`.
+fn legacy_sse_owner(
+    surface: &crate::config::agent_surface::AgentSurface,
+    caller: Option<&crate::source_auth::AuthenticatedIdentity>,
+) -> crate::mcp::sse_server::SessionOwner {
+    crate::mcp::sse_server::SessionOwner::new(listen_surface_key(surface), caller)
+}
+
 async fn resolve_legacy_mcp_session(
     surface_id: &str,
+    owner: &crate::mcp::sse_server::SessionOwner,
     headers: &HeaderMap,
 ) -> (crate::mcp::request_validation::LegacySessionEvidence, Option<String>) {
     use crate::mcp::request_validation::LegacySessionEvidence;
@@ -67,7 +76,7 @@ async fn resolve_legacy_mcp_session(
     };
 
     let (legacy_sse, streamable_sse, capabilities) = tokio::join!(
-        CHANNEL_SSE_SESSION_MGR.session_exists(session_id),
+        CHANNEL_SSE_SESSION_MGR.session_owned_by(session_id, owner),
         crate::mcp::streamable_sse::global_streamable_session_registry().has_session(surface_id, session_id),
         crate::mcp::elicitation::global_capability_registry().get(surface_id, session_id),
     );
@@ -3163,7 +3172,12 @@ async fn proxy_charged_request(
         if let Some(policy) = &mcp_http
             && method == Method::POST
         {
-            let (session_evidence, known_session_id) = resolve_legacy_mcp_session(config_id, &headers).await;
+            let (session_evidence, known_session_id) = resolve_legacy_mcp_session(
+                config_id,
+                &legacy_sse_owner(&state.surface, authenticated_identity.as_ref()),
+                &headers,
+            )
+            .await;
             let classification = match policy.admit_post(&headers, &body_bytes, session_evidence) {
                 Ok(classification) => classification,
                 Err(validation_error) => {
@@ -4262,7 +4276,7 @@ async fn proxy_charged_request(
             channel_info!(config_id, "🔌 SSE connect for fabric:// MCP channel (handled locally at GW1)");
 
             let Some((session_id, rx_stream)) = CHANNEL_SSE_SESSION_MGR
-                .create_session()
+                .create_session(legacy_sse_owner(&state.surface, authenticated_identity.as_ref()))
                 .await
             else {
                 return Ok(sse_session_limit_response(connection_guard, &audit_facts));
@@ -4289,7 +4303,7 @@ async fn proxy_charged_request(
             && let Some(session_id) = crate::mcp::sse_server::extract_session_id(uri.query())
         {
             if !CHANNEL_SSE_SESSION_MGR
-                .session_exists(&session_id)
+                .session_owned_by(&session_id, &legacy_sse_owner(&state.surface, authenticated_identity.as_ref()))
                 .await
             {
                 connection_guard
@@ -4949,7 +4963,7 @@ async fn proxy_charged_request(
             channel_info!(config_id, "🔌 SSE connect for proxy:// channel proxy_id={}", proxy_id);
 
             let Some((session_id, rx_stream)) = CHANNEL_SSE_SESSION_MGR
-                .create_session()
+                .create_session(legacy_sse_owner(&state.surface, authenticated_identity.as_ref()))
                 .await
             else {
                 return Ok(sse_session_limit_response(connection_guard, &audit_facts));
@@ -4974,7 +4988,7 @@ async fn proxy_charged_request(
             && let Some(session_id) = crate::mcp::sse_server::extract_session_id(uri.query())
         {
             if !CHANNEL_SSE_SESSION_MGR
-                .session_exists(&session_id)
+                .session_owned_by(&session_id, &legacy_sse_owner(&state.surface, authenticated_identity.as_ref()))
                 .await
             {
                 connection_guard
@@ -25163,18 +25177,25 @@ allow if {
     async fn legacy_mcp_session_resolution_returns_only_registered_sessions() {
         use crate::mcp::request_validation::LegacySessionEvidence;
 
+        let owner = crate::mcp::sse_server::SessionOwner::new("surface:surface-a", None);
         let mut headers = HeaderMap::new();
         headers.insert("mcp-session-id", HeaderValue::from_static("unknown-session"));
-        let unknown = resolve_legacy_mcp_session("surface-a", &headers).await;
+        let unknown = resolve_legacy_mcp_session("surface-a", &owner, &headers).await;
         assert_eq!(unknown, (LegacySessionEvidence::Unknown, None));
 
         let (session_id, _receiver) = CHANNEL_SSE_SESSION_MGR
-            .create_session()
+            .create_session(owner.clone())
             .await
             .unwrap();
         headers.insert("mcp-session-id", HeaderValue::from_str(&session_id).unwrap());
-        let known = resolve_legacy_mcp_session("surface-a", &headers).await;
+        let known = resolve_legacy_mcp_session("surface-a", &owner, &headers).await;
         assert_eq!(known, (LegacySessionEvidence::Known, Some(session_id.clone())));
+        let another_surface = crate::mcp::sse_server::SessionOwner::new("surface:surface-b", None);
+        assert_eq!(
+            resolve_legacy_mcp_session("surface-b", &another_surface, &headers).await,
+            (LegacySessionEvidence::Unknown, None),
+            "a Legacy SSE session of another surface is not this surface's"
+        );
         CHANNEL_SSE_SESSION_MGR
             .remove_session(&session_id)
             .await;
@@ -25191,10 +25212,13 @@ allow if {
             .await;
         headers.insert("mcp-session-id", HeaderValue::from_static("registry-only-session"));
         assert_eq!(
-            resolve_legacy_mcp_session("surface-a", &headers).await,
+            resolve_legacy_mcp_session("surface-a", &owner, &headers).await,
             (LegacySessionEvidence::Known, Some("registry-only-session".to_string()))
         );
-        assert_eq!(resolve_legacy_mcp_session("surface-b", &headers).await, (LegacySessionEvidence::Unknown, None));
+        assert_eq!(
+            resolve_legacy_mcp_session("surface-b", &another_surface, &headers).await,
+            (LegacySessionEvidence::Unknown, None)
+        );
         crate::mcp::elicitation::global_capability_registry()
             .drop_session("surface-a", "registry-only-session")
             .await;
@@ -33567,7 +33591,10 @@ mod fabric_send_tests {
         })
         .await;
         let (session_id, stream) = super::CHANNEL_SSE_SESSION_MGR
-            .create_session()
+            .create_session(crate::mcp::sse_server::SessionOwner::new(
+                super::listen_surface_key(&peer.state.surface),
+                None,
+            ))
             .await
             .unwrap();
         let mut events =
@@ -33624,7 +33651,10 @@ mod fabric_send_tests {
         })
         .await;
         let (session_id, stream) = super::CHANNEL_SSE_SESSION_MGR
-            .create_session()
+            .create_session(crate::mcp::sse_server::SessionOwner::new(
+                super::listen_surface_key(&peer.state.surface),
+                None,
+            ))
             .await
             .unwrap();
         let mut events =
