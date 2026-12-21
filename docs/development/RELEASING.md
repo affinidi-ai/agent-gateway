@@ -5,10 +5,10 @@ workflows: [`release.yml`](../../.github/workflows/release.yml) ("Prepare releas
 [`publish-release.yml`](../../.github/workflows/publish-release.yml) ("Publish release"). There
 is no manual version bump and no tag created by hand.
 
-A release is two reviewed steps and one automatic step:
+A release has one reviewed step, the release PR; everything else runs on its own:
 
 ```text
-Prepare release (manual, pick patch / minor / major)
+Prepare release (every weekday at 07:00 UTC: patch; or manual: patch / minor / major)
   -> PR "chore(release): prepare vX.Y.Z" (bot-opened, reviewed, merged to main)
        -> Publish release: build binary, checksum, attest, tag vX.Y.Z, GitHub Release
             -> the tag starts Container image:
@@ -30,43 +30,85 @@ The `release` environment is a security boundary and must be configured in GitHu
 settings; workflow YAML cannot restrict which branches may read environment secrets. Configure it
 with:
 
-- **Deployment branches and tags:** `Protected branches only`, with `main` protected by the
-   repository branch ruleset. Do not use an unrestricted environment or a wildcard custom branch
-   policy.
-- **Required reviewers:** require the release owners to approve deployments to `release`.
+- **Deployment branches and tags:** `Selected branches and tags`, with exactly one rule: the branch
+   `main`. Do not use `Protected branches only`: the repository rulesets target every branch, so
+   GitHub counts every branch as protected and any branch could read the secrets. Do not use an
+   unrestricted environment or a wildcard rule either. With no required reviewers, this rule is
+   what keeps the release App's key to workflows on `main`.
+- **Required reviewers:** none. The scheduled `Prepare release` run has to open the release PR
+   unattended, and a reviewer rule would hold it until someone approved the deployment. The release
+   PR's review (two approvals, one from a code owner) is the approval of a release, and
+   `Publish release` acts only on the merge of a release PR the release App opened.
 - **Environment secrets:** store `RELEASE_BOT_APP_ID` and `RELEASE_BOT_PRIVATE_KEY` only in this
    environment, not as repository-wide secrets.
 - **GitHub App installation:** use a dedicated release App installed only on this repository with
    the minimum permissions needed by these workflows: contents write and pull requests write.
 
-The branch-policy portion can be configured with the GitHub CLI after replacing `OWNER/REPO`:
+The branch rule can be configured with the GitHub CLI after replacing `OWNER/REPO`:
 
 ```sh
 gh api --method PUT repos/OWNER/REPO/environments/release --input - <<'JSON'
 {
    "deployment_branch_policy": {
-      "protected_branches": true,
-      "custom_branch_policies": false
+      "protected_branches": false,
+      "custom_branch_policies": true
    }
 }
 JSON
+gh api --method POST repos/OWNER/REPO/environments/release/deployment-branch-policies \
+   -f name=main -f type=branch
 ```
 
-Required reviewers are configured in the environment's **Protection rules** UI. Verify the result
-with `gh api repos/OWNER/REPO/environments/release`; the response should show a protected-branch
-deployment policy and the configured reviewer rules rather than `null` and `[]`.
+Verify the result: `gh api repos/OWNER/REPO/environments/release` should show
+`"custom_branch_policies": true` and no `required_reviewers` protection rule, and
+`gh api repos/OWNER/REPO/environments/release/deployment-branch-policies` should list only the
+branch `main`.
 
 ## Prepare release
 
-Run manually from the Actions tab: `Prepare release` → `Run workflow`, choosing `patch`, `minor`,
-or `major`. It must be run from `main` and refuses to start if a `release/*` PR is already open.
-It then:
+It runs on a schedule every weekday (Monday to Friday) at 07:00 UTC, which is 08:00 CET and
+09:00 CEST, and can be run manually from the Actions tab: `Prepare release` → `Run workflow`,
+choosing `patch`, `minor`, or `major`. A scheduled run always prepares a patch release, whatever
+categories the pending fragments use; a minor or major release is started by hand. Run it from
+`main`: on any other branch both jobs are skipped. GitHub can start a scheduled run late when
+Actions is busy, and at very busy times can drop it; run the workflow by hand if no release PR
+appeared.
+
+A first `Plan release` job decides whether there is anything to do. It holds no secrets and does not
+use the `release` environment, so a scheduled run with nothing to do never reads the release App's
+key. Its decisions live in `.github/scripts/release_plan.sh`, tested by `test_release_plan.py`. It
+validates the changelog fragments, then:
+
+- **Manual run:** refuses to start if a `release/*` PR is already open.
+- **Scheduled run, no release PR open:** skips the day when no pending fragment has an entry under
+  any category, so changes with no public release effect wait for the next release.
+- **Scheduled run, a release PR still open:** leaves the PR alone when it already holds everything
+  on `main` and none of its required checks failed or was cancelled. Otherwise, when `main` has
+  moved on or a required check failed, it closes the PR, deletes its branch and opens a new PR from the current `main`, then links the new
+  PR from the old one. The new PR is a patch release, but its version is never lower than the
+  version of the PR it replaces, so a release PR from a manual minor or major run keeps its version. Approvals and any wording edits on the old PR are lost,
+  so merge a reviewed release PR the day it is approved. If the run fails after closing the old PR,
+  start it again with **Re-run failed jobs**, which keeps the version of the PR being replaced.
+  **Re-run all jobs**, or the next weekday's run, plans from scratch and prepares a plain patch
+  release. It stops with an error when more than one release PR is open, when the open one
+  was not opened by the release app from a `release/vX.Y.Z` branch, when the open one reports no
+  required checks (for example because CI never started on it), or when the open one is out of
+  date and no pending fragment on `main` has an entry.
+
+Only `release/*` branches of this repository count as release PRs, so a pull request from a fork
+cannot hold up a release.
+
+The prepare job then runs under the `release` environment and checks again that no other release
+PR has been opened in the meantime. It then:
 
 1. Validates every `.changelog/wip/*.yaml` fragment.
-2. Computes the next version. If the version in `Cargo.toml` has no matching tag yet (the first
-   release), it releases that version as-is. Otherwise it applies the chosen increment to the
-   `Cargo.toml` version. The chosen increment always decides the version: the categories of the
-   pending fragments (`breaking`, `added`) do not raise it or block the run.
+2. Computes the next version. If the version in `Cargo.toml` has no matching tag yet and no
+   release PR for it was merged (the first release), it releases that version as-is. If a release
+   PR for it was merged but it has no tag yet, `Publish release` has not finished for it, and the
+   run stops until it has: re-run that `Publish release` if it failed or was cancelled. Otherwise it
+   applies the increment to the `Cargo.toml` version: the one chosen for a manual run, and patch
+   for a scheduled run. The categories of the pending fragments (`breaking`, `added`) never raise
+   it or block the run.
 3. Bumps `Cargo.toml` and `Cargo.lock` to that version.
 4. Folds every fragment into a new `CHANGELOG.md` section and archives the fragments under
    `.changelog/history/<version>/`.
@@ -84,11 +126,20 @@ Make wording edits in GitHub's web editor, which signs them, or push them as sig
 a conventional message such as `docs(release): reword vX.Y.Z notes`. The squash merge takes the
 PR title as its message, so keep it in the `chore(release): …` form if you edit it.
 
+A release PR may change only the package version in `Cargo.toml` and `Cargo.lock`,
+`CHANGELOG.md` and `.changelog/`: the changelog check in CI fails one that changes anything else,
+so approving a release PR never approves code or dependencies with it.
+
+`main` does not require a pull request to be up to date, so a release PR can be merged after other
+changes reached `main`. Those changes are then in the release, and their changelog entries stay
+pending and appear in the next release's notes.
+
 ## Publish release
 
 "Publish release" runs on a push to `main` that touches `Cargo.toml` or `CHANGELOG.md`, but only
-publishes when the pushed commit is the squash-merge of a pull request that was opened by the release app (`affinidi-semantic-release[bot]`) from a
-`release/v*` branch of this repository. A `gate` job checks that through the GitHub API, so an
+publishes when the pushed commit is the one that merged a pull request opened by the release app
+(`affinidi-semantic-release[bot]`) from a `release/v*` branch of this repository. A `gate` job checks
+that through the GitHub API (`release_plan.sh publish-gate`, also tested by `test_release_plan.py`), so an
 unrelated merge (a Dependabot bump, a hand-edited `CHANGELOG.md`) never reaches the `release`
 environment or its secrets. The `publish` job then:
 
@@ -109,6 +160,11 @@ environment or its secrets. The `publish` job then:
 Because the skip decision depends on the Release's assets rather than the tag, re-running the
 workflow after a partial failure (for example the tag was pushed but the Release was not created)
 finishes the release.
+
+`Prepare release` and `Publish release` share one concurrency group, so they never run at the same
+time. GitHub keeps only one waiting run per group, so a waiting `Publish release` can be cancelled
+when another `Prepare release` is queued behind it. Re-run the cancelled one: until a merged release
+is tagged, `Prepare release` stops with an error rather than prepare the next version.
 
 The release app must be allowed to create tags: add it as a bypass actor on the `tags_managed`
 ruleset.
