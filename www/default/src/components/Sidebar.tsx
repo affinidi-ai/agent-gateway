@@ -206,8 +206,8 @@ const Sidebar: React.FC = () => {
       <div className="sidebar-brand-wrapper">
         <button
           className="sidebar-brand d-flex flex-column align-items-center justify-content-center py-4 border-0 bg-transparent w-100"
-          onClick={() => {
-            if (!runNavGuard()) return;
+          onClick={e => {
+            if (!runNavGuard({ to: '/', anchor: e.currentTarget })) return;
             navigate('/');
           }}
         >
@@ -252,7 +252,7 @@ const Sidebar: React.FC = () => {
                 to={item.path!}
                 data-testid={`nav-${item.id}`}
                 onClick={e => {
-                  if (!runNavGuard()) e.preventDefault();
+                  if (!runNavGuard({ to: item.path!, anchor: e.currentTarget })) e.preventDefault();
                 }}
               >
                 <i className={`fas fa-fw ${item.icon}`}></i>

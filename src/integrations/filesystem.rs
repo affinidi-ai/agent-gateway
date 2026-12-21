@@ -3,6 +3,7 @@ use crate::storage::filesystem::{StorableEntity, StorageBackend, cached_storage}
 use anyhow::Result;
 use async_trait::async_trait;
 use std::path::PathBuf;
+use std::sync::Arc;
 use tracing::info;
 
 use super::types::{Notification, WelcomeTemplate};
@@ -26,6 +27,7 @@ pub struct FileSystemNotificationStore {
     storage: Box<dyn StorageBackend<Notification>>,
     admin_welcome_path: PathBuf,
     user_welcome_path: PathBuf,
+    users: Option<Arc<PasskeyStorage>>,
 }
 
 impl FileSystemNotificationStore {
@@ -33,7 +35,7 @@ impl FileSystemNotificationStore {
     pub async fn new(
         storage_dir: PathBuf,
         templates_dir: PathBuf,
-        _auth_storage: Option<&PasskeyStorage>,
+        users: Option<Arc<PasskeyStorage>>,
     ) -> Result<Self> {
         // Create storage directory if it doesn't exist
         tokio::fs::create_dir_all(&storage_dir).await?;
@@ -51,6 +53,7 @@ impl FileSystemNotificationStore {
             storage,
             admin_welcome_path,
             user_welcome_path,
+            users,
         };
 
         // Initialize default templates if they don't exist
@@ -68,6 +71,31 @@ impl FileSystemNotificationStore {
         }
 
         Ok(store)
+    }
+
+    /// Sends a copy of `notification` to every approved administrator. Notifications are listed
+    /// per user, so one addressed to no real user is never seen.
+    pub async fn notify_administrators(
+        &self,
+        notification: &Notification,
+    ) -> Result<()> {
+        let Some(users) = &self.users else {
+            anyhow::bail!("no user store to find the administrators in");
+        };
+        for user_id in users
+            .approved_administrator_ids()
+            .await?
+        {
+            let copy = Notification {
+                id: uuid::Uuid::new_v4().to_string(),
+                user_id,
+                ..notification.clone()
+            };
+            self.storage
+                .save(&copy)
+                .await?;
+        }
+        Ok(())
     }
 }
 
@@ -270,5 +298,101 @@ impl NotificationStore for FileSystemNotificationStore {
         notification.user_id = user_id.to_string();
         self.create(&notification)
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::storage::UserData;
+    use crate::auth::{UserRole, UserStatus};
+
+    fn user(
+        user_id: &str,
+        role: UserRole,
+        status: UserStatus,
+    ) -> UserData {
+        let now = chrono::Utc::now();
+        UserData {
+            user_id: user_id.to_string(),
+            username: user_id.to_string(),
+            passkeys: vec![],
+            role,
+            status,
+            is_primary: false,
+            first_name: None,
+            last_name: None,
+            email: None,
+            department: None,
+            job_title: None,
+            avatar_path: None,
+            created_at: now,
+            updated_at: now,
+            last_logged_in: None,
+            saml_id: None,
+            oidc: None,
+            deleted_at: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_administrator_alert_reaches_every_approved_administrator_and_no_one_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let users = Arc::new(
+            PasskeyStorage::new(
+                dir.path()
+                    .join("users")
+                    .to_string_lossy()
+                    .into_owned(),
+                dir.path()
+                    .join("avatars")
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+            .await
+            .unwrap(),
+        );
+        let mut deleted_admin = user("deleted-admin", UserRole::Administrator, UserStatus::Approved);
+        deleted_admin.deleted_at = Some(chrono::Utc::now());
+        for user in [
+            user("admin-1", UserRole::Administrator, UserStatus::Approved),
+            user("admin-2", UserRole::Administrator, UserStatus::Approved),
+            user("pending-admin", UserRole::Administrator, UserStatus::New),
+            deleted_admin,
+            user("operator", UserRole::User, UserStatus::Approved),
+        ] {
+            users
+                .save_user(&user)
+                .await
+                .unwrap();
+        }
+        let store = FileSystemNotificationStore::new(
+            dir.path()
+                .join("notifications"),
+            dir.path().join("templates"),
+            Some(users),
+        )
+        .await
+        .unwrap();
+
+        store
+            .notify_administrators(&Notification::new(
+                crate::integrations::types::NotificationType::System,
+                "Alert".to_string(),
+                "Something happened".to_string(),
+                serde_json::json!({}),
+            ))
+            .await
+            .unwrap();
+
+        for (user_id, expected) in
+            [("admin-1", 1), ("admin-2", 1), ("pending-admin", 0), ("deleted-admin", 0), ("operator", 0), ("admin", 0)]
+        {
+            let seen = store
+                .list_for_user(user_id, false)
+                .await
+                .unwrap();
+            assert_eq!(seen.len(), expected, "{user_id}");
+        }
     }
 }

@@ -22,12 +22,11 @@ pub async fn pack_and_forward(
     let atm = client.atm();
     let profile = client.profile();
 
-    let packed = atm
-        .pack_encrypted(message, to_did, Some(from_did), Some(from_did))
-        .await
-        .map_err(|e| format!("Failed to pack message: {:?}", e))?;
+    let packed = client
+        .pack_for(message, to_did, from_did)
+        .await?;
 
-    atm.forward_and_send_message(profile, false, &packed.0, Some(&message.id), mediator_did, to_did, None, None, false)
+    atm.forward_and_send_message(profile, false, &packed, Some(&message.id), mediator_did, to_did, None, None, false)
         .await
         .map_err(|e| format!("Failed to forward message: {:?}", e))?;
 

@@ -514,32 +514,17 @@ interface CredentialBindingMountProps {
 }
 
 /**
- * Bridges between the persisted shape on the node and the form shape
- * the section expects. The node may carry either:
- *   • the API shape (after hydration from `transit.points[i].transit_credentials`), or
- *   • the form shape (after the user edited it in this session).
- * On first render we normalize API → form so the section always sees
- * the form representation. The factory converts back to API on save.
+ * Shows the node's binding in the form shape the section expects. The node holds the API shape
+ * as loaded from `transit.points[i].transit_credentials`, or the form shape once it was edited;
+ * the API shape is converted for display only, so opening the panel changes nothing, and the
+ * first edit writes the form shape. The factory converts back to the API shape on save.
  */
 const CredentialBindingMount: React.FC<CredentialBindingMountProps> = ({ rawValue, onChange }) => {
-  const normalizedRef = React.useRef(false);
-  useEffect(() => {
-    if (normalizedRef.current) return;
-    if (rawValue && typeof rawValue === 'object' && !('inject_as_type' in rawValue)) {
-      const form = transitCredentialsApiToForm(rawValue);
-      if (form) {
-        normalizedRef.current = true;
-        onChange(form);
-        return;
-      }
-    }
-    normalizedRef.current = true;
-  }, [rawValue, onChange]);
-
-  const value: TransitCredentialsForm | null =
-    rawValue && typeof rawValue === 'object' && 'inject_as_type' in rawValue
-      ? (rawValue as TransitCredentialsForm)
-      : null;
+  const value = useMemo<TransitCredentialsForm | null>(() => {
+    if (!rawValue || typeof rawValue !== 'object') return null;
+    if ('inject_as_type' in rawValue) return rawValue as TransitCredentialsForm;
+    return transitCredentialsApiToForm(rawValue);
+  }, [rawValue]);
 
   return <TransitCredentialBindingSection value={value} onChange={onChange} />;
 };

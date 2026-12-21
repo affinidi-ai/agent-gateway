@@ -907,6 +907,9 @@ pub async fn run_axum_proxy(
     bootstrap_config
         .pin_external_consent_issuer_patterns()
         .context("Configuration validation failed")?;
+    bootstrap_config
+        .pin_didauth_throttle()
+        .context("Configuration validation failed")?;
     let config = Arc::new(config);
     let bootstrap_config = Arc::new(bootstrap_config);
 
@@ -1198,6 +1201,40 @@ pub async fn run_axum_proxy(
     // Initialize VC issuer early (needed for identity_selector and identity API)
     // Always created now that identity API features are always enabled
     info!("Initializing VC issuer for agent identity management");
+    crate::identity::key_agreement::init(
+        network_config
+            .did
+            .key_agreement_algorithm,
+    );
+    match crate::gateways::peer_envelope::PeerEnvelopeStore::new(
+        std::path::Path::new(
+            &bootstrap_config
+                .storage_paths
+                .gateways,
+        )
+        .join("peer_envelopes"),
+        network_config
+            .did
+            .refuse_didcomm_downgrade,
+    )
+    .await
+    {
+        Ok(store) => crate::gateways::peer_envelope::init(Arc::new(
+            store.with_peer_cache_seconds(crate::gateways::did_cache::peer_did_cache_secs(
+                bootstrap_config
+                    .did_cache
+                    .ttl_seconds,
+            )),
+        )),
+        Err(e)
+            if network_config
+                .did
+                .refuse_didcomm_downgrade =>
+        {
+            return Err(e.context("did.refuse_didcomm_downgrade needs the peer envelope store"));
+        }
+        Err(e) => warn!("DIDComm downgrade detection is off: the peer envelope store did not open: {e:#}"),
+    }
     let identity_store: Arc<dyn crate::identity::IdentityStore> = Arc::new(
         crate::identity::FilesystemIdentityStore::new_with_ws(
             &bootstrap_config
@@ -1224,6 +1261,11 @@ pub async fn run_axum_proxy(
         .await?,
     ));
     if let Some(ref issuer) = vc_issuer {
+        crate::identity::didcomm_signing::init(
+            issuer
+                .signing_algorithm()
+                .await,
+        );
         crate::payment_credentials::set_global_payment_vc_issuer(Arc::clone(issuer));
     }
 
@@ -1296,6 +1338,11 @@ pub async fn run_axum_proxy(
     };
 
     // Initialize DID Auth session store for channels with filesystem persistence
+    crate::source_auth::client_ip::warn_if_login_throttle_shares_one_limit(
+        "didauth_throttle",
+        &network_config.didauth_throttle,
+        &network_config.client_ip,
+    );
     let didauth_session_store = Arc::new(
         crate::didauth::DidAuthSessionStore::with_storage(std::path::PathBuf::from(
             bootstrap_config
@@ -1304,7 +1351,8 @@ pub async fn run_axum_proxy(
                 .clone(),
         ))
         .await
-        .context("Failed to create DID Auth session store")?,
+        .context("Failed to create DID Auth session store")?
+        .with_throttle(&network_config.didauth_throttle),
     );
     info!("Initialized DID Auth session store with filesystem persistence");
     // Initialize GW2 metrics recording if metrics store is available
@@ -2828,7 +2876,7 @@ pub async fn run_axum_proxy(
         let notification_store: Option<Arc<crate::integrations::FileSystemNotificationStore>> = {
             let auth_storage_ref = auth_state
                 .as_ref()
-                .map(|state| state.storage.as_ref());
+                .map(|state| state.storage.clone());
             match crate::integrations::FileSystemNotificationStore::new(
                 PathBuf::from(
                     &bootstrap_config

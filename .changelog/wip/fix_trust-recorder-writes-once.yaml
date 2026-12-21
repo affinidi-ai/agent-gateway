@@ -1,0 +1,18 @@
+branch: fix/trust-recorder-writes-once
+changes:
+  added: []
+  changed: []
+  fixed:
+    - timestamp: '2026-12-16T12:00:00Z'
+      title: Stop the Trust Recorder from re-sending records a registry already holds
+      description: >-
+        The Trust Recorder sent every record to its trust registry on every
+        response, so a registry that already held them refused each one as a
+        duplicate and filled its audit log with refused writes. The gateway now
+        remembers for five minutes each record a registry was seen to hold and
+        sends nothing for it in that time. After that it reads the record with
+        a TRQP query and writes only when it is missing (create) or differs
+        (update). A failed write is still tried again on the next response.
+  removed: []
+  security: []
+  breaking: []

@@ -14,6 +14,7 @@ pub mod debug;
 pub mod forwarded_requests;
 pub mod gateway_process;
 pub mod http;
+pub mod inprocess_mediator;
 pub mod json_rpc;
 pub mod jwt;
 pub mod mcp_consent;

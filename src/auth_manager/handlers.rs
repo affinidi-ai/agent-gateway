@@ -7,6 +7,7 @@ use tokio::fs;
 use tokio::io::AsyncWriteExt;
 
 use super::types::{DeleteUserResponse, UpdateProfileRequest, UpdateUserRequest, User};
+use crate::auth::avatar;
 use crate::auth::storage::{PasskeyStorage, UserData, UserDeleted};
 use crate::auth::types::{UserRole, UserStatus};
 use crate::metrics::MetricsStore;
@@ -617,7 +618,13 @@ pub async fn update_profile(
     Ok(Json(User::from(user_data)))
 }
 
-/// Upload user avatar
+/// The request body limit of the avatar upload route: the largest avatar and its multipart framing.
+pub fn avatar_body_limit() -> axum::extract::DefaultBodyLimit {
+    axum::extract::DefaultBodyLimit::max(avatar::MAX_AVATAR_UPLOAD_BYTES)
+}
+
+/// Upload the caller's avatar. It is stored only when its bytes are an image an avatar may be, under
+/// the extension of what it is, whatever type the upload claimed.
 pub async fn upload_avatar(
     Extension(storage): Extension<std::sync::Arc<PasskeyStorage>>,
     Extension(user_id): Extension<String>,
@@ -631,39 +638,31 @@ pub async fn upload_avatar(
         .ok_or_else(|| (StatusCode::NOT_FOUND, "User not found".to_string()))?;
 
     let mut avatar_data: Option<Vec<u8>> = None;
-    let mut file_extension = String::from("png");
 
+    // Every part is read, those after the avatar too, so the body limit covers the whole request:
+    // one over it is refused with 413 whichever part comes first. The first avatar part is kept.
     while let Some(field) = multipart
         .next_field()
         .await
-        .map_err(|e| (StatusCode::BAD_REQUEST, format!("Failed to read multipart field: {}", e)))?
+        .map_err(|e| (e.status(), format!("Failed to read multipart field: {}", e)))?
     {
-        if field.name() == Some("avatar") {
-            let content_type = field
-                .content_type()
-                .unwrap_or("image/png")
-                .to_string();
-            file_extension = match content_type.as_str() {
-                "image/jpeg" | "image/jpg" => "jpg",
-                "image/png" => "png",
-                "image/gif" => "gif",
-                "image/webp" => "webp",
-                _ => "png",
-            }
-            .to_string();
-
+        if avatar_data.is_none() && field.name() == Some("avatar") {
             avatar_data = Some(
                 field
                     .bytes()
                     .await
-                    .map_err(|e| (StatusCode::BAD_REQUEST, format!("Failed to read file data: {}", e)))?
+                    .map_err(|e| (e.status(), format!("Failed to read file data: {}", e)))?
                     .to_vec(),
             );
-            break;
         }
     }
 
     let avatar_data = avatar_data.ok_or_else(|| (StatusCode::BAD_REQUEST, "No avatar file provided".to_string()))?;
+    if avatar_data.len() > avatar::MAX_AVATAR_BYTES {
+        return Err((StatusCode::PAYLOAD_TOO_LARGE, avatar::AVATAR_TOO_LARGE.to_string()));
+    }
+    let file_extension = avatar::image_extension(&avatar_data)
+        .ok_or_else(|| (StatusCode::BAD_REQUEST, avatar::AVATAR_NOT_AN_IMAGE.to_string()))?;
 
     // Create avatars directory
     let avatars_dir = PathBuf::from(storage.avatars_path());
@@ -734,7 +733,7 @@ pub(crate) fn user_routes_for_tests(
     axum::Router::new()
         .route("/v1/users/{user_id}", axum::routing::put(update_user).delete(delete_user))
         .route("/v1/profile", axum::routing::put(update_profile))
-        .route("/v1/profile/avatar", axum::routing::post(upload_avatar))
+        .route("/v1/profile/avatar", axum::routing::post(upload_avatar).layer(avatar_body_limit()))
         .layer(Extension(tokens))
         .layer(Extension(sessions))
         .layer(Extension(storage))
@@ -1310,18 +1309,75 @@ mod tests {
                 &self,
                 user_id: &str,
             ) -> StatusCode {
+                self.upload_avatar_bytes(user_id, "image/png", &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
+                    .await
+            }
+
+            /// Uploads `bytes` as the avatar of `user_id`, sent as `sent_as`.
+            async fn upload_avatar_bytes(
+                &self,
+                user_id: &str,
+                sent_as: &str,
+                bytes: &[u8],
+            ) -> StatusCode {
                 let boundary = "avatar-boundary";
                 let mut body = format!(
-                    "--{boundary}\r\nContent-Disposition: form-data; name=\"avatar\"; filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\n"
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"avatar\"; filename=\"a.png\"\r\nContent-Type: {sent_as}\r\n\r\n"
                 )
                 .into_bytes();
-                body.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+                body.extend_from_slice(bytes);
                 body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
                 let request = Request::builder()
                     .method("POST")
                     .uri("/v1/profile/avatar")
                     .header("content-type", format!("multipart/form-data; boundary={boundary}"))
                     .body(Body::from(body))
+                    .unwrap();
+                self.send(None, user_id, request)
+                    .await
+                    .0
+            }
+
+            /// Uploads a valid avatar part followed by a part of `padding` bytes, streamed in chunks
+            /// that each arrive after the reader has had to wait, as data on a socket does, so the
+            /// avatar part can be read before the rest of the body has arrived.
+            async fn upload_avatar_then_padding(
+                &self,
+                user_id: &str,
+                padding: usize,
+            ) -> StatusCode {
+                let boundary = "avatar-boundary";
+                let mut chunks: Vec<Vec<u8>> = vec![
+                    [
+                        format!(
+                            "--{boundary}\r\nContent-Disposition: form-data; name=\"avatar\"; filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\n"
+                        )
+                        .as_bytes(),
+                        b"\x89PNG\r\n\x1a\n",
+                        format!("\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"padding\"\r\n\r\n").as_bytes(),
+                    ]
+                    .concat(),
+                ];
+                let mut left = padding;
+                while left > 0 {
+                    let chunk = left.min(64 * 1024);
+                    chunks.push(vec![b'a'; chunk]);
+                    left -= chunk;
+                }
+                chunks.push(format!("\r\n--{boundary}--\r\n").into_bytes());
+                let stream = futures::stream::unfold((chunks.into_iter(), true), |(mut chunks, first)| async move {
+                    if !first {
+                        tokio::task::yield_now().await;
+                    }
+                    chunks
+                        .next()
+                        .map(|chunk| (Ok::<_, std::io::Error>(chunk), (chunks, false)))
+                });
+                let request = Request::builder()
+                    .method("POST")
+                    .uri("/v1/profile/avatar")
+                    .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+                    .body(Body::from_stream(stream))
                     .unwrap();
                 self.send(None, user_id, request)
                     .await
@@ -1909,6 +1965,149 @@ mod tests {
                     .avatar_file("member-1")
                     .exists()
             );
+        }
+
+        /// The avatar files stored for `user_id`, by name.
+        fn avatar_files_of(
+            fixture: &Fixture,
+            user_id: &str,
+        ) -> Vec<String> {
+            let Ok(entries) = std::fs::read_dir(
+                fixture
+                    .dir
+                    .path()
+                    .join("avatars"),
+            ) else {
+                return Vec::new();
+            };
+            let mut names: Vec<String> = entries
+                .map(|entry| {
+                    entry
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .filter(|name| name.starts_with(&format!("{user_id}.")))
+                .collect();
+            names.sort();
+            names
+        }
+
+        #[tokio::test]
+        async fn an_avatar_is_stored_as_the_image_its_bytes_are_whatever_type_it_is_sent_as() {
+            let fixture = fixture().await;
+            fixture
+                .member("member-1", UserStatus::Approved, false)
+                .await;
+
+            for (bytes, sent_as, stored) in [
+                (&b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"[..], "text/html", "avatars/member-1.png"),
+                (&b"\xff\xd8\xff\xe0\0\x10JFIF"[..], "image/png", "avatars/member-1.jpg"),
+                (&b"GIF89a\x01\0\x01\0"[..], "image/svg+xml", "avatars/member-1.gif"),
+                (&b"RIFF\x24\0\0\0WEBPVP8 "[..], "application/octet-stream", "avatars/member-1.webp"),
+            ] {
+                let status = fixture
+                    .upload_avatar_bytes("member-1", sent_as, bytes)
+                    .await;
+
+                assert_eq!(status, StatusCode::OK, "{stored}");
+                assert_eq!(
+                    fixture
+                        .stored("member-1")
+                        .await
+                        .unwrap()
+                        .avatar_path
+                        .as_deref(),
+                    Some(stored)
+                );
+                assert_eq!(
+                    std::fs::read(
+                        fixture
+                            .dir
+                            .path()
+                            .join(stored)
+                    )
+                    .unwrap(),
+                    bytes
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn an_avatar_that_is_not_a_png_jpeg_gif_or_webp_image_is_refused_and_not_stored() {
+            let fixture = fixture().await;
+            fixture
+                .member("member-1", UserStatus::Approved, false)
+                .await;
+
+            for bytes in [
+                &b"<svg xmlns=\"http://www.w3.org/2000/svg\"><circle r=\"1\"/></svg>"[..],
+                &b"<!DOCTYPE html><html><body>x</body></html>"[..],
+                &b"BM\x36\0\0\0\0\0\0\0"[..],
+                &b""[..],
+            ] {
+                let status = fixture
+                    .upload_avatar_bytes("member-1", "image/png", bytes)
+                    .await;
+
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{bytes:?}");
+            }
+            assert!(
+                fixture
+                    .stored("member-1")
+                    .await
+                    .unwrap()
+                    .avatar_path
+                    .is_none()
+            );
+            assert!(avatar_files_of(&fixture, "member-1").is_empty());
+        }
+
+        #[tokio::test]
+        async fn an_avatar_over_2_mib_is_refused_and_not_stored() {
+            let fixture = fixture().await;
+            fixture
+                .member("member-1", UserStatus::Approved, false)
+                .await;
+            let mut image = b"\x89PNG\r\n\x1a\n".to_vec();
+            image.resize(crate::auth::avatar::MAX_AVATAR_BYTES + 1, 0);
+
+            let over_the_limit = fixture
+                .upload_avatar_bytes("member-1", "image/png", &image)
+                .await;
+            image.resize(crate::auth::avatar::MAX_AVATAR_UPLOAD_BYTES, 0);
+            let over_the_body_limit = fixture
+                .upload_avatar_bytes("member-1", "image/png", &image)
+                .await;
+            image.truncate(crate::auth::avatar::MAX_AVATAR_BYTES);
+            let at_the_limit = fixture
+                .upload_avatar_bytes("member-1", "image/png", &image)
+                .await;
+
+            assert_eq!(over_the_limit, StatusCode::PAYLOAD_TOO_LARGE);
+            assert_eq!(over_the_body_limit, StatusCode::PAYLOAD_TOO_LARGE);
+            assert_eq!(at_the_limit, StatusCode::OK, "2 MiB is allowed");
+            assert_eq!(avatar_files_of(&fixture, "member-1"), ["member-1.png"]);
+        }
+
+        #[tokio::test]
+        async fn a_body_over_the_limit_is_refused_also_when_its_avatar_part_comes_first() {
+            let fixture = fixture().await;
+            fixture
+                .member("member-1", UserStatus::Approved, false)
+                .await;
+
+            let over_the_body_limit = fixture
+                .upload_avatar_then_padding("member-1", crate::auth::avatar::MAX_AVATAR_UPLOAD_BYTES)
+                .await;
+            let within_it = fixture
+                .upload_avatar_then_padding("member-1", 1024)
+                .await;
+
+            assert_eq!(over_the_body_limit, StatusCode::PAYLOAD_TOO_LARGE);
+            assert_eq!(within_it, StatusCode::OK, "a small part after the avatar is read and ignored");
+            assert_eq!(avatar_files_of(&fixture, "member-1"), ["member-1.png"]);
         }
 
         #[tokio::test]

@@ -115,6 +115,19 @@ pub fn shared_resolver() -> &'static Arc<affinidi_did_resolver_cache_sdk::DIDCac
 /// How long the shared DID resolver keeps a resolved document, in seconds.
 pub const SHARED_RESOLVER_TTL_SECS: u32 = 3600;
 
+/// The default `did_cache.ttl_seconds`: how long a connection point listener's persistent DID
+/// cache keeps a document it packs messages with.
+pub const DEFAULT_DID_CACHE_TTL_SECS: u32 = 86_400;
+
+/// How long a peer gateway may keep encrypting to an earlier DID document: the longest of its DID
+/// cache tiers, taking its `did_cache.ttl_seconds` as the default or this gateway's
+/// `configured_ttl_seconds`, whichever is longer.
+pub fn peer_did_cache_secs(configured_ttl_seconds: i64) -> i64 {
+    configured_ttl_seconds
+        .max(DEFAULT_DID_CACHE_TTL_SECS.into())
+        .max(SHARED_RESOLVER_TTL_SECS.into())
+}
+
 pub fn try_shared_resolver() -> Option<&'static Arc<affinidi_did_resolver_cache_sdk::DIDCacheClient>> {
     SHARED_DID_RESOLVER.get()
 }
@@ -442,6 +455,48 @@ impl DIDCache {
         } else {
             None
         }
+    }
+
+    /// The cached document of `did`, expired or not, without resolving it.
+    pub async fn peek(
+        &self,
+        did: &str,
+    ) -> Option<affinidi_did_common::Document> {
+        self.cache
+            .read()
+            .await
+            .get(did)
+            .map(|entry| entry.document.clone())
+    }
+
+    /// Re-resolves `did` past this cache and the shared resolver's, replacing the entry in
+    /// memory and on disk. On failure both old entries stay, the persistent one as the fallback it already was.
+    pub async fn refresh(
+        &self,
+        did: &str,
+    ) -> Result<affinidi_did_common::Document> {
+        let shared_entry = self
+            .resolver_client
+            .remove(did)
+            .await;
+        let document = match self
+            .resolve_from_network(did)
+            .await
+        {
+            Ok(document) => document,
+            Err(e) => {
+                if let Some(entry) = shared_entry {
+                    self.resolver_client
+                        .get_cache()
+                        .insert(affinidi_did_resolver_cache_sdk::DIDCacheClient::hash_did(did), entry)
+                        .await;
+                }
+                return Err(e);
+            }
+        };
+        self.store(did.to_string(), document.clone(), true)
+            .await?;
+        Ok(document)
     }
 
     /// Remove expired entries from the cache
@@ -999,6 +1054,72 @@ mod tests {
     }
 
     // === DID Cache Tests ===
+    /// A refresh re-resolves past every cache tier and replaces the entry in memory and on disk.
+    #[tokio::test]
+    async fn refresh_replaces_the_cached_document_in_memory_and_on_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = make_cache(tmp.path()).await;
+        let did = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+        cache
+            .store(did.to_string(), minimal_document(did), true)
+            .await
+            .unwrap();
+
+        cache
+            .refresh(did)
+            .await
+            .unwrap();
+
+        let (in_memory, _) = cache.get(did).await.unwrap();
+        assert!(
+            !in_memory
+                .verification_method
+                .is_empty(),
+            "the placeholder must be replaced in memory"
+        );
+        let reloaded = make_cache(tmp.path()).await;
+        reloaded
+            .load_from_disk()
+            .await
+            .unwrap();
+        let on_disk = reloaded
+            .peek(did)
+            .await
+            .unwrap();
+        assert!(
+            !on_disk
+                .verification_method
+                .is_empty(),
+            "the placeholder must be replaced on disk"
+        );
+    }
+
+    /// A refresh that cannot resolve leaves the shared resolver's entry in place.
+    #[tokio::test]
+    async fn failed_refresh_keeps_the_shared_resolver_entry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = make_cache(tmp.path()).await;
+        let did = "did:web:localhost%3A1:refresh-failure";
+        let key = affinidi_did_resolver_cache_sdk::DIDCacheClient::hash_did(did);
+        let shared = super::shared_resolver().get_cache();
+        shared
+            .insert(key, minimal_document(did))
+            .await;
+
+        assert!(
+            cache
+                .refresh(did)
+                .await
+                .is_err()
+        );
+
+        let kept = shared
+            .get(&key)
+            .await
+            .expect("the shared entry must survive a failed refresh");
+        assert_eq!(kept.id.to_string(), did);
+    }
+
     /// A just-stored entry must be returned by get() within the TTL.
     #[tokio::test]
     async fn cache_hit_within_ttl() {

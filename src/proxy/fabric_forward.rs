@@ -964,6 +964,9 @@ pub(crate) async fn forward_via_fabric(
                 true,
             )
             .await;
+        let forward_result = gateway_listener
+            .screen_reply(&remote_gateway_did, forward_result)
+            .await;
 
         let msg = match forward_result {
             Ok(Some((msg, _metadata))) => msg,

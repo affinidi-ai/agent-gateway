@@ -199,6 +199,13 @@ pub async fn init_notification_store(notification_store: Arc<crate::integrations
     info!("GW2: Global notification store initialized for integration triggers");
 }
 
+/// The global notification store, once [`init_notification_store`] has run.
+pub(crate) fn notification_store() -> Option<Arc<crate::integrations::FileSystemNotificationStore>> {
+    GLOBAL_NOTIFICATION_STORE
+        .get()
+        .cloned()
+}
+
 /// Initialize the global HTTP client for GW2, the timeout a forward to an
 /// HTTP(S) Target uses when its pinned client is built per request, and the
 /// byte cap for the Target's buffered response.
@@ -2246,6 +2253,7 @@ async fn extract_caller_identity_inbound(
                                         surface
                                             .config_id()
                                             .map(str::to_string),
+                                        surface.tenant_id.as_deref(),
                                         surface.issuer_id.clone(),
                                         crate::identity::filesystem::IdentityOrigin::ExternalCaller,
                                     )
@@ -8156,12 +8164,37 @@ async fn process_charged_forward_request(
                             if let Some(did) =
                                 identity_ext.get("did").and_then(|d| d.as_str())
                             {
-                                agent_identity = Some(did.to_string());
-                                channel_info!(
-                                    config_id,
-                                    "GW2: Agent identity from DID: {}",
-                                    did
-                                );
+                                let may_assert = match (
+                                    surface.tenant_id.as_deref(),
+                                    surface.config_id(),
+                                    GLOBAL_VC_ISSUER.get(),
+                                ) {
+                                    (None, Some(surface_id), Some(issuer)) => {
+                                        issuer
+                                            .appliance_surface_may_assert_did(did, surface_id)
+                                            .await
+                                    }
+                                    (None, _, _) => true,
+                                    (Some(tenant_id), Some(surface_id), Some(issuer)) => {
+                                        issuer
+                                            .tenant_surface_may_assert_did(did, tenant_id, surface_id)
+                                            .await
+                                    }
+                                    _ => false,
+                                };
+                                if may_assert {
+                                    agent_identity = Some(did.to_string());
+                                    channel_info!(
+                                        config_id,
+                                        "GW2: Agent identity from DID: {}",
+                                        did
+                                    );
+                                } else {
+                                    channel_warn!(
+                                        config_id,
+                                        "GW2: Ignoring an asserted agent DID this tenant surface does not use as its managed agent"
+                                    );
+                                }
                             } else {
                                 // Agent sent raw payload - compute identity using IdentitySelector
                                 if let Some(ref selector) = identity_selector {
@@ -8174,6 +8207,7 @@ async fn process_charged_forward_request(
                                             identity_ext,
                                             channel_id,
                                             surface.config_id().map(str::to_string),
+                                            surface.tenant_id.as_deref(),
                                             surface.issuer_id.clone(),
                                             crate::identity::filesystem::IdentityOrigin::Managed,
                                         )
@@ -15298,5 +15332,60 @@ mod tests {
         for key in ["X-Vendor-Tokens", "X-Partner-Context"] {
             assert_eq!(owned(key), None, "{key}");
         }
+    }
+}
+
+#[cfg(test)]
+mod channel_did_proof_tests {
+    use base64::Engine as _;
+    use ed25519_dalek::{Signer as _, SigningKey};
+
+    fn base64url(bytes: &[u8]) -> String {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+    }
+
+    #[tokio::test]
+    async fn a_did_auth_answer_failure_does_not_refuse_a_connection_setup_proof() {
+        crate::gateways::did_cache::init_shared_resolver()
+            .await
+            .unwrap();
+        let signing_key = SigningKey::from_bytes(&[73u8; 32]);
+        let mut multicodec_key = vec![0xed, 0x01];
+        multicodec_key.extend_from_slice(
+            &signing_key
+                .verifying_key()
+                .to_bytes(),
+        );
+        let key_fragment = format!("z{}", bs58::encode(multicodec_key).into_string());
+        let did = format!("did:key:{key_fragment}");
+        // Failed in both DID Auth answer pools.
+        crate::didauth::verify::remember_failed_resolution(&did, &super::channel_did_proof_config());
+        crate::didauth::verify::remember_failed_resolution(
+            &did,
+            &crate::source_auth::models::DidAuthAuthConfig {
+                allowed_dids: vec![did.clone()],
+                ..super::channel_did_proof_config()
+            },
+        );
+        let header = serde_json::json!({ "alg": "EdDSA", "kid": format!("{did}#{key_fragment}") });
+        let now = chrono::Utc::now().timestamp();
+        let payload = serde_json::json!({ "challenge": "setup-challenge", "iat": now, "exp": now + 300 });
+        let signing_input = format!(
+            "{}.{}",
+            base64url(&serde_json::to_vec(&header).unwrap()),
+            base64url(&serde_json::to_vec(&payload).unwrap())
+        );
+        let proof = format!(
+            "{signing_input}.{}",
+            base64url(
+                &signing_key
+                    .sign(signing_input.as_bytes())
+                    .to_bytes()
+            )
+        );
+
+        let verified = super::verify_channel_did_proof(&did, &proof, "setup-challenge").await;
+
+        assert!(verified.is_ok(), "{verified:?}");
     }
 }

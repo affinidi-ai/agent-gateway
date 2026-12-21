@@ -62,6 +62,16 @@ impl BootstrapConfig {
         Ok(patterns)
     }
 
+    /// Reads `didauth_throttle` from `gateway.json` when the gateway starts and
+    /// pins it: the DID Auth session store is built once, so every later
+    /// [`Self::load_network_config`], such as a reload's, takes the pinned value
+    /// instead of the file's. A change takes a restart.
+    pub fn pin_didauth_throttle(&mut self) -> anyhow::Result<crate::config::types::LoginThrottleConfig> {
+        let throttle = NetworkConfig::load_from_file(&self.config_files.gateway)?.didauth_throttle;
+        self.pinned_didauth_throttle = Some(throttle.clone());
+        Ok(throttle)
+    }
+
     /// Load network configuration from the configured path, with the
     /// `transit_token_max_lifetime_secs`, `external_consent_resource_origins`,
     /// `external_consent_issuers` and `external_consent_issuer_patterns` pinned
@@ -95,6 +105,15 @@ impl BootstrapConfig {
                  keeps until it restarts"
             );
             network_config.external_consent_issuers = issuers.clone();
+        }
+        if let Some(throttle) = &self.pinned_didauth_throttle
+            && serde_json::to_value(&network_config.didauth_throttle).ok() != serde_json::to_value(throttle).ok()
+        {
+            warn!(
+                "{network_path}: didauth_throttle differs from the value the gateway started with, which it keeps \
+                 until it restarts"
+            );
+            network_config.didauth_throttle = throttle.clone();
         }
         if let Some(patterns) = &self.pinned_external_consent_issuer_patterns
             && network_config.external_consent_issuer_patterns != *patterns
@@ -616,6 +635,62 @@ pub fn log_unchecked_audience_warnings(surfaces: &[crate::config::agent_surface:
         for warning in surface.unchecked_audience_warnings() {
             warn!("Surface '{}' ({}): {warning}", surface.name, surface.surface_id);
         }
+    }
+}
+
+/// The startup warning for a surface whose DID Auth accepts any DID.
+pub const OPEN_DID_AUTH_WARNING: &str = "DID Auth accepts any DID (no allowed_dids): anyone can start a sign-in \
+     for a DID they choose, and each answer makes the gateway fetch that DID's document. Set \
+     allowed_dids to the DIDs that may sign in";
+
+/// [`OPEN_DID_AUTH_WARNING`] for each surface whose DID Auth has an empty `allowed_dids`, and for
+/// each enabled variant whose DID Auth accepts any DID. A variant that keeps the base's caller
+/// authentication is named only when the base is not: the base's warning covers it, and fixing the
+/// base fixes it. A variant with its own is named either way, so it is still named after the base
+/// is fixed.
+pub fn open_did_auth_warnings(surfaces: &[crate::config::agent_surface::AgentSurface]) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for surface in surfaces {
+        let base_open = surface.admits_self_named_callers();
+        if base_open {
+            warnings.push(format!("Surface '{}' ({}): {OPEN_DID_AUTH_WARNING}", surface.name, surface.surface_id));
+        }
+        for variant in surface
+            .variants
+            .iter()
+            .filter(|variant| variant.enabled)
+        {
+            let own_authentication = variant
+                .overrides
+                .access_point
+                .as_ref()
+                .is_some_and(|access_point| {
+                    access_point
+                        .caller_authentication
+                        .is_some()
+                });
+            if base_open && !own_authentication {
+                continue;
+            }
+            let open = surface
+                .resolve_variant(Some(&variant.alias))
+                .is_ok_and(|served| served.admits_self_named_callers());
+            if open {
+                warnings.push(format!(
+                    "Surface '{}' ({}), variant '{}': {OPEN_DID_AUTH_WARNING}",
+                    surface.name, surface.surface_id, variant.alias
+                ));
+            }
+        }
+    }
+    warnings
+}
+
+/// Log [`open_did_auth_warnings`] for `surfaces` at `WARN`, as the gateway does once when it
+/// starts.
+pub fn log_open_did_auth_warnings(surfaces: &[crate::config::agent_surface::AgentSurface]) {
+    for warning in open_did_auth_warnings(surfaces) {
+        warn!("{warning}");
     }
 }
 
@@ -1807,6 +1882,105 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_did_auth_surface_without_allowed_dids_is_warned_about_at_startup() {
+        let surface = |id: &str, allowed: serde_json::Value| -> crate::config::agent_surface::AgentSurface {
+            serde_json::from_value(serde_json::json!({
+                "surface_id": id,
+                "name": id,
+                "access_point": {
+                    "listen_address": "0.0.0.0:8443", "route": format!("/{id}"), "protocol": "mcp",
+                    "caller_authentication": { "methods": [{
+                        "type": "did_auth",
+                        "extraction": { "source": "http_header", "field": "X-DID-Auth-Session" },
+                        "allowed_dids": allowed
+                    }] }
+                },
+                "target": { "endpoint": "https://agent.internal" }
+            }))
+            .unwrap()
+        };
+
+        let warnings = open_did_auth_warnings(&[
+            surface("open", serde_json::json!([])),
+            surface("listed", serde_json::json!(["did:example:alice"])),
+        ]);
+
+        assert_eq!(warnings, vec![format!("Surface 'open' (open): {OPEN_DID_AUTH_WARNING}")]);
+    }
+
+    #[test]
+    fn an_enabled_variant_whose_did_auth_accepts_any_did_is_warned_about_at_startup() {
+        let did_auth = |allowed: serde_json::Value| {
+            serde_json::json!({ "methods": [{
+                "type": "did_auth",
+                "extraction": { "source": "http_header", "field": "X-DID-Auth-Session" },
+                "allowed_dids": allowed
+            }] })
+        };
+        let variant = |id: &str, enabled: bool| {
+            serde_json::json!({
+                "id": id, "alias": id, "name": id, "enabled": enabled,
+                "overrides": { "access_point": { "caller_authentication": did_auth(serde_json::json!([])) } }
+            })
+        };
+        let surface: crate::config::agent_surface::AgentSurface = serde_json::from_value(serde_json::json!({
+            "surface_id": "listed",
+            "name": "listed",
+            "access_point": {
+                "listen_address": "0.0.0.0:8443", "route": "/listed", "protocol": "mcp",
+                "caller_authentication": did_auth(serde_json::json!(["did:example:alice"]))
+            },
+            "target": { "endpoint": "https://agent.internal" },
+            "variants": [variant("open", true), variant("parked", false)]
+        }))
+        .unwrap();
+
+        let warnings = open_did_auth_warnings(&[surface]);
+
+        assert_eq!(warnings, vec![format!("Surface 'listed' (listed), variant 'open': {OPEN_DID_AUTH_WARNING}")]);
+    }
+
+    #[test]
+    fn an_enabled_variant_with_its_own_open_did_auth_is_warned_about_also_when_the_base_is_open() {
+        let did_auth = |allowed: serde_json::Value| {
+            serde_json::json!({ "methods": [{
+                "type": "did_auth",
+                "extraction": { "source": "http_header", "field": "X-DID-Auth-Session" },
+                "allowed_dids": allowed
+            }] })
+        };
+        let variant = |id: &str, enabled: bool, overrides: serde_json::Value| serde_json::json!({ "id": id, "alias": id, "name": id, "enabled": enabled, "overrides": overrides });
+        let own = |allowed: serde_json::Value| serde_json::json!({ "access_point": { "caller_authentication": did_auth(allowed) } });
+        let surface: crate::config::agent_surface::AgentSurface = serde_json::from_value(serde_json::json!({
+            "surface_id": "open",
+            "name": "open",
+            "access_point": {
+                "listen_address": "0.0.0.0:8443", "route": "/open", "protocol": "mcp",
+                "caller_authentication": did_auth(serde_json::json!([]))
+            },
+            "target": { "endpoint": "https://agent.internal" },
+            "variants": [
+                variant("own-open", true, own(serde_json::json!([]))),
+                variant("own-listed", true, own(serde_json::json!(["did:example:alice"]))),
+                variant("inherits", true, serde_json::json!({})),
+                variant("parked", false, own(serde_json::json!([]))),
+            ]
+        }))
+        .unwrap();
+
+        let warnings = open_did_auth_warnings(&[surface]);
+
+        // A variant that keeps the base's DID Auth is covered by the base's warning.
+        assert_eq!(
+            warnings,
+            vec![
+                format!("Surface 'open' (open): {OPEN_DID_AUTH_WARNING}"),
+                format!("Surface 'open' (open), variant 'own-open': {OPEN_DID_AUTH_WARNING}"),
+            ]
+        );
+    }
+
     /// A stored DID Auth session TTL above the longest loads, named in one line
     /// at startup with the TTL its sessions are held to; a save of it is refused.
     #[test]
@@ -2137,6 +2311,48 @@ mod tests {
             None,
             "a list added after startup takes a restart"
         );
+    }
+
+    /// The DID Auth session store builds its throttles once, so a reload keeps
+    /// the `didauth_throttle` the gateway started with.
+    #[test]
+    fn the_didauth_throttle_is_pinned_when_the_gateway_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let gateway_json = dir
+            .path()
+            .join("gateway.json");
+        let write = |requests: u32| {
+            let config = serde_json::json!({
+                "did": { "domain": "test.local" },
+                "webauthn": { "rp_id": "localhost", "external_origin": "https://localhost" },
+                "integration": { "types": [], "categories": [] },
+                "listeners": [],
+                "routes": {},
+                "didauth_throttle": { "enabled": true, "per_ip": { "requests": requests, "window_secs": 60 } }
+            });
+            std::fs::write(&gateway_json, config.to_string()).unwrap();
+        };
+        let mut bootstrap: BootstrapConfig =
+            toml::from_str(&crate::render_default_bootstrap_toml("", "").unwrap()).unwrap();
+        bootstrap.config_files.gateway = gateway_json
+            .to_string_lossy()
+            .into_owned();
+        write(5);
+        assert_eq!(
+            bootstrap
+                .pin_didauth_throttle()
+                .unwrap()
+                .per_ip
+                .requests,
+            5
+        );
+        write(1);
+        let reloaded = bootstrap
+            .load_network_config()
+            .unwrap()
+            .didauth_throttle;
+        assert!(reloaded.enabled);
+        assert_eq!(reloaded.per_ip.requests, 5, "a change takes a restart");
     }
 
     /// Provider create and surface save read `external_consent_resource_origins`

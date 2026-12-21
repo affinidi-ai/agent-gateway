@@ -244,6 +244,21 @@ gateway set is evicted wholesale if any member fails to resolve or compile. A su
 OPA enabled but no compiled policy (or no policy engine) denies its requests on the direct
 and fabric paths alike, recorded as decision `error`.
 
+Rego size and nesting: every compile site (save, simulate, assignment validation, boot and
+recompile) first refuses a policy over 128 KiB, nested deeper than 64 levels, or with more than 500
+operators chained in one expression. Each bracket and each `-` in an unbroken run of unary minus
+signs (a comment between them is whitespace) counts as a level, and the operators of one
+expression (`+ - * / % | & < > = !`, each `.` field access, each `[` that indexes a term, `in` and `not`) count together until a comma or semicolon at the same
+bracket level or a line break that ends a statement (a line that does not end in an operator, `.`, `in`, `not` or
+comma and whose next line does not start with an operator, `-`, `.`, `[` or `in`; the count of an enclosing expression stays in
+the total while a bracketed term inside it is open), because the Rego parser recurses without a limit on nesting and builds a
+chain `a + b + c ...` as a tree as deep as the chain is long, which evaluating and dropping the
+policy walk again; a stack overflow aborts the process. A stored policy over
+the limits that compiled before an upgrade fails closed on load like any other compile failure:
+a gateway policy denies every request for that gateway, a global assignment that is not
+monitor-only fails its plane closed appliance-wide, and the policy has to be shortened and saved
+again.
+
 Change-control endpoints: `GET /v1/policy-definitions[/{id}[/versions|/impact]]`,
 `POST /v1/policy-definitions/{id}/simulate` (dry-run), `GET`/`PUT
 /v1/policy-assignments` (appliance-wide set).
@@ -387,7 +402,7 @@ per-object policy** at the inbound PEPs (fabric gateway + fabric surface in
 paths the surface global runs on every request, even when the surface's own OPA is
 disabled or the path is a public discovery endpoint). Each
 `GlobalAssignment` supports `monitor_only` (evaluated + audited with version/hash,
-never blocking) for safe rollout; the set is **fail-closed** (a broken-to-compile
+never blocking) for safe rollout, though an assignment of a policy over the Rego size and nesting limits is refused in monitor-only mode too, since it would never compile and so never be evaluated; the set is **fail-closed** (a broken-to-compile
 or missing enforced member denies that plane, monitor-only exempt) and recompiles
 live when a referenced definition is edited. Deleting a definition removes it from
 every plane's global assignments (`global_policies/global.json`). `GET
@@ -608,10 +623,9 @@ A Transit Point with its own `trust_recorder` writes its managed agent's records
 background on every request except a discovery read, without waiting, so the agent is
 recognised once those records exist, which may be after its first call. It writes before the
 Trust Check and policy, so a call policy refuses is recorded too. A record the operator removes
-is written again by the next call through any Transit Point that records the same agent in that
-registry; one made inactive is written again only if the registry accepts the create, and a
-registry that answers with a conflict leaves it inactive. To turn recognition off, remove that
-recorder entry as well. See [Transit Point Trust Recorder](SOURCE_AUTH.md#transit-point-trust-recorder).
+is written again, and one made inactive is updated, by a call through any Transit Point that
+records the same agent in that registry, within five minutes of the gateway last seeing the
+record. To turn recognition off, remove that recorder entry as well. See [Transit Point Trust Recorder](SOURCE_AUTH.md#transit-point-trust-recorder).
 
 Managed-agent elements run on A2A, AP2, MCP and HTTP Transit Points, including `fabric://`
 ones, and not on discovery reads. Each query is a `trust_check` record with `leg`

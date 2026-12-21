@@ -849,6 +849,12 @@ impl GatewayAdminClient {
             .await
     }
 
+    /// The notifications of the administrator this client is signed in as.
+    pub async fn notifications(&self) -> Result<Vec<Value>> {
+        self.send_json::<(), _>(Method::GET, "/v1/notifications", None)
+            .await
+    }
+
     pub async fn find_self_gateway(&self) -> Result<GatewayRecord> {
         let gateways = self.list_gateways().await?;
         gateways
@@ -1626,6 +1632,21 @@ pub struct GatewayRecord {
     /// Surfaces exposed to a Remote record in `list` mode.
     #[serde(default, rename = "exposed_channels")]
     pub exposed_surfaces: Vec<String>,
+    /// The DIDComm envelope the peer last used toward this gateway, once it has sent a
+    /// post-quantum one.
+    #[serde(default)]
+    pub peer_envelope: Option<PeerEnvelopeRecord>,
+    /// Whether this gateway's DIDComm identities on the connection publish ML-KEM-1024
+    /// (`post_quantum`, `classical` or `needs_webvh_domain`).
+    #[serde(default)]
+    pub didcomm_key_agreement: Option<String>,
+}
+
+/// A Remote gateway's `peer_envelope`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PeerEnvelopeRecord {
+    pub last_envelope: String,
+    pub downgrades: u64,
 }
 
 /// Response of `POST /v1/gateways/{id}/issuer`.

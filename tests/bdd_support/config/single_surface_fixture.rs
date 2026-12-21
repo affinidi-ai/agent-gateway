@@ -60,6 +60,10 @@ pub struct SurfaceConfigBuilder {
     pub target_base_path: Option<String>,
     pub mcp_proxy_target: Option<McpProxyTargetFixture>,
     pub a2a_proxy_target: Option<A2aProxyTargetFixture>,
+    /// The gateway runs without `AG_ALLOW_LOCAL_A2A_PROXY`, so the A2A proxy's loopback Target
+    /// service is a host outside the Direct Line service, as a proxy stored before the host rule
+    /// can be.
+    pub a2a_proxy_without_local_dial: bool,
     pub custom_metadata: Option<SurfaceCustomMetadataConfig>,
     pub credential_delegation: Option<SurfaceCredentialDelegationConfig>,
     pub oauth_provider_base_url: Option<String>,
@@ -99,6 +103,9 @@ pub struct SurfaceConfigBuilder {
     pub transit_token_lifetime_secs: Option<u64>,
     /// The appliance's `transit_token_max_lifetime_secs` in `gateway.json`.
     pub transit_token_max_lifetime_secs: Option<u64>,
+    /// `gateway.json` limits each client address to this many DID Auth challenge requests, and as
+    /// many answers, a minute, and trusts a loopback proxy to report the client's address.
+    pub didauth_requests_per_minute: Option<u32>,
     /// `sts.id_jag_max_lifetime_secs` in `gateway.json`: the longest remaining lifetime an
     /// ID-JAG presented for redemption may have.
     pub sts_id_jag_max_lifetime_secs: Option<u64>,
@@ -137,6 +144,8 @@ pub struct SurfaceConfigBuilder {
     pub logs_at_info: bool,
     /// The gateway's `did.signing_key_algorithm`; the harness pins `ed25519` when absent.
     pub signing_key_algorithm: Option<&'static str>,
+    /// The gateway's `did.key_agreement_algorithm`; the gateway's default when absent.
+    pub key_agreement_algorithm: Option<&'static str>,
     /// The tenant that owns the surface; appliance-wide when absent.
     pub tenant_id: Option<String>,
     /// The `[credential_policy]` rules the gateway starts with set to `enforce`.
@@ -360,6 +369,7 @@ impl Default for SurfaceConfigBuilder {
             target_base_path: None,
             mcp_proxy_target: None,
             a2a_proxy_target: None,
+            a2a_proxy_without_local_dial: false,
             protected_resource: None,
             outbound_public_origin: false,
             outbound_client_certificates: None,
@@ -390,6 +400,7 @@ impl Default for SurfaceConfigBuilder {
             transit_source_auth: false,
             transit_token_lifetime_secs: None,
             transit_token_max_lifetime_secs: None,
+            didauth_requests_per_minute: None,
             sts_id_jag_max_lifetime_secs: None,
             didwebvh_identity: None,
             caller_trust_check_list: Vec::new(),
@@ -404,6 +415,7 @@ impl Default for SurfaceConfigBuilder {
             feature_flags_on: Vec::new(),
             logs_at_info: false,
             signing_key_algorithm: None,
+            key_agreement_algorithm: None,
             tenant_id: None,
             enforced_credential_rules: Vec::new(),
             token_request_timeout_secs: None,
@@ -677,6 +689,12 @@ pub enum SurfaceSourceAuthConfig {
     JwtBearer(JwtSourceAuthConfig),
     ApiKey(ApiKeySourceAuthConfig),
     ApiKeyProvider(ApiKeyProviderSourceAuthConfig),
+    DidAuth(DidAuthSourceAuthConfig),
+}
+
+#[derive(Debug, Clone)]
+pub struct DidAuthSourceAuthConfig {
+    pub header_name: String,
 }
 
 #[derive(Debug, Clone)]
@@ -1052,7 +1070,9 @@ mod tests {
                 assert_eq!(config.jwks_url, "https://issuer.example/.well-known/jwks.json");
                 assert_eq!(config.issuer, "https://issuer.example");
             }
-            super::SurfaceSourceAuthConfig::ApiKey(_) | super::SurfaceSourceAuthConfig::ApiKeyProvider(_) => {
+            super::SurfaceSourceAuthConfig::ApiKey(_)
+            | super::SurfaceSourceAuthConfig::ApiKeyProvider(_)
+            | super::SurfaceSourceAuthConfig::DidAuth(_) => {
                 panic!("expected JWT Bearer config");
             }
         }
@@ -1062,7 +1082,9 @@ mod tests {
                 assert_eq!(config.secret_id, "secret");
                 assert_eq!(config.valid_key, "valid");
             }
-            super::SurfaceSourceAuthConfig::JwtBearer(_) | super::SurfaceSourceAuthConfig::ApiKeyProvider(_) => {
+            super::SurfaceSourceAuthConfig::JwtBearer(_)
+            | super::SurfaceSourceAuthConfig::ApiKeyProvider(_)
+            | super::SurfaceSourceAuthConfig::DidAuth(_) => {
                 panic!("expected API Key config");
             }
         }
@@ -1074,7 +1096,9 @@ mod tests {
                 assert_eq!(config.client_id, "client");
                 assert_eq!(config.valid_key, "valid");
             }
-            super::SurfaceSourceAuthConfig::JwtBearer(_) | super::SurfaceSourceAuthConfig::ApiKey(_) => {
+            super::SurfaceSourceAuthConfig::JwtBearer(_)
+            | super::SurfaceSourceAuthConfig::ApiKey(_)
+            | super::SurfaceSourceAuthConfig::DidAuth(_) => {
                 panic!("expected API Key Provider config")
             }
         }

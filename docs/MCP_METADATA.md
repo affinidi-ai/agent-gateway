@@ -1883,13 +1883,17 @@ allows 128 receiving and 128 sending stream registrations, with 8 request stream
 are additionally bounded, at 512 per allowed stream, with a share per peer and per tenant. See [Framed Fabric limits](#framed-fabric-limits). Capability negotiation intersects supported features
 and byte limits. Both send and receive registrations retain that immutable
 agreement and check every frame against it; senders split at the smaller peer
-chunk limit. The DIDComm sender checks the actual encrypted payload against
+chunk limit. The DIDComm sender, on an ML-DSA-87 gateway signing each frame, checks the actual encrypted payload against
 `a2a.fabric_stream_max_envelope_bytes` before sending. The setting is optional.
 When set it must be from 65536 to 1048576 bytes and no larger than
 `a2a.sdk_inbound_cache_bytes`. When unset the limit is 131072 bytes, or the SDK
 inbound cache size when that is smaller, and no range check applies, so a
 bootstrap config without the setting loads whatever its cache size; generated
-bootstrap configs omit it. Operators must align this budget with their
+bootstrap configs omit it. Signing a frame with ML-DSA-87 base64url-encodes it inside the
+encrypted envelope, so the largest frame takes 97,522 bytes signed (99,726 with the hybrid ML-KEM envelope) and 66,823 unsigned: both
+exceed the 65536-byte minimum, and an ML-DSA-87 gateway needs a limit of at least 100000
+(a small `a2a.sdk_inbound_cache_bytes` caps it too); the 131072-byte default fits. Ed25519
+gateways send unsigned. Operators must align this budget with their
 mediator's envelope limit; real mediator overhead and throughput remain
 conformance requirements, not an assumption established by the unit tests.
 

@@ -470,8 +470,9 @@ lazy_static! {
     };
 
     /// DID Auth `POST /authenticate` outcomes (labeled by surface_id + result).
-    /// `result` = `ok` | one of the `DidAuthVerifyError::code()` values
+    /// `result` = `ok` | one of the `DidAuthVerifyError::metric_label()` values
     /// (`malformed_jws`, `algorithm_rejected`, `kid_mismatch`, `resolver_error`,
+    /// `resolver_recently_failed`, `resolver_busy`,
     /// `verification_method_not_found`, `unsupported_verification_method`,
     /// `bad_signature`, `malformed_payload`, `challenge_mismatch`,
     /// `iat_out_of_range`, `expired`, `audience_mismatch`, `did_not_allowed`).
@@ -1111,12 +1112,13 @@ pub fn track_didauth_challenge_issued(surface_id: &str) {
 /// Track a DID Auth `POST /authenticate` outcome.
 ///
 /// `result` = `ok` on success, or one of the
-/// [`crate::didauth::verify::DidAuthVerifyError::code()`] values
+/// [`crate::didauth::verify::DidAuthVerifyError::metric_label()`] values
 /// (`bad_signature`, `challenge_mismatch`, …).
 ///
 /// `duration_secs = None` skips the histogram observation (used when the
 /// request short-circuits before any signature-verification work — e.g. the
-/// `did_not_allowed` allow-list check on the challenge endpoint).
+/// `did_not_allowed` allow-list check, a missing challenge, or an answer
+/// refused before admission to DID resolution).
 pub fn track_didauth_authenticate(
     surface_id: &str,
     result: &str,

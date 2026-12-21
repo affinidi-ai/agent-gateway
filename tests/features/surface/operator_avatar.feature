@@ -1,0 +1,17 @@
+Feature: An avatar is stored only as the image its bytes are
+  An operator's avatar upload is judged by the bytes the file starts with, not by the type it
+  is sent as. A PNG, JPEG, GIF or WebP image is stored, and served, as what it is. Anything
+  else, SVG documents included, is refused and not stored.
+
+  Background:
+    Given operator "pete" has the "poweruser" role
+
+  Scenario: An image sent under another type is stored and served as the image it is
+    When operator "pete" uploads a PNG image as their avatar, sent as "text/html"
+    Then the admin API response status is 200
+    And the avatar of operator "pete" is served as "image/png"
+
+  Scenario: An SVG document is not stored as an avatar
+    When operator "pete" uploads an SVG document as their avatar, sent as "image/png"
+    Then the admin API response status is 400
+    And operator "pete" has no avatar they uploaded

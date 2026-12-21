@@ -2129,6 +2129,12 @@ mod tests {
         assert_eq!(result.credentials[0].identity_fields["region"], json!("eu"));
     }
 
+    /// `key`'s did:key in the spec's ML-DSA form, `did:key:u…`.
+    fn ml_dsa_87_did_key(key: &crate::vta::control_key::ControlKey) -> String {
+        let (codec, bytes) = affinidi_encoding::decode_multikey_checked(&key.public_key_multibase()).unwrap();
+        affinidi_encoding::did_key::encode(codec.to_u64(), &bytes)
+    }
+
     /// A credential carrying an `mldsa87-jcs-2024` proof by its issuer's
     /// ML-DSA-87 key, as a trust agent context signs one through
     /// `keys/sign-document/0.3`.
@@ -2137,14 +2143,14 @@ mod tests {
         key: &crate::vta::control_key::ControlKey,
         signer: &crate::vta::control_key::ControlKey,
     ) -> Value {
-        let did = format!("did:key:{}", key.public_key_multibase());
+        let did = ml_dsa_87_did_key(key);
         let mut credential = unsigned_agent_vc(subject_did, &did);
         let config = json!({
             "@context": credential["@context"],
             "type": "DataIntegrityProof",
             "cryptosuite": "mldsa87-jcs-2024",
             "created": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-            "verificationMethod": format!("{did}#{}", key.public_key_multibase()),
+            "verificationMethod": affinidi_encoding::did_key::vm_id(&did).unwrap(),
             "proofPurpose": "assertionMethod",
         });
         credential["proof"] = crate::identity::ssi::di_jcs::ml_dsa_87_jcs_proof(&credential, config, signer).await;
@@ -2163,7 +2169,7 @@ mod tests {
             .expect("an ML-DSA-87 credential in an RDFC presentation must verify");
 
         assert_eq!(result.credentials.len(), 1);
-        assert_eq!(result.credentials[0].issuer_did, format!("did:key:{}", issuer.public_key_multibase()));
+        assert_eq!(result.credentials[0].issuer_did, ml_dsa_87_did_key(&issuer));
         assert_eq!(result.credentials[0].identity_fields["region"], json!("eu"));
     }
 

@@ -1046,6 +1046,16 @@ impl TrustRegistryListenerManager {
             .clone()
     }
 
+    /// The DID resolvers the connections' clients pack messages with.
+    pub async fn tdk_states(&self) -> Vec<Arc<affinidi_tdk_common::TDKSharedState>> {
+        self.connections
+            .read()
+            .await
+            .values()
+            .map(|connection| Arc::clone(connection.client.tdk_state()))
+            .collect()
+    }
+
     /// Attach the dashboard WebSocket broadcaster so stream readers can push
     /// connection-status changes. Called once during orchestrator init.
     pub async fn set_ws_state(
@@ -2367,6 +2377,19 @@ impl TrustRegistryListenerManager {
     ) -> Result<TrAdminRecordResponse, TrustRegistryError> {
         let response = self
             .send_with_reconnect(registry, &RegistryOperation::CreateRecord(record), self.default_timeout)
+            .await?;
+
+        parse_registry_response(response)
+    }
+
+    /// Replace the record a trust registry holds under `record`'s key
+    pub async fn update_record(
+        &self,
+        registry: RegistryAddress<'_>,
+        record: &TrAdminRecordRequest,
+    ) -> Result<TrAdminRecordResponse, TrustRegistryError> {
+        let response = self
+            .send_with_reconnect(registry, &RegistryOperation::UpdateRecord(record), self.default_timeout)
             .await?;
 
         parse_registry_response(response)
@@ -7384,7 +7407,7 @@ mod tests {
             .did_document(document)
             .parameters(parameters)
             // A minute ago, so an entry a test adds now has a later versionTime.
-            .version_time((chrono::Utc::now() - chrono::Duration::minutes(1)).fixed_offset());
+            .version_time(std::time::SystemTime::from(chrono::Utc::now() - chrono::Duration::minutes(1)));
         for (witness_did, witness_key) in witnesses {
             config = config.witness_secret(witness_did.clone(), witness_key.clone());
         }

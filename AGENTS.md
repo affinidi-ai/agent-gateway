@@ -82,6 +82,10 @@ Frontend work spans two concerns:
 
 For frontend work under `www/default/` (the current dashboard shipped to users), use the scoped frontend instructions at [`www/default/AGENTS.md`](www/default/AGENTS.md).
 
+The profile page's avatar picker takes only what the gateway's avatar upload accepts, a PNG, JPEG,
+GIF or WebP image of up to 2 MB, and says so; see _Profile page_ in
+[`www/default/AGENTS.md`](www/default/AGENTS.md#profile-page).
+
 Theme styles hang off `body.dark-theme`, never `prefers-color-scheme`, and text and icons use the text-safe colour tokens (`--warning-text`, `--success-text`, `--danger-text`, `--accent-blue-text`, `--muted-text`) with `--*-solid` backgrounds under white text, so normal text keeps 4.5:1 in both themes; see working rules 9 and 10 in [`www/default/AGENTS.md`](www/default/AGENTS.md#working-rules).
 
 Laptop viewport rules (the Audit Log stacking breakpoint and scroll on select, wrapping badges in list tables, and the page header and chart rules for Tasks, Metrics, Identities and Connection Points) live under _Laptop layouts_ in [`www/default/AGENTS.md`](www/default/AGENTS.md#laptop-layouts).
@@ -195,6 +199,14 @@ The Surface Builder labels an Access Point's URL **Entry point URL**, with a cop
 Access Point panel and on the canvas, and names a new surface `<protocol>_surface_<n>`; see
 _Surface Builder_ in [`www/default/AGENTS.md`](www/default/AGENTS.md#surface-builder).
 
+The surface editor keeps unsaved changes as a draft in this browser, per signed-in user, until
+**Save and apply** or **Discard changes**; the gateway serves the last saved version meanwhile.
+The editor header and the Surfaces list's Status column show the saved state (Ready, Draft or
+Disabled) with the count of unsaved changes, the header says "Lost if you leave" while the changes
+are kept nowhere, the list shows each never-saved surface as a Draft row, and Sign Out first warns
+how many drafts it deletes. See
+_Drafts_ in [`www/default/AGENTS.md`](www/default/AGENTS.md#drafts).
+
 The Surface Builder's inbound Identity **From API Key** shows no key picker, since each caller is
 identified by the API key it presents, and blocks Save unless a Caller Context method is API Key
 or API Key Provider. An inbound **From JWT Claims** blocks Save unless a Caller Context method is
@@ -239,6 +251,11 @@ enabled and nothing is chosen, and is saved only after a confirmation dialog tha
 changing the gateway signer does. See
 _Verifiable Trust Agent tab and Gateway signing_ in
 [`www/default/AGENTS.md`](www/default/AGENTS.md#verifiable-trust-agent-tab-and-gateway-signing).
+
+A remote gateway on the Gateways list whose `didcomm_key_agreement` is `classical` shows a
+`gateways.edit` user **Make DIDComm PQC safe**, which confirms and posts to
+`POST /v1/gateways/{id}/didcomm/ml-kem`; `needs_webvh_domain` says ML-KEM is not yet supported for did:peer and did:key connection points.
+See [`docs/FABRIC.md`](docs/FABRIC.md#moving-a-connection-to-ml-kem-key-agreement).
 
 Wherever a signing key is chosen (a surface, an issuer, Gateway signing) the field is **Signing key
 source**, with **Gateway secret** and **Verifiable Trust Agent**, which picks a connected agent.
@@ -308,6 +325,12 @@ re-created with `send_resource: false`; see _Credential provider editor_ in
 The secret editor has one save button and never shows a stored secret value, and deleting a
 secret that other resources use asks first and can force the delete; see
 _Secret editor_ in [`www/default/AGENTS.md`](www/default/AGENTS.md#secret-editor).
+
+The Secrets page's API Keys tab says, above its list and empty state, that its keys are checked
+only where caller authentication is **API Key (provider)**, in a Caller Context or on a Transit
+Point, with a link to that method's docs; the Create API Key dialog and the Caller Context
+editor say which API key method checks which keys. See _API Keys tab_ in
+[`www/default/AGENTS.md`](www/default/AGENTS.md#api-keys-tab).
 
 Deleting an API key on the Secrets page or the API key page opens a confirmation dialog that
 says surfaces using the key stop working until another key is picked, and deletes only after

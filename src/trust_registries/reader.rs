@@ -42,6 +42,7 @@ pub(crate) async fn run(
 ) {
     info!("TR reader: starting for '{}'", trust_registry_id);
     record_approval_of_connected(&trust_registry_id, &store).await;
+    let downgrade_receiver = format!("Trust registry connection '{trust_registry_id}'");
 
     loop {
         let connection = {
@@ -60,11 +61,23 @@ pub(crate) async fn run(
             .live_stream_next(READ_WAIT, true)
             .await
         {
-            Ok(Some((message, _metadata))) => {
+            Ok(Some((message, metadata))) => {
                 // Sender identity is verified natively by the SDK's authcrypt-only
                 // UnpackPolicy (anoncrypt/plaintext envelopes are purged at pickup),
                 // so any message delivered here has a cryptographically verified
                 // `from`.
+                if crate::gateways::peer_envelope::check_inbound(
+                    &downgrade_receiver,
+                    &metadata,
+                    connection
+                        .client
+                        .ml_kem_identity(),
+                    |sender| sent_by_registry(&connection, Some(sender)),
+                )
+                .await
+                {
+                    continue;
+                }
                 handle_message(message, &connection, &store, &ws_state).await;
             }
             Ok(None) => {

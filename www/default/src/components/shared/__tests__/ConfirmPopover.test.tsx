@@ -42,6 +42,26 @@ describe('ConfirmPopover', () => {
     expect(dialog).toHaveTextContent('This cannot be undone.');
   });
 
+  it('shows only its title and buttons when it has no body', async () => {
+    const anchor = document.createElement('button');
+    document.body.appendChild(anchor);
+    anchors.push(anchor);
+    render(
+      <ConfirmPopover
+        anchor={anchor}
+        testId="thing-discard-confirm"
+        title="Discard thing?"
+        confirmLabel="Discard"
+        onConfirm={jest.fn()}
+        onCancel={jest.fn()}
+      />
+    );
+
+    const dialog = await screen.findByRole('dialog', { name: 'Discard thing?' });
+
+    expect(dialog).toHaveTextContent(/^Discard thing\?CancelDiscard$/);
+  });
+
   it('confirms on the confirm button and cancels on Cancel', async () => {
     const { onConfirm, onCancel } = renderPopover();
 

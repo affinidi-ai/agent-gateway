@@ -283,6 +283,70 @@ describe('SecretsPage secret delete', () => {
   });
 });
 
+describe('SecretsPage API Keys tab', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockFetchByUrl();
+  });
+
+  const expectProviderNote = async () => {
+    expect(await screen.findByTestId('api-keys-provider-note')).toHaveTextContent(
+      'Use these keys to identify the callers of a surface. A surface checks them only where caller authentication is set to API Key (provider): in its Caller Context or on a Transit Point.'
+    );
+    const link = screen.getByTestId('api-keys-provider-docs-link');
+    expect(link).toHaveTextContent('About API Key (provider)');
+    expect(link).toHaveAttribute(
+      'href',
+      'https://docs.affinidi.com/products/affinidi-trust-fabric/agent-gateway/reference/surfaces/caller-context/#method-api-key-provider'
+    );
+  };
+
+  const expectNoteBefore = (element: HTMLElement) => {
+    expect(
+      screen.getByTestId('api-keys-provider-note').compareDocumentPosition(element) &
+        Node.DOCUMENT_POSITION_FOLLOWING
+    ).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+  };
+
+  it('says which caller authentication checks the keys, above an empty list', async () => {
+    renderAt('/secrets?tab=api-keys');
+
+    const emptyState = await screen.findByText('No API keys yet');
+    await expectProviderNote();
+    expectNoteBefore(emptyState);
+  });
+
+  it('keeps the note once keys exist', async () => {
+    (apiClient.listAllApiKeys as jest.Mock).mockResolvedValue([
+      {
+        key_id: 'atgk_named',
+        agent_id: 'owner-a',
+        client_id: 'client-a',
+        status: 'active',
+        created_at: '2026-07-01T10:00:00Z',
+      },
+    ]);
+    renderAt('/secrets?tab=api-keys');
+
+    const row = await screen.findByTestId('api-keys-row-atgk_named');
+    await expectProviderNote();
+    expectNoteBefore(row);
+  });
+
+  it('says in the create dialog what the key is for and which method checks it', async () => {
+    renderAt('/secrets?tab=api-keys');
+
+    await userEvent.click(await screen.findByTestId('api-keys-add-button'));
+
+    expect(
+      screen.getByText(/This key identifies one caller on the surface you pick below\./)
+    ).toHaveTextContent(
+      'This key identifies one caller on the surface you pick below. For the surface to check it, set caller authentication to API Key (provider), in its Caller Context or on a Transit Point.'
+    );
+    expect(screen.queryByText(/This creates a secret key an external client/)).toBeNull();
+  });
+});
+
 describe('SecretsPage API key delete', () => {
   beforeEach(() => {
     jest.clearAllMocks();

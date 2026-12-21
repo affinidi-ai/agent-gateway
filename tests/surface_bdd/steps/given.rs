@@ -26,9 +26,9 @@ use crate::bdd_support::policies::{
 };
 use crate::world::{
     ApiKeyProviderSourceAuthConfig, ApiKeySourceAuthConfig, CallerKeyFixture, CredentialProviderKind,
-    DelegatedCredentialInjection, JwtSourceAuthConfig, MIRROR_COLLABORATOR_KEY, RequestPolicyFixture,
-    SurfaceCredentialDelegationConfig, SurfaceSourceAuthConfig, SurfaceTargetAuthConfig, SurfaceTransitPointConfig,
-    SurfaceWorld, TransitPointHeaderMetadataMappingRow, TransitPointManagedIdentityConfig,
+    DelegatedCredentialInjection, DidAuthSourceAuthConfig, JwtSourceAuthConfig, MIRROR_COLLABORATOR_KEY,
+    RequestPolicyFixture, SurfaceCredentialDelegationConfig, SurfaceSourceAuthConfig, SurfaceTargetAuthConfig,
+    SurfaceTransitPointConfig, SurfaceWorld, TransitPointHeaderMetadataMappingRow, TransitPointManagedIdentityConfig,
     mcp_identity_schema_with_field, select_identity_schema_field,
 };
 use tracing::log::Level;
@@ -2678,6 +2678,24 @@ fn a2a_surface_exists_for_route_targeting_a2a_proxy(
         .register_surface_with_target(&surface_name, "a2a", Some(&world.surface_config.route), None);
 }
 
+#[given(expr = "A2A proxy {string} was stored with a base URL outside the Direct Line service")]
+fn a2a_proxy_was_stored_outside_the_direct_line_service(
+    world: &mut SurfaceWorld,
+    proxy_name: String,
+) {
+    let proxy = world
+        .surface_config
+        .a2a_proxy_target
+        .as_ref()
+        .unwrap_or_else(|| panic!("A2A proxy '{proxy_name}' must be configured first"));
+    assert_eq!(proxy.proxy_id, proxy_name, "the proxy name must match the configured A2A proxy");
+    // Its base URL is the loopback Target service, which is outside the Direct Line service once
+    // the gateway's local dial switch is off.
+    world
+        .surface_config
+        .a2a_proxy_without_local_dial = true;
+}
+
 #[given(expr = "A2A proxy {string} is disabled")]
 fn a2a_proxy_is_disabled(
     world: &mut SurfaceWorld,
@@ -3046,6 +3064,9 @@ fn source_auth_fixture(auth_type: &str) -> SurfaceSourceAuthConfig {
             key_id: "bdd-provider-key".to_string(),
             client_id: "bdd-client".to_string(),
             valid_key: "bdd-valid-api-key".to_string(),
+        }),
+        "DID Auth" => SurfaceSourceAuthConfig::DidAuth(DidAuthSourceAuthConfig {
+            header_name: "X-DID-Session".to_string(),
         }),
         other => panic!("unsupported auth type: {}", other),
     }

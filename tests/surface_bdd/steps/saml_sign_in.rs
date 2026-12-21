@@ -100,3 +100,46 @@ fn browser_is_not_redirected(world: &mut SurfaceWorld) {
         answer.headers
     );
 }
+
+/// The SAML assertion consumer endpoint, which takes the identity provider's answer.
+const SAML_ACS: &str = "/api/saml/acs";
+
+async fn post_to_the_saml_acs(
+    world: &mut SurfaceWorld,
+    form: String,
+) {
+    ensure_gateway_running(world).await;
+    let response = browser()
+        .post(gateway_url(world, SAML_ACS))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(form)
+        .send()
+        .await
+        .expect("the SAML assertion consumer endpoint");
+    record_sign_in_link_answer(world, response).await;
+}
+
+#[when("a SAML response larger than the gateway reads is posted to the sign-in endpoint")]
+async fn oversize_saml_response_is_posted(world: &mut SurfaceWorld) {
+    post_to_the_saml_acs(world, format!("SAMLResponse={}", "A".repeat(300 * 1024))).await;
+}
+
+#[when("a sign-in form larger than the gateway accepts is posted to the sign-in endpoint")]
+async fn oversize_form_is_posted(world: &mut SurfaceWorld) {
+    post_to_the_saml_acs(world, format!("SAMLResponse={}", "A".repeat(1_000_000))).await;
+}
+
+#[then("the browser is not given a session")]
+fn browser_is_not_given_a_session(world: &mut SurfaceWorld) {
+    let answer = world
+        .caller_response
+        .as_ref()
+        .expect("the gateway answered");
+    assert!(
+        !answer
+            .headers
+            .contains_key("set-cookie"),
+        "{:?}",
+        answer.headers
+    );
+}

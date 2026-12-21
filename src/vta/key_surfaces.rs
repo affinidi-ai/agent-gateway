@@ -172,6 +172,22 @@ pub fn surfaces(vta_enabled: bool) -> Vec<KeySurface> {
             migrated: Some(false),
         },
         KeySurface {
+            id: "connection_point_didcomm_signing_keys",
+            name: "Connection Point ML-DSA-87 DIDComm signing keys",
+            disposition: Disposition::Stays,
+            severity: Severity::Forgery,
+            location: "_storage/gateways/{id}/connection-points/{cp_id}/, only for did:web and did:webvh \
+                       points created on an ML-DSA-87 gateway",
+            forgeable: "DIDComm messages signed as that Connection Point, and its mediator login. Peers \
+                        authenticate a sender by key agreement and do not use the signature, so it is \
+                        non-repudiation evidence, not a sender check",
+            rationale: "Stays: the messaging library signs with the key it is handed, so the key is \
+                        held on this host whatever signs for the gateway's tokens. It is the same \
+                        material as the pairing's other keys, and the DIDComm signing of a gateway \
+                        whose Gateway signing is a trust agent is therefore still local.",
+            migrated: Some(false),
+        },
+        KeySurface {
             id: "vta_control_key",
             name: "VTA control key",
             disposition: Disposition::Stays,
@@ -351,6 +367,19 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The ML-DSA-87 DIDComm signing keys stay on the host and say so, so the inventory does not
+    /// imply that a trust agent signs a connection point's messages.
+    #[test]
+    fn the_connection_point_signing_keys_are_recorded_as_staying_local() {
+        let surface = surfaces(true)
+            .into_iter()
+            .find(|s| s.id == "connection_point_didcomm_signing_keys")
+            .expect("the connection point signing keys must be inventoried");
+        assert_eq!(surface.disposition, Disposition::Stays);
+        assert_eq!(surface.migrated, Some(false));
+        assert!(!residual_exceptions(true).contains(&surface.id));
     }
 
     /// The control key is the irreducible residue and must stay visible: it is

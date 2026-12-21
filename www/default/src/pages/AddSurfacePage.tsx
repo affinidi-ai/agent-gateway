@@ -14,7 +14,15 @@ import {
 } from '../components/surface-builder/elements/saveWarnings';
 import { useSurfaceBuilder } from '../components/surface-builder/hooks/useSurfaceBuilder';
 import { useSaveShortcut } from '../components/surface-builder/hooks/useSaveShortcut';
-import { useDiscardWithUndo } from '../components/surface-builder/hooks/useDiscardWithUndo';
+import {
+  useSurfaceDraft,
+  type UseSurfaceDraftResult,
+} from '../components/surface-builder/hooks/useSurfaceDraft';
+import { useDraftOwner } from '../context/DraftOwnerContext';
+import { configTextOf, readDraft, withConfigText } from '../utils/surfaceDrafts';
+import { hasPendingCredential } from '../components/surface-builder/elements/pendingCredential';
+import { applyConfigText } from '../components/surface-builder/configText';
+import { withoutNodePositions } from '../utils/surfaceDirtySignature';
 import SurfaceFormShell, {
   type SurfaceFormView,
 } from '../components/surface-builder/SurfaceFormShell';
@@ -36,6 +44,7 @@ import { hydrateSurfaceCanvas } from '../components/surface-builder/nodesFromSur
 import {
   fetchRoutingConfig,
   buildDefaultAccessPointConfig,
+  type RoutingConfig,
 } from '../components/surface-builder/elements/access-point/defaults';
 import { useSurfaceTemplates } from '../components/surface-builder/templates/useSurfaceTemplates';
 import { autoApplyFullSurfaceTemplate } from '../components/surface-builder/templates/applyFullTemplate';
@@ -48,10 +57,15 @@ import { showToast } from '../utils/toaster';
 import { saveWarningMessages } from '../components/surface-builder/elements/payment/saveWarnings';
 import { firstMissingAuthorityNode } from '../components/surface-builder/elements/missingAuthority';
 import { useAuthorityDids } from '../components/surface-builder/hooks/useAuthorityDids';
+import SurfaceEditorHeader from '../components/surface-builder/SurfaceEditorHeader';
+import { DISCARD_CHANGES, surfaceState } from '../components/surface-builder/surfaceState';
+import ConfirmPopover from '../components/shared/ConfirmPopover';
 import './SurfaceBuilder.css';
 
 const WELCOME_DISMISSED_KEY = 'surface-builder-welcome-dismissed';
 const GENERATED_NAME_SIGNATURE = '\u0000generated-name';
+/** A new surface's id, as `crypto.randomUUID` makes it: the only `?draft=` the page reads. */
+const DRAFT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 interface CreateBuilderState {
   nodes: CanvasNode[];
@@ -82,7 +96,17 @@ function serializeDirtySignature(inputs: {
 
 const AddSurfacePage: React.FC = () => {
   const navigate = useNavigate();
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const draftOwner = useDraftOwner();
+  // `/surfaces/new?draft=<id>` continues the never-saved surface kept under that id, when it is
+  // the signed-in user's: the picker is skipped and the Access Point is not seeded over it. A
+  // saved surface's draft under that id (the address of a surface created since) is left alone,
+  // and the page starts a new surface.
+  const [resumedDraft] = useState(() => {
+    const id = searchParams.get('draft');
+    const found = draftOwner !== null && id && DRAFT_ID.test(id) ? readDraft(draftOwner, id) : null;
+    return found?.savedFingerprint === null ? found : null;
+  });
 
   const initialProtocol: Protocol = (() => {
     const raw = searchParams.get('protocol');
@@ -96,7 +120,9 @@ const AddSurfacePage: React.FC = () => {
   const protocolPrefilled = ALL_PROTOCOLS.includes(
     (searchParams.get('protocol') ?? '') as Protocol
   );
-  const [protocolPickerShown, setProtocolPickerShown] = useState(!protocolPrefilled);
+  const [protocolPickerShown, setProtocolPickerShown] = useState(
+    !protocolPrefilled && !resumedDraft
+  );
 
   // Surface picker: the modal lists every full `starter`-tagged
   // template; picking one auto-applies it and dismisses the picker.
@@ -116,7 +142,7 @@ const AddSurfacePage: React.FC = () => {
   const [tagsCsv, setTagsCsv] = useState('');
   const [status, setStatus] = useState<AgentSurface['status']>('active');
   const [protocol, setProtocol] = useState<Protocol>(initialProtocol);
-  const [surfaceId] = useState<string>(() => crypto.randomUUID());
+  const [surfaceId] = useState<string>(() => resumedDraft?.surfaceId ?? crypto.randomUUID());
   const [existingSurfaces, setExistingSurfaces] = useState<AgentSurface[] | null>(null);
   // `null` keeps the generated `<protocol>_surface_<n>` default, which
   // follows the protocol until the user types a different name.
@@ -134,6 +160,9 @@ const AddSurfacePage: React.FC = () => {
   const [signing, setSigning] = useState<SurfaceSigning | undefined>(undefined);
 
   const [saving, setSaving] = useState(false);
+  const [discardAnchor, setDiscardAnchor] = useState<HTMLElement | null>(null);
+  // Where Discard changes leaves for: the list, or the sidebar link that asked first.
+  const [discardLeaveTo, setDiscardLeaveTo] = useState('/surfaces');
   const [error, setError] = useState<string | null>(null);
   const [hasAttemptedSave, setHasAttemptedSave] = useState(false);
   const surfacePolicyLoadState = useSurfacePolicyDefinitions();
@@ -201,12 +230,13 @@ const AddSurfacePage: React.FC = () => {
   // reports as Configured before the user clicks it. Without this, the
   // AP shows Incomplete on first canvas visit even though the panel
   // would have auto-filled the same values on its first render.
-  const apSeededRef = React.useRef(false);
+  const apSeededRef = React.useRef(resumedDraft !== null);
+  const [routingSettled, setRoutingSettled] = useState(false);
   useEffect(() => {
     if (apSeededRef.current) return;
     let alive = true;
-    fetchRoutingConfig().then(routing => {
-      if (!alive || !routing || apSeededRef.current) return;
+    const seed = (routing: RoutingConfig | null) => {
+      if (!routing || apSeededRef.current) return;
       apSeededRef.current = true;
       const apNode = builder.state.nodes.find(n => n.id === 'access-point');
       if (!apNode) return;
@@ -215,6 +245,11 @@ const AddSurfacePage: React.FC = () => {
         ...apNode.config,
         ...buildDefaultAccessPointConfig(routing),
       });
+    };
+    fetchRoutingConfig().then(routing => {
+      if (!alive) return;
+      seed(routing);
+      setRoutingSettled(true);
     });
     return () => {
       alive = false;
@@ -247,10 +282,15 @@ const AddSurfacePage: React.FC = () => {
    */
   const baselineRef = useRef<string | null>(null);
   /**
-   * Set to true the moment the user clicks Create successfully so the
-   * post-create `navigate('/surfaces')` doesn't trigger the prompt.
+   * Set once the surface is created or its draft discarded, so nothing is
+   * kept again while the page navigates away.
    */
-  const justCreatedRef = useRef(false);
+  const leavingRef = useRef(false);
+  // Set from `useSurfaceDraft`, `applyJsonPayloadToCanvas` and `putPayloadOnCanvas`, declared
+  // further down.
+  const deleteDraftRef = useRef<UseSurfaceDraftResult['deleteDraft']>(() => {});
+  const applyPayloadRef = useRef<(payload: unknown) => string | null>(() => null);
+  const restorePayloadRef = useRef<(payload: unknown) => string | null>(() => null);
   const builder = useSurfaceBuilder<CreateBuilderState>(
     {
       nodes: [
@@ -489,7 +529,8 @@ const AddSurfacePage: React.FC = () => {
           headerWarnings = warnings;
         },
       });
-      justCreatedRef.current = true;
+      leavingRef.current = true;
+      deleteDraftRef.current({ evenIfReplaced: true });
       const serverWarnings = [...headerWarnings, ...saveWarningMessages(created?.warnings)];
       // Surface non-blocking structural warnings AFTER create. See
       // SurfaceDetailPage for full rationale.
@@ -556,23 +597,78 @@ const AddSurfacePage: React.FC = () => {
   // Capture the baseline once the Access Point has been seeded with its
   // default route. Without waiting for the seed, the async fetch would
   // mutate the AP node *after* baseline capture and the user would see
-  // an unsaved-changes prompt without ever touching the form.
+  // an unsaved-changes prompt without ever touching the form. A routing
+  // request that brings no route still settles the baseline, or no edit
+  // would count as a change and none would be kept.
   useEffect(() => {
     if (baselineRef.current !== null) return;
     const apNode = builder.state.nodes.find(n => n.id === 'access-point');
-    if (!apNode?.config?.route) return;
+    if (!apNode?.config?.route && !routingSettled) return;
     baselineRef.current = currentSignature;
-  }, [builder.state.nodes, currentSignature]);
+  }, [builder.state.nodes, currentSignature, routingSettled]);
 
-  const isDirty =
-    !saving &&
-    !justCreatedRef.current &&
+  const currentSignatureRef = useRef(currentSignature);
+  currentSignatureRef.current = currentSignature;
+  const hasChanges = () =>
+    !leavingRef.current &&
     baselineRef.current !== null &&
-    baselineRef.current !== currentSignature;
-  const { discard } = useDiscardWithUndo({ dirty: isDirty, navigateTo: '/surfaces' });
+    withoutNodePositions(baselineRef.current) !== withoutNodePositions(currentSignatureRef.current);
+  const draft = useSurfaceDraft({
+    owner: draftOwner,
+    surfaceId,
+    isNew: true,
+    saved: null,
+    loading: false,
+    busy: saving,
+    signature: currentSignature,
+    hasChanges,
+    capture: () =>
+      withConfigText(JSON.stringify({ payload: buildSurfacePayload(), customName }), jsonOverride),
+    holdBack: hasPendingCredential(builder.state.nodes),
+    restore: snapshot => {
+      try {
+        const kept = JSON.parse(snapshot) as {
+          payload?: Record<string, unknown>;
+          customName?: unknown;
+        };
+        if (!kept.payload || typeof kept.payload !== 'object') return;
+        // The name is put back as typed, or left to follow the protocol when it was generated.
+        const { name: _name, ...payload } = kept.payload;
+        restorePayloadRef.current(payload);
+        setName(typeof kept.customName === 'string' ? kept.customName : null);
+        const text = configTextOf(snapshot);
+        const textError = text === null ? null : applyConfigText(text, applyPayloadRef.current);
+        setJsonOverride(textError === null ? null : text);
+        setJsonError(textError);
+      } catch {
+        // Not a snapshot this page wrote: the surface starts as new.
+      }
+    },
+    name,
+    onKept: () => {
+      if (searchParams.get('draft') !== surfaceId) {
+        setSearchParams({ draft: surfaceId }, { replace: true });
+      }
+    },
+    onLeaveUnkept: (to, anchor) => askDiscard(anchor, to),
+  });
+  deleteDraftRef.current = draft.deleteDraft;
+
+  const askDiscard = (anchor: HTMLElement, leaveTo = '/surfaces') => {
+    setDiscardLeaveTo(leaveTo);
+    setDiscardAnchor(prev => (prev === anchor ? null : anchor));
+  };
+
+  // A surface never saved has no saved version to return to: its draft is deleted.
+  const handleDiscardDraft = () => {
+    setDiscardAnchor(null);
+    leavingRef.current = true;
+    draft.deleteDraft();
+    navigate(discardLeaveTo);
+  };
 
   useSaveShortcut(() => {
-    if (saving) return;
+    if (saving || discardAnchor) return;
     const blocking = computeBlockingReason();
     if (blocking) {
       showBlockingToast(blocking);
@@ -590,22 +686,11 @@ const AddSurfacePage: React.FC = () => {
   );
 
   /**
-   * Live-apply a user-pasted/edited AgentSurface payload from the
-   * Config tab to the wizard canvas. Returns `null` on success or an
-   * error string surfaced inline by the editor.
-   *
-   * Mirrors SurfaceDetailPage's helper but uses the wizard's flat
-   * (variant-less) state: rebuild nodes via `nodesFromSurface` then
-   * replace canvas state and meta in one shot.
+   * Puts a payload on the canvas as it is. A restored draft comes this way, without the Config
+   * import checks, so a draft whose listeners clash comes back for the operator to correct.
    */
-  const applyJsonPayloadToCanvas = useCallback(
+  const putPayloadOnCanvas = useCallback(
     (payload: any): string | null => {
-      if (!payload || typeof payload !== 'object') return 'Payload must be a JSON object';
-      if (!payload.access_point || typeof payload.access_point !== 'object') {
-        return 'Payload is missing an access_point';
-      }
-      const dupErr = findDuplicateListenerRoutes(payload);
-      if (dupErr) return dupErr;
       try {
         const hydration = hydrateSurfaceCanvas(payload as AgentSurface);
         const rebuilt = hydration.nodes;
@@ -657,6 +742,30 @@ const AddSurfacePage: React.FC = () => {
     },
     [builder, setTypedName]
   );
+  restorePayloadRef.current = putPayloadOnCanvas;
+
+  /**
+   * Live-apply a user-pasted/edited AgentSurface payload from the
+   * Config tab to the wizard canvas. Returns `null` on success or an
+   * error string surfaced inline by the editor.
+   *
+   * Mirrors SurfaceDetailPage's helper but uses the wizard's flat
+   * (variant-less) state: rebuild nodes via `nodesFromSurface` then
+   * replace canvas state and meta in one shot.
+   */
+  const applyJsonPayloadToCanvas = useCallback(
+    (payload: any): string | null => {
+      if (!payload || typeof payload !== 'object') return 'Payload must be a JSON object';
+      if (!payload.access_point || typeof payload.access_point !== 'object') {
+        return 'Payload is missing an access_point';
+      }
+      const dupErr = findDuplicateListenerRoutes(payload);
+      if (dupErr) return dupErr;
+      return putPayloadOnCanvas(payload);
+    },
+    [putPayloadOnCanvas]
+  );
+  applyPayloadRef.current = applyJsonPayloadToCanvas;
 
   const handleApplyStarterTemplate = useCallback(
     async (tpl: import('../api').SurfaceTemplate) => {
@@ -842,6 +951,18 @@ const AddSurfacePage: React.FC = () => {
           {error}
         </div>
       )}
+      {discardAnchor && (
+        <ConfirmPopover
+          anchor={discardAnchor}
+          testId="add-surface-discard-confirm"
+          icon="fa-triangle-exclamation"
+          title="Discard this unsaved surface?"
+          confirmLabel={DISCARD_CHANGES}
+          confirmVariant="danger"
+          onConfirm={handleDiscardDraft}
+          onCancel={() => setDiscardAnchor(null)}
+        />
+      )}
 
       <SurfaceFormShell
         mode="create"
@@ -889,27 +1010,39 @@ const AddSurfacePage: React.FC = () => {
         accessPointNotice={accessPointNotice}
         accessPointChecksCallers={hasCallerAuthentication(draftPayload)}
         authorityDids={authorityDids}
+        editorHeader={
+          <SurfaceEditorHeader
+            name={name}
+            state={surfaceState(null)}
+            changeCount={0}
+            kept={draft.hasDraft && draft.kept}
+            lost={!draft.kept && hasChanges()}
+            busy={saving}
+            onDiscard={draft.hasDraft ? anchor => askDiscard(anchor) : undefined}
+            save={{
+              testId: 'add-surface-create-button',
+              onClick: handleCreate,
+              disabled: saving || !!saveDisabledReason,
+              saving,
+              title: saveDisabledReason,
+            }}
+          />
+        }
         manageActions={
           <div className="d-flex gap-2">
             <button
               type="button"
               className="btn btn-secondary btn-sm"
               data-testid="add-surface-back-button"
-              onClick={discard}
+              onClick={e => {
+                // While this browser keeps none of the changes, Back asks the Discard question.
+                if (draft.kept || !hasChanges()) navigate('/surfaces');
+                else askDiscard(e.currentTarget);
+              }}
               disabled={saving}
               title="Back to surfaces"
             >
               <i className="fas fa-arrow-left" />
-            </button>
-            <button
-              type="button"
-              className="btn btn-success btn-sm"
-              data-testid="add-surface-create-button"
-              onClick={handleCreate}
-              disabled={saving || !!saveDisabledReason}
-              title={saveDisabledReason || (saving ? 'Creating…' : 'Create surface')}
-            >
-              {saving ? <i className="fas fa-spinner fa-spin" /> : <i className="fas fa-check" />}
             </button>
           </div>
         }
