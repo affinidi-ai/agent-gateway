@@ -53,3 +53,15 @@ Feature: Caller presentation canonicalisation
     Then the response status is 403
     And managed agent "bravo" was not called
     And the gateway answered the presentation within 2 seconds
+
+  Scenario: A presentation that names a JSON-LD context the gateway does not carry is refused at once
+    When the caller sends a request with a presentation carrying 1333 unsigned nodes that each name the context "https://w3id.org/traceability/v1", of a credential it issued itself
+    Then the response status is 403
+    And managed agent "bravo" was not called
+    And the gateway answered the presentation within 2 seconds
+
+  Scenario: A presentation that names more JSON-LD contexts than the gateway expands is refused at once
+    When the caller sends a request with a presentation carrying 4923 unsigned nodes that each name the context "https://www.w3.org/ns/credentials/v2", of a credential it issued itself
+    Then the response status is 403
+    And managed agent "bravo" was not called
+    And the gateway answered the presentation within 2 seconds

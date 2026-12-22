@@ -41,6 +41,37 @@ const VERIFY_ONLY_CONTEXTS: [(&str, &str); 2] =
 /// JSON literal terms.
 const CREDENTIALS_V2_URL: &str = "https://www.w3.org/ns/credentials/v2";
 
+/// The contexts of other specifications the gateway expands, from the copies `ssi` ships: the
+/// credentials, security, data integrity and DID contexts and those of the signature suites
+/// `ssi` verifies. `ssi` ships others, some of them over 100 KB, which a caller could name many
+/// times to make expansion slow; the gateway carries none of them.
+const STANDARD_CONTEXTS: [(&str, &str); 10] = [
+    (CREDENTIALS_V2_URL, ssi_contexts::CREDENTIALS_V2),
+    ("https://www.w3.org/2018/credentials/v1", ssi_contexts::CREDENTIALS_V1),
+    ("https://w3id.org/security/v1", ssi_contexts::SECURITY_V1),
+    ("https://w3id.org/security/v2", ssi_contexts::SECURITY_V2),
+    ("https://w3id.org/security/data-integrity/v1", ssi_contexts::W3ID_DATA_INTEGRITY_V1),
+    ("https://w3id.org/security/data-integrity/v2", ssi_contexts::W3ID_DATA_INTEGRITY_V2),
+    ("https://w3id.org/security/multikey/v1", ssi_contexts::W3ID_MULTIKEY_V1),
+    ("https://w3id.org/security/suites/ed25519-2020/v1", ssi_contexts::W3ID_ED2020_V1),
+    ("https://w3id.org/security/suites/jws-2020/v1", ssi_contexts::W3ID_JWS2020_V1),
+    ("https://www.w3.org/ns/did/v1", ssi_contexts::DID_V1),
+];
+
+/// Every context the gateway expands documents with, by URL.
+fn carried_contexts() -> impl Iterator<Item = &'static (&'static str, &'static str)> {
+    PUBLISHED_CONTEXTS
+        .iter()
+        .chain(VERIFY_ONLY_CONTEXTS.iter())
+        .chain(STANDARD_CONTEXTS.iter())
+}
+
+/// Whether the gateway carries the context at `url`, so expanding a document that names it uses
+/// only the terms the gateway knows.
+pub(crate) fn carries_context(url: &str) -> bool {
+    carried_contexts().any(|(carried, _)| *carried == url)
+}
+
 /// What a term does to the value under it, for finding the contexts JSON-LD processes: the value is
 /// a JSON literal, which JSON-LD keeps as data and does not expand, or it is read under the terms of
 /// the term's scoped context.
@@ -177,17 +208,15 @@ pub(crate) fn json_literal_terms(url: &str) -> Option<&'static JsonLiteralTerms>
 }
 
 /// Contexts are built in and never fetched, so signing and verifying do not depend on the
-/// network. `_required_contexts` is unused.
+/// network, and only the contexts the gateway carries load. `_required_contexts` is unused.
 pub async fn create_signature_environment(
     _required_contexts: Option<Vec<String>>
 ) -> Result<SignatureEnvironment<ContextLoader>> {
-    let ctx_map: HashMap<String, String> = PUBLISHED_CONTEXTS
-        .iter()
-        .chain(VERIFY_ONLY_CONTEXTS.iter())
+    let ctx_map: HashMap<String, String> = carried_contexts()
         .map(|(url, document)| (url.to_string(), document.to_string()))
         .collect();
 
-    let loader = ContextLoader::default()
+    let loader = ContextLoader::empty()
         .with_context_map_from(ctx_map)
         .map_err(|e| anyhow::anyhow!("Failed to create context loader: {}", e))?;
 
@@ -206,6 +235,34 @@ mod tests {
 
     use super::*;
     use crate::identity::ssi::vc_issuer::{AgentIdentity, CredentialContexts, build_agent_identity_credential};
+
+    #[tokio::test]
+    async fn loads_only_the_contexts_the_gateway_carries() {
+        use ssi_json_ld::Loader;
+        let loader = create_signature_environment(None)
+            .await
+            .unwrap()
+            .json_ld_loader;
+        let load = async |url: &str| {
+            loader
+                .load(ssi_json_ld::iref::Iri::new(url).unwrap())
+                .await
+                .is_ok()
+        };
+
+        for (url, _) in PUBLISHED_CONTEXTS
+            .iter()
+            .chain(VERIFY_ONLY_CONTEXTS.iter())
+            .chain(STANDARD_CONTEXTS.iter())
+        {
+            assert!(load(url).await, "{url} is carried");
+            assert!(carries_context(url), "{url} is carried");
+        }
+        for url in ["https://w3id.org/traceability/v1", "https://schema.org/", "https://w3id.org/vaccination/v1"] {
+            assert!(!load(url).await, "{url} is not carried");
+            assert!(!carries_context(url), "{url} is not carried");
+        }
+    }
 
     /// The namespace VC 2.0 gives a term no context defines. A term landing here is signed but
     /// undescribed, so a strict verifier rejects it.

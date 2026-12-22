@@ -47,3 +47,8 @@ Feature: Credentials an identity binding presentation passes on
     Then the response status is 200
     And the gateway answered the presentation within 2 seconds
     And the identity presentation in the response carries 1 credential
+
+  Scenario: The credential of a binding presentation that names a JSON-LD context the gateway does not carry is not passed on
+    When the caller sends a request with an identity binding presentation signed in eddsa-jcs-2022 of a credential it issued itself that names the context "https://issuer.example/contexts/employee/v1"
+    Then the response status is 200
+    And the identity presentation in the response carries 1 credential

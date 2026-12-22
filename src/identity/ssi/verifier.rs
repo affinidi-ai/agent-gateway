@@ -540,16 +540,23 @@ async fn check_bindings_and_jcs_proofs(
 /// it, and a document's keys are terms or IRIs of a vocabulary.
 const MAX_EXPANDED_KEY_BYTES: usize = 1024;
 
+/// The most `@context` URLs one document may name, its credentials and proofs included. JSON-LD
+/// processes a context again wherever it is named; a presentation of 16 credentials names about 50.
+const MAX_NAMED_CONTEXTS: usize = 64;
+
 /// What makes a document one the gateway does not expand as JSON-LD.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Unexpandable {
     InlineContext,
+    UnknownContext,
+    TooManyContexts,
     LongKey,
 }
 
 /// Refuses `document`, which `ssi` expands as JSON-LD, when it defines a JSON-LD context of its own
-/// anywhere rather than naming one by its URL, so expanding it uses only the terms of the contexts
-/// the gateway knows, or when a key it expands is longer than [`MAX_EXPANDED_KEY_BYTES`].
+/// anywhere rather than naming one by its URL, names one the gateway does not carry, or names more
+/// than [`MAX_NAMED_CONTEXTS`], so expanding it uses only the terms of the contexts the gateway
+/// knows, or when a key it expands is longer than [`MAX_EXPANDED_KEY_BYTES`].
 fn ensure_expandable(
     document: &Value,
     what: &str,
@@ -557,6 +564,12 @@ fn ensure_expandable(
     match unexpandable(document) {
         None => Ok(()),
         Some(Unexpandable::InlineContext) => anyhow::bail!("{what} defines a JSON-LD context of its own"),
+        Some(Unexpandable::UnknownContext) => {
+            anyhow::bail!("{what} names a JSON-LD context the gateway does not carry")
+        }
+        Some(Unexpandable::TooManyContexts) => {
+            anyhow::bail!("{what} names more than {MAX_NAMED_CONTEXTS} JSON-LD contexts")
+        }
         Some(Unexpandable::LongKey) => {
             anyhow::bail!("{what} has a key longer than the {MAX_EXPANDED_KEY_BYTES} bytes the gateway expands")
         }
@@ -570,17 +583,19 @@ fn names_its_contexts_only(json: &Value) -> bool {
 }
 
 /// The first thing in `json` that JSON-LD would expand and the gateway does not: an `@context`
-/// that is not a URL or a list of URLs, or a key longer than [`MAX_EXPANDED_KEY_BYTES`]. A value
+/// that is not a URL or a list of URLs, a URL of a context the gateway does not carry, more than
+/// [`MAX_NAMED_CONTEXTS`] URLs, or a key longer than [`MAX_EXPANDED_KEY_BYTES`]. A value
 /// under a term that the contexts `json` names declare a JSON literal (`"@type": "@json"`) is data
 /// JSON-LD does not expand, so nothing inside it counts. Below a context the gateway does not carry,
 /// whose terms are unknown, no value counts as data.
 fn unexpandable(json: &Value) -> Option<Unexpandable> {
-    unexpandable_under(json, Some(&super::context::JsonLiteralTerms::new()))
+    unexpandable_under(json, Some(&super::context::JsonLiteralTerms::new()), &mut 0)
 }
 
 fn unexpandable_under(
     json: &Value,
     literal_terms: Option<&super::context::JsonLiteralTerms>,
+    named: &mut usize,
 ) -> Option<Unexpandable> {
     use super::context::TermValue;
     match json {
@@ -599,6 +614,16 @@ fn unexpandable_under(
                     },
                     _ => return Some(Unexpandable::InlineContext),
                 };
+                *named += urls.len();
+                if *named > MAX_NAMED_CONTEXTS {
+                    return Some(Unexpandable::TooManyContexts);
+                }
+                if !urls
+                    .iter()
+                    .all(|url| super::context::carries_context(url))
+                {
+                    return Some(Unexpandable::UnknownContext);
+                }
                 for url in urls {
                     active = match (active, super::context::json_literal_terms(url)) {
                         (Some(mut terms), Some(named)) => {
@@ -619,22 +644,22 @@ fn unexpandable_under(
                         return Some(Unexpandable::LongKey);
                     }
                     let Some(active) = active.as_deref() else {
-                        return unexpandable_under(value, None);
+                        return unexpandable_under(value, None, named);
                     };
                     match active.get(key) {
                         Some(TermValue::JsonLiteral) => None,
                         Some(TermValue::Scoped(scoped)) => {
                             let mut inner = active.clone();
                             inner.extend(scoped.clone());
-                            unexpandable_under(value, Some(&inner))
+                            unexpandable_under(value, Some(&inner), named)
                         }
-                        None => unexpandable_under(value, Some(active)),
+                        None => unexpandable_under(value, Some(active), named),
                     }
                 })
         }
         Value::Array(values) => values
             .iter()
-            .find_map(|value| unexpandable_under(value, literal_terms)),
+            .find_map(|value| unexpandable_under(value, literal_terms, named)),
         _ => None,
     }
 }
@@ -1045,7 +1070,7 @@ fn check_document_limits(credentials: &[&Value]) -> Result<()> {
 
 /// What canonicalising one presentation may take, across every graph of the presentation and its
 /// credentials (see [`super::canonicalisation_budget`]). A presentation the gateway signs takes
-/// about 100 steps, and one with 16 delegation credentials for different providers about 2,000; a
+/// about 100 steps, and one with 16 delegation credentials for different providers about 3,000; a
 /// document whose look-alike blank nodes are related to each other takes a number of steps that
 /// grows with the factorial of how many there are. The statements read take about 6 KB and 95 KB
 /// respectively, written as N-Quads.
@@ -3096,6 +3121,41 @@ mod tests {
         };
 
         assert!(refusal.contains("defines a JSON-LD context of its own"), "{refusal}");
+    }
+
+    #[tokio::test]
+    async fn refuses_a_context_the_gateway_does_not_carry() {
+        let f = fixture().await;
+        let (mut vp, _) = mint_vp().await;
+        vp["https://vocab.example/node"] = json!({ "@context": "https://w3id.org/traceability/v1" });
+
+        let Err(refusal) = verify(&f, &vp).await else {
+            panic!("a context the gateway does not carry is refused");
+        };
+
+        assert!(refusal.contains("VP names a JSON-LD context the gateway does not carry"), "{refusal}");
+    }
+
+    #[tokio::test]
+    async fn refuses_a_document_naming_more_contexts_than_the_gateway_expands() {
+        let f = fixture().await;
+        let (mut vp, _) = mint_vp().await;
+        vp["https://vocab.example/nodes"] =
+            json!(vec![json!({ "@context": "https://www.w3.org/ns/credentials/v2" }); MAX_NAMED_CONTEXTS]);
+
+        let Err(refusal) = verify(&f, &vp).await else {
+            panic!("a document naming too many contexts is refused");
+        };
+
+        assert!(refusal.contains("VP names more than 64 JSON-LD contexts"), "{refusal}");
+    }
+
+    #[tokio::test]
+    async fn a_presentation_naming_a_standard_context_is_within_the_bound() {
+        let (mut vp, _) = mint_vp().await;
+        vp["https://vocab.example/node"] = json!({ "@context": "https://w3id.org/security/suites/ed25519-2020/v1" });
+
+        assert_eq!(bound_refusal(&vp).await, None);
     }
 
     #[tokio::test]

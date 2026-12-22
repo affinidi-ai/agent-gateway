@@ -14,6 +14,19 @@ changes:
   fixed: []
   removed: []
   security:
+    - timestamp: '2026-12-22T19:00:00Z'
+      title: Expand presentations only with the JSON-LD contexts the gateway carries
+      description: >-
+        The gateway expanded presentations with every context its JSON-LD
+        library ships, some over 100 KB, so a presentation naming one of them
+        many times kept the gateway busy for seconds before any limit
+        applied. It now carries only its own credential contexts and the W3C
+        credentials, security, data integrity and DID contexts, and refuses
+        a presentation or credential that names another context or more
+        than 64 contexts in all, before expanding it. An identity binding
+        whose credential names a context the gateway does not carry, even
+        one signed in a JCS format, gives no binding, since the gateway could
+        not pass it on.
     - timestamp: '2026-12-22T16:00:00Z'
       title: ⭐ Measure a presentation's RDF statements before building them
       description: >-

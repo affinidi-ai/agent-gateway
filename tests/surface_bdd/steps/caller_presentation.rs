@@ -633,6 +633,22 @@ async fn caller_sends_presentation_with_statements_about_a_long_iri(
 }
 
 #[when(
+    expr = "the caller sends a request with a presentation carrying {int} unsigned nodes that each name the context {string}, of a credential it issued itself"
+)]
+async fn caller_sends_presentation_with_nodes_naming_a_context(
+    world: &mut SurfaceWorld,
+    count: usize,
+    context: String,
+) {
+    let receiver = access_point_origin(world).await;
+    let mut presentation = presentation_signer(world)
+        .present_own_credential_addressed_to(&receiver)
+        .await;
+    presentation["https://vocab.example/nodes"] = json!(vec![json!({ "@context": context }); count]);
+    send_timed_presentation(world, presentation).await;
+}
+
+#[when(
     expr = "the caller sends a request with a presentation carrying an unsigned list of {int} entries, of a credential it issued itself"
 )]
 async fn caller_sends_presentation_with_long_list(
@@ -724,6 +740,23 @@ async fn caller_sends_binding_presentation_of_own_credentials_with_second_proof_
     let mut second_proof = holder_proof.clone();
     second_proof["domain"] = json!("https://another-gateway.example");
     presentation["proof"] = json!([holder_proof, second_proof]);
+    send_binding_presentation(world, presentation).await;
+}
+
+#[when(
+    expr = "the caller sends a request with an identity binding presentation signed in eddsa-jcs-2022 of a credential it issued itself that names the context {string}"
+)]
+async fn caller_sends_binding_presentation_of_credential_naming_a_context(
+    world: &mut SurfaceWorld,
+    context: String,
+) {
+    let receiver = access_point_origin(world).await;
+    let presentation = presentation_signer(world)
+        .present_own_credential_in_jcs_whose_subject_carries_addressed_to(
+            &receiver,
+            ("https://vocab.example/node", json!({ "@context": context })),
+        )
+        .await;
     send_binding_presentation(world, presentation).await;
 }
 

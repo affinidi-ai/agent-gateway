@@ -152,6 +152,9 @@ ssi-rdf = "=0.1.1"
 # an upgrade must come with a check that it still measures what `ssi` builds.
 linked-data = "=0.1.2"
 ssi-json-ld = "0.3.3"
+# The copies of standard JSON-LD contexts `ssi` ships; `src/identity/ssi/context.rs` names the ones
+# the gateway expands.
+ssi-contexts = "=0.1.10"
 ssi-claims-core = "0.2.0"
 did-peer = "0.7.5"
 uuid = { version = "1.18.1", features = ["v4", "v7"] }

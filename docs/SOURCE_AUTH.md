@@ -1826,7 +1826,9 @@ proofs, which for a presentation holds its credentials, once for each proof `ssi
 proof's configuration on its own. Every graph of the presentation and its credentials is counted
 before any DID is resolved or signature checked. A document `ssi` canonicalises must name each
 JSON-LD context it uses by its URL; one that defines a context of its own, at any depth, is refused
-before it is expanded. A value under a term the gateway's own contexts declare a JSON literal
+before it is expanded, and so is one that names a context the gateway does not carry or more than 64
+contexts in all. The gateway carries its own credential contexts and the W3C credentials, security,
+data integrity, multikey, Ed25519 2020, JWS 2020 and DID contexts, and never fetches one. A value under a term the gateway's own contexts declare a JSON literal
 (`"@type": "@json"`, such as `identityFields` or a workload binding's caller `fields`) is data that
 is signed as written, so an `@context` key inside it is not a context and is accepted. That holds
 only for a term every one of the gateway's contexts that defines it declares a JSON literal, and
@@ -1836,7 +1838,7 @@ so its work grows with the factorial of how many there are, and its work also gr
 of what it hashes. A step is one statement or 64 bytes hashed. One presentation,
 its credentials included, may take 10,000 steps; one that would take more is refused before `ssi`
 canonicalises it, like a bad signature. A presentation the gateway signs takes about 100, and one
-with 16 delegation credentials for different providers about 2,000. Credentials that share a nested object of
+with 16 delegation credentials for different providers about 3,000. Credentials that share a nested object of
 many properties cost more: 2 delegation credentials for one provider with the same 3 scopes, or 8
 with the same 2, exceed the budget. Canonicalisation may go at most 32 levels deep. A document
 that names a blank node with the `_:c14n` prefix is refused too.
@@ -1855,7 +1857,9 @@ The gateway signs the presentation that passes on an identity binding's credenti
 JCS format that it did not canonicalise to verify them. After verifying an identity binding
 presentation, the gateway applies these checks to a presentation holding its credentials, with 200
 steps and 32 KiB of statements left for its own credential, and gives no binding when a credential
-defines a JSON-LD context of its own or the presentation would take more.
+defines a JSON-LD context of its own, names one the gateway does not carry, or the presentation would
+take more. That holds for a credential signed in a JCS format too, although verifying it needs no
+context.
 
 The receiver check has no exception for an issuer. A presentation from the peer's own issuer and
 one from an issuer the operator trusts for the connection (`trusted_issuer_dids`, see

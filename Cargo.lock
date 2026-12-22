@@ -750,6 +750,7 @@ dependencies = [
  "socket2",
  "ssi",
  "ssi-claims-core",
+ "ssi-contexts",
  "ssi-json-ld",
  "ssi-rdf",
  "strum 0.27.2",
