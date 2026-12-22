@@ -1063,7 +1063,8 @@ that names no principal by its verification and whole claim set; any other crede
 hash by its authentication method and principal). The `endpoint` event of a stream opened on a
 variant (`/route$alias/sse`) names that variant's route. A `POST …/mcp/messages/?session_id=…`
 through another surface, variant or proxy, or from another caller, is answered as an unknown
-session would be (`404`), and nothing reaches the Target or the session's stream. A session opened
+session would be (`404`), whichever MCP revision it uses, and nothing reaches the Target or the
+session's stream. A session opened
 by a caller that did not authenticate belongs to its surface variant or proxy alone, and takes
 messages from any caller there. A standalone MCP proxy authenticates `GET …/sse` against the proxy
 the session is opened on. A response waits at most 5 seconds for room in its session's buffer of

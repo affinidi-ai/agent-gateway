@@ -66,6 +66,24 @@ fn legacy_sse_owner(
     crate::mcp::sse_server::SessionOwner::new(scope, caller)
 }
 
+/// The Legacy SSE session a POST names on the gateway's own message path, on
+/// an MCP surface whose `proxy://` or `fabric://` Target the gateway answers
+/// Legacy SSE for.
+fn gateway_legacy_sse_session_id(
+    state: &ProxyState,
+    uri: &axum::http::Uri,
+) -> Option<String> {
+    let endpoint = &state.surface.target.endpoint;
+    if !(endpoint.starts_with("proxy://") || endpoint.starts_with("fabric://"))
+        || !uri
+            .path()
+            .contains("/mcp/messages")
+    {
+        return None;
+    }
+    crate::mcp::sse_server::extract_session_id(uri.query())
+}
+
 /// The answer to a Legacy SSE message POST: `202` once its answer, if any,
 /// reached the session's stream, `410` when the session lost it.
 fn legacy_sse_acknowledgement(delivered: bool) -> Result<Response, Response> {
@@ -3245,6 +3263,16 @@ async fn proxy_charged_request(
                     .await;
                 return Ok(refusal.into_response_for(&classification, &body_bytes));
             }
+            if let Some(session_id) = gateway_legacy_sse_session_id(&state, &uri)
+                && !CHANNEL_SSE_SESSION_MGR
+                    .session_owned_by(&session_id, &legacy_sse_owner(&state, authenticated_identity.as_ref()))
+                    .await
+            {
+                connection_guard
+                    .decrement()
+                    .await;
+                return Err(create_error_response(StatusCode::NOT_FOUND, "SSE session not found or expired"));
+            }
             if let Some(drop) = caller_proof_drop {
                 body_bytes = match strip_caller_identity_proofs(
                     &body_bytes,
@@ -4328,16 +4356,6 @@ async fn proxy_charged_request(
             && path_str.contains("/mcp/messages")
             && let Some(session_id) = crate::mcp::sse_server::extract_session_id(uri.query())
         {
-            if !CHANNEL_SSE_SESSION_MGR
-                .session_owned_by(&session_id, &legacy_sse_owner(&state, authenticated_identity.as_ref()))
-                .await
-            {
-                connection_guard
-                    .decrement()
-                    .await;
-                return Err(create_error_response(StatusCode::NOT_FOUND, "SSE session not found or expired"));
-            }
-
             channel_info!(
                 config_id,
                 "📨 SSE session POST for fabric:// MCP channel session={}",
@@ -5005,16 +5023,6 @@ async fn proxy_charged_request(
             && path_str.contains("/mcp/messages")
             && let Some(session_id) = crate::mcp::sse_server::extract_session_id(uri.query())
         {
-            if !CHANNEL_SSE_SESSION_MGR
-                .session_owned_by(&session_id, &legacy_sse_owner(&state, authenticated_identity.as_ref()))
-                .await
-            {
-                connection_guard
-                    .decrement()
-                    .await;
-                return Err(create_error_response(StatusCode::NOT_FOUND, "SSE session not found or expired"));
-            }
-
             // Enforce inbound + surface OPA policies
             let policy_input = match evaluate_mcp_proxy_opa_policies(
                 &state,

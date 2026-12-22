@@ -2786,6 +2786,19 @@ pub async fn handle_mcp_post<S: McpProxyStore>(
         warn!(proxy = %proxy.name, reason = refusal.reason(), "Rejecting MCP request body at admission");
         return Ok(refusal.into_response_for(&classification, &body));
     }
+    let legacy_session_id = if normalized_path.contains("/mcp/messages") {
+        let session_id = crate::mcp::sse_server::extract_session_id(uri.query())
+            .ok_or_else(|| (StatusCode::BAD_REQUEST, "Missing session_id query parameter".to_string()))?;
+        if !session_mgr
+            .session_owned_by(&session_id, &legacy_sse_owner(&proxy, caller.as_ref()))
+            .await
+        {
+            return Err((StatusCode::NOT_FOUND, format!("SSE session '{}' not found or expired", session_id)));
+        }
+        Some(session_id)
+    } else {
+        None
+    };
     if let crate::mcp::request_validation::McpRequestClassification::Modern(request) = classification {
         let response = owned_modern_http_response(
             &proxy,
@@ -2819,19 +2832,7 @@ pub async fn handle_mcp_post<S: McpProxyStore>(
         Err(error) => return Ok(error.into_response()),
     };
 
-    // ── Legacy SSE session message ──────────────────────────────────────────
-    // Path looks like .../mcp/messages/ with ?session_id=X
-    if normalized_path.contains("/mcp/messages") {
-        let session_id = crate::mcp::sse_server::extract_session_id(uri.query())
-            .ok_or_else(|| (StatusCode::BAD_REQUEST, "Missing session_id query parameter".to_string()))?;
-
-        if !session_mgr
-            .session_owned_by(&session_id, &legacy_sse_owner(&proxy, caller.as_ref()))
-            .await
-        {
-            return Err((StatusCode::NOT_FOUND, format!("SSE session '{}' not found or expired", session_id)));
-        }
-
+    if let Some(session_id) = legacy_session_id {
         info!("📨 SSE session message for proxy '{}' session={}", proxy.name, loggable::secret(&session_id));
 
         // Check if this is a notification (no id → no response expected)
@@ -7347,6 +7348,42 @@ mod tests {
             .await
             .expect("the answer reaches the session's stream");
         assert!(answer.starts_with("event: message"), "{answer}");
+    }
+
+    #[tokio::test]
+    async fn a_modern_request_on_a_legacy_sse_message_url_it_does_not_own_is_refused_as_unknown() {
+        use tower::ServiceExt;
+
+        let (router, issuer, _directories) = authorized_proxy_router(&[]).await;
+        let alice = resource_token_for(&issuer, "alice").await;
+        let mallory = resource_token_for(&issuer, "mallory").await;
+        let (messages, mut events) = open_legacy_sse_session(&router, "/owned", Some(&alice)).await;
+        let body = serde_json::json!({"jsonrpc": "2.0", "id": "modern", "method": "tools/list", "params": {"_meta": {
+            "io.modelcontextprotocol/protocolVersion": crate::mcp::MCP_MODERN_VERSION,
+            "io.modelcontextprotocol/clientCapabilities": {}
+        }}})
+        .to_string();
+
+        for uri in [messages.clone(), "/mcp/owned/mcp/messages/?session_id=unknown".to_string()] {
+            let response = router
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri(&uri)
+                        .header("content-type", "application/json")
+                        .header("accept", "application/json, text/event-stream")
+                        .header("authorization", format!("Bearer {mallory}"))
+                        .header("mcp-protocol-version", crate::mcp::MCP_MODERN_VERSION)
+                        .header("mcp-method", "tools/list")
+                        .body(axum::body::Body::from(body.clone()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{uri}");
+        }
+        assert_eq!(next_sse_event(&mut events).await, None, "the session's stream receives nothing");
     }
 
     #[tokio::test]

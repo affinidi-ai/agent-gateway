@@ -22,8 +22,8 @@ changes:
         proxy and from any caller that knew the session id, and its answer went to that session's
         stream. A session now belongs to the surface or MCP proxy it was opened on and to the
         caller that opened it, when that caller authenticated. A POST through another surface or
-        proxy, or from another caller, is answered `404` as an unknown session is, and nothing
-        reaches the Target or the stream. A client that opened its stream with one credential or
+        proxy, or from another caller, is answered `404` as an unknown session is, in either MCP
+        revision, and nothing reaches the Target or the stream. A client that opened its stream with one credential or
         route and posted with another must use the same for both. A session opened on a surface
         variant belongs to that variant, and its `endpoint` event now names the variant's route.
         Callers whose JWT names no principal no longer share sessions, and a session opened

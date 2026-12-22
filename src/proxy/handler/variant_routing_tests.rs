@@ -1030,3 +1030,38 @@ async fn a_legacy_sse_session_opened_on_a_variant_takes_messages_only_on_that_va
     let accepted = legacy_sse_request(router.clone(), "POST", &messages, &call).await;
     assert_eq!(accepted.status(), axum::http::StatusCode::ACCEPTED);
 }
+
+#[test]
+fn a_modern_request_on_a_legacy_sse_message_url_it_does_not_own_is_refused_as_unknown() {
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(a_modern_request_on_a_legacy_sse_message_url_it_does_not_own_is_refused_as_unknown_flow());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn a_modern_request_on_a_legacy_sse_message_url_it_does_not_own_is_refused_as_unknown_flow() {
+    let body = json!({"jsonrpc": "2.0", "id": "modern", "method": "tools/list", "params": {"_meta": {
+        "io.modelcontextprotocol/protocolVersion": crate::mcp::MCP_MODERN_VERSION,
+        "io.modelcontextprotocol/clientCapabilities": {}
+    }}})
+    .to_string();
+    for endpoint in ["proxy://missing-proxy", "fabric://not-connected/remote-surface"] {
+        let mut surface = mcp_surface(None);
+        surface.target.endpoint = endpoint.into();
+        let router = router(surface);
+
+        for path in ["/mcp/mcp/messages/?session_id=unknown", "/mcp$beta/mcp/messages/?session_id=unknown"] {
+            let (status, _, _, _) =
+                send_mcp_body(router.clone(), "POST", path, true, axum::body::Body::from(body.clone())).await;
+            assert_eq!(status, axum::http::StatusCode::NOT_FOUND, "{endpoint} {path}");
+        }
+    }
+}
