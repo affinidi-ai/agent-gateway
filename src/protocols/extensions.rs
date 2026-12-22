@@ -1348,11 +1348,7 @@ async fn verify_identity_binding_presentation(
 
     // A presentation addressed elsewhere is left to verification, which refuses it as misaddressed.
     if let Ok(presentation) = serde_json::from_str::<serde_json::Value>(vp_jwt)
-        && !crate::identity::ssi::verifier::presentation_domains(&presentation).is_ok_and(|domains| {
-            receivers
-                .check(&domains)
-                .is_err()
-        })
+        && !addressed_elsewhere(&presentation, receivers)
     {
         match presentation.get("verifiableCredential") {
             Some(serde_json::Value::Array(credentials)) => {
@@ -1399,6 +1395,20 @@ async fn verify_identity_binding_presentation(
                     .map(Into::into),
             })
         }
+    }
+}
+
+/// Whether verification refuses `presentation` as misaddressed: its proofs name other receivers
+/// than `receivers`, or different receivers from each other.
+fn addressed_elsewhere(
+    presentation: &serde_json::Value,
+    receivers: &crate::identity::ExpectedReceivers,
+) -> bool {
+    match crate::identity::ssi::verifier::presentation_domains(presentation) {
+        Ok(domains) => receivers
+            .check(&domains)
+            .is_err(),
+        Err(error) => error.is::<crate::identity::VpDomainRefusal>(),
     }
 }
 

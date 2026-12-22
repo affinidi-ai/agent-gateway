@@ -710,6 +710,24 @@ async fn caller_sends_binding_presentation_of_own_credentials_naming_another_gat
 }
 
 #[when(
+    expr = "the caller sends a request with an identity binding presentation of {int} credentials it issued itself with a second proof that names another gateway"
+)]
+async fn caller_sends_binding_presentation_of_own_credentials_with_second_proof_naming_another_gateway(
+    world: &mut SurfaceWorld,
+    count: usize,
+) {
+    let receiver = access_point_origin(world).await;
+    let mut presentation = presentation_signer(world)
+        .present_own_credentials_addressed_to(count, &receiver)
+        .await;
+    let holder_proof = presentation["proof"].clone();
+    let mut second_proof = holder_proof.clone();
+    second_proof["domain"] = json!("https://another-gateway.example");
+    presentation["proof"] = json!([holder_proof, second_proof]);
+    send_binding_presentation(world, presentation).await;
+}
+
+#[when(
     expr = "the caller sends a request with an identity binding presentation signed in eddsa-jcs-2022 of a credential it issued itself larger than {int} KiB"
 )]
 async fn caller_sends_binding_presentation_of_large_credential(
