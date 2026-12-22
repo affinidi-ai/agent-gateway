@@ -128,6 +128,12 @@ async fn resolve_legacy_mcp_session(
         };
     };
 
+    if CHANNEL_SSE_SESSION_MGR
+        .session_held_by_another(session_id, owner)
+        .await
+    {
+        return (LegacySessionEvidence::Unknown, None);
+    }
     let (legacy_sse, streamable_sse, capabilities) = tokio::join!(
         CHANNEL_SSE_SESSION_MGR.session_owned_by(session_id, owner),
         crate::mcp::streamable_sse::global_streamable_session_registry().has_session(surface_id, session_id),
@@ -25248,6 +25254,61 @@ allow if {
         );
         crate::mcp::elicitation::global_capability_registry()
             .drop_session("surface-a", "registry-only-session")
+            .await;
+    }
+
+    #[tokio::test]
+    async fn another_callers_legacy_sse_session_is_unknown_even_when_registered_as_streamable() {
+        use crate::mcp::request_validation::LegacySessionEvidence;
+
+        let alice = crate::source_auth::AuthenticatedIdentity::DidAuth {
+            did: "did:example:alice".into(),
+        };
+        let mallory = crate::source_auth::AuthenticatedIdentity::DidAuth {
+            did: "did:example:mallory".into(),
+        };
+        let owner_alice = crate::mcp::sse_server::SessionOwner::new("surface:surface-stolen", Some(&alice));
+        let owner_mallory = crate::mcp::sse_server::SessionOwner::new("surface:surface-stolen", Some(&mallory));
+        let (session_id, _events) = CHANNEL_SSE_SESSION_MGR
+            .create_session(owner_alice.clone())
+            .await
+            .unwrap();
+        let _streamable = crate::mcp::streamable_sse::global_streamable_session_registry()
+            .register("surface-stolen", &session_id)
+            .await
+            .unwrap();
+        crate::mcp::elicitation::global_capability_registry()
+            .record(
+                "surface-stolen",
+                &session_id,
+                crate::mcp::elicitation::McpClientCapabilities {
+                    elicitation: true,
+                    sampling: false,
+                    roots: false,
+                },
+            )
+            .await;
+        let mut headers = HeaderMap::new();
+        headers.insert("mcp-session-id", HeaderValue::from_str(&session_id).unwrap());
+
+        assert_eq!(
+            resolve_legacy_mcp_session("surface-stolen", &owner_mallory, &headers).await,
+            (LegacySessionEvidence::Unknown, None),
+            "another caller's Legacy SSE session id is not this caller's evidence"
+        );
+        assert_eq!(
+            resolve_legacy_mcp_session("surface-stolen", &owner_alice, &headers).await,
+            (LegacySessionEvidence::Known, Some(session_id.clone()))
+        );
+
+        CHANNEL_SSE_SESSION_MGR
+            .remove_session(&session_id)
+            .await;
+        crate::mcp::streamable_sse::global_streamable_session_registry()
+            .drop_session("surface-stolen", &session_id)
+            .await;
+        crate::mcp::elicitation::global_capability_registry()
+            .drop_session("surface-stolen", &session_id)
             .await;
     }
 

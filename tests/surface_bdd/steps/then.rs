@@ -3656,6 +3656,22 @@ async fn legacy_sse_session_received_no_message(world: &mut SurfaceWorld) {
     assert!(message.is_none(), "the Legacy SSE session received {message:?}");
 }
 
+#[then(expr = "the Legacy SSE session names a message URL under route {string}")]
+fn legacy_sse_session_names_message_url_under_route(
+    world: &mut SurfaceWorld,
+    route: String,
+) {
+    let endpoint_path = &world
+        .legacy_sse_session
+        .as_ref()
+        .expect("a Legacy SSE session is open")
+        .endpoint_path;
+    assert!(
+        endpoint_path.starts_with(&format!("{route}/mcp/messages/?session_id=")),
+        "the Legacy SSE session names {endpoint_path}"
+    );
+}
+
 #[then("the Legacy SSE session received the answer")]
 async fn legacy_sse_session_received_the_answer(world: &mut SurfaceWorld) {
     let sent_id = world

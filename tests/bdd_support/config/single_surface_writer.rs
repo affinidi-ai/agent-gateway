@@ -323,6 +323,14 @@ fn write_single_surface_config_inner(
     if let Some(proxy) = &surface_config.a2a_proxy_target {
         surface_fixture = surface_fixture.with_a2a_proxy_id(&proxy.proxy_id);
     }
+    for alias in &surface_config.inheriting_variant_aliases {
+        surface_fixture
+            .variants
+            .push(serde_json::json!({
+                "id": format!("{alias}-id"), "alias": alias, "name": alias, "description": "",
+                "enabled": true, "overrides": {}
+            }));
+    }
     surface_fixture.tenant_id = surface_config
         .tenant_id
         .clone();

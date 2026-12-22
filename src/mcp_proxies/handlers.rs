@@ -2608,6 +2608,7 @@ pub async fn handle_mcp_get<S: McpProxyStore>(
     auth: Option<Extension<crate::mcp::resource_server::ResourceServerAuthContext>>,
     method: axum::http::Method,
     headers: HeaderMap,
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
     Path(path): Path<String>,
 ) -> Result<axum::response::Response, (StatusCode, String)> {
     let normalized_path = if !path.starts_with('/') {
@@ -2672,7 +2673,11 @@ pub async fn handle_mcp_get<S: McpProxyStore>(
         else {
             return Err((StatusCode::TOO_MANY_REQUESTS, "Too many active SSE sessions".to_string()));
         };
-        let response = crate::mcp::sse_server::build_legacy_sse_response(session_id, rx_stream, base_path);
+        let served_base = uri
+            .path()
+            .strip_suffix("/sse")
+            .unwrap_or(base_path);
+        let response = crate::mcp::sse_server::build_legacy_sse_response(session_id, rx_stream, served_base);
         return Ok(response);
     }
 
@@ -7151,7 +7156,7 @@ mod tests {
 
     /// Opens a Legacy SSE session on the proxy at `proxy_path`, with `bearer`
     /// when given, and returns the session message URL its `endpoint` event
-    /// names, with the open stream.
+    /// names, as a client would post to it, with the open stream.
     async fn open_legacy_sse_session(
         router: &axum::Router,
         proxy_path: &str,
@@ -7183,7 +7188,11 @@ mod tests {
             .lines()
             .find_map(|line| line.strip_prefix("data: "))
             .expect("the endpoint event names the session message URL");
-        (format!("/mcp{messages}"), events)
+        assert!(
+            messages.starts_with(&format!("/mcp{proxy_path}/mcp/messages/?session_id=")),
+            "the endpoint event names the URL the proxy is served at: {messages}"
+        );
+        (messages.to_string(), events)
     }
 
     #[tokio::test]
@@ -7537,6 +7546,11 @@ mod tests {
             None,
             axum::http::Method::GET,
             axum::http::HeaderMap::new(),
+            axum::extract::OriginalUri(
+                format!("/mcp{path}")
+                    .parse()
+                    .unwrap(),
+            ),
             Path(path.to_string()),
         )
         .await

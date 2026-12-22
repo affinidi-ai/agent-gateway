@@ -69,7 +69,8 @@ impl SessionOwner {
     /// by its identity hash. A JWT that names no principal is known by its
     /// verification and whole claim set, since its principal reads `<none>`
     /// for every such caller; any other credential without a hash by its
-    /// method and principal.
+    /// method and principal. A caller that gives none of these gets an owner
+    /// no other caller matches.
     pub fn new(
         scope: impl Into<String>,
         caller: Option<&crate::source_auth::AuthenticatedIdentity>,
@@ -95,19 +96,25 @@ impl SessionOwner {
 fn unhashed_caller(identity: &crate::source_auth::AuthenticatedIdentity) -> String {
     use sha2::{Digest, Sha256};
 
-    match identity {
+    let key = match identity {
         crate::source_auth::AuthenticatedIdentity::JwtBearer { claims, verification, .. } => {
-            let encoded = serde_json_canonicalizer::to_vec(&(
+            serde_json_canonicalizer::to_vec(&(
                 &verification.key_source,
                 &verification.audience_claim,
                 &verification.audiences,
                 claims,
             ))
-            .unwrap_or_default();
-            format!("jwt_claims:{}", hex::encode(Sha256::digest(encoded)))
+            .ok()
+            .map(|encoded| format!("jwt_claims:{}", hex::encode(Sha256::digest(encoded))))
         }
-        _ => format!("{}:{}", identity.method(), identity.principal()),
-    }
+        _ => Some(identity.principal())
+            .filter(|principal| !principal.is_empty())
+            .map(|principal| format!("{}:{principal}", identity.method())),
+    };
+    key.unwrap_or_else(|| {
+        warn!(method = %identity.method(), "Legacy SSE caller has no key; its session takes no messages");
+        format!("unkeyed:{}", Uuid::new_v4().simple())
+    })
 }
 
 /// An active SSE session with a sender channel for pushing events.
@@ -270,6 +277,20 @@ impl SseSessionManager {
         sessions
             .get(session_id)
             .is_some_and(|s| !s.tx.is_closed() && s.owner.admits(owner))
+    }
+
+    /// Whether `session_id` names a session that does not take messages from
+    /// `owner`, so no other record of the same id stands for `owner` either.
+    pub async fn session_held_by_another(
+        &self,
+        session_id: &str,
+        owner: &SessionOwner,
+    ) -> bool {
+        self.sessions
+            .read()
+            .await
+            .get(session_id)
+            .is_some_and(|s| !s.owner.admits(owner))
     }
 
     /// Remove a session (called when the SSE stream closes).
@@ -705,6 +726,19 @@ mod tests {
 
         assert_eq!(owner("alice"), owner("alice"));
         assert_ne!(owner("alice"), owner("mallory"));
+    }
+
+    #[test]
+    fn callers_that_name_no_principal_never_share_an_owner() {
+        let nameless = || crate::source_auth::AuthenticatedIdentity::ApiKey {
+            key_name: String::new(),
+            provider_agent_id: None,
+        };
+        let first = SessionOwner::new("surface:alpha", Some(&nameless()));
+        let second = SessionOwner::new("surface:alpha", Some(&nameless()));
+
+        assert_ne!(first, second);
+        assert!(!first.admits(&second));
     }
 
     fn manager() -> SseSessionManager {

@@ -4156,7 +4156,31 @@ async fn caller_has_opened_a_legacy_sse_session(
     world: &mut SurfaceWorld,
     caller: String,
 ) {
-    crate::steps::when::open_legacy_sse_session_as(world, &caller).await;
+    let route = world
+        .surface_config
+        .route
+        .clone();
+    crate::steps::when::open_legacy_sse_session_as(world, &caller, &route).await;
+}
+
+#[given(expr = "caller {string} has opened a Legacy SSE session on route {string}")]
+async fn caller_has_opened_a_legacy_sse_session_on_route(
+    world: &mut SurfaceWorld,
+    caller: String,
+    route: String,
+) {
+    crate::steps::when::open_legacy_sse_session_as(world, &caller, &route).await;
+}
+
+#[given(expr = "the surface has a surface variant {string} that keeps every base setting")]
+fn surface_has_inheriting_variant(
+    world: &mut SurfaceWorld,
+    alias: String,
+) {
+    world
+        .surface_config
+        .inheriting_variant_aliases
+        .push(alias);
 }
 
 #[given(expr = "MCP server {string} publishes a tool catalog")]

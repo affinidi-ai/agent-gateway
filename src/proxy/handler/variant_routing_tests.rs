@@ -1065,3 +1065,67 @@ async fn a_modern_request_on_a_legacy_sse_message_url_it_does_not_own_is_refused
         }
     }
 }
+
+#[test]
+fn a_legacy_sse_answer_on_a_proxy_target_that_cannot_be_delivered_is_answered_gone() {
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(a_legacy_sse_answer_on_a_proxy_target_that_cannot_be_delivered_is_answered_gone_flow());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn a_legacy_sse_answer_on_a_proxy_target_that_cannot_be_delivered_is_answered_gone_flow() {
+    use http_body_util::BodyExt;
+
+    let mut surface = mcp_surface(None);
+    surface.target.endpoint = "proxy://missing-proxy".into();
+    let router = router(surface);
+    let opened = legacy_sse_request(router.clone(), "GET", "/mcp/sse", "").await;
+    assert_eq!(opened.status(), axum::http::StatusCode::OK);
+    let mut events = opened.into_body();
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(5), events.frame())
+        .await
+        .expect("the endpoint event arrives")
+        .expect("the stream is open")
+        .unwrap();
+    let endpoint = String::from_utf8(
+        frame
+            .into_data()
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    let messages = endpoint
+        .lines()
+        .find_map(|line| line.strip_prefix("data:"))
+        .map(str::trim)
+        .expect("the endpoint event names the message URL")
+        .to_string();
+    let session_id = messages
+        .rsplit("session_id=")
+        .next()
+        .unwrap()
+        .to_string();
+    for _ in 0..64 {
+        assert!(
+            super::CHANNEL_SSE_SESSION_MGR
+                .send_response(&session_id, "{}")
+                .await
+        );
+    }
+    let call = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/list"}).to_string();
+
+    let gone = legacy_sse_request(router.clone(), "POST", &messages, &call).await;
+
+    assert_eq!(gone.status(), axum::http::StatusCode::GONE);
+    let after = legacy_sse_request(router, "POST", &messages, &call).await;
+    assert_eq!(after.status(), axum::http::StatusCode::NOT_FOUND, "the session is gone");
+}

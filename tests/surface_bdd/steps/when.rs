@@ -4617,6 +4617,7 @@ async fn caller_sends_two_mcp_tool_calls_over_legacy_sse(world: &mut SurfaceWorl
 pub(crate) async fn open_legacy_sse_session_as(
     world: &mut SurfaceWorld,
     caller: &str,
+    route: &str,
 ) {
     ensure_gateway_running(world).await;
     let token = create_valid_jwt_for_subject_with_world_claims(world, caller, serde_json::json!({}));
@@ -4630,7 +4631,7 @@ pub(crate) async fn open_legacy_sse_session_as(
     );
     let session = crate::bdd_support::sse_client::open_legacy_sse_session(
         &gateway_base,
-        &world.surface_config.route,
+        route,
         &[("authorization".to_string(), format!("Bearer {token}"))],
     )
     .await
@@ -4643,13 +4644,40 @@ async fn caller_sends_mcp_tool_call_on_that_legacy_sse_session(
     world: &mut SurfaceWorld,
     caller: String,
 ) {
-    let token = create_valid_jwt_for_subject_with_world_claims(world, &caller, serde_json::json!({}));
     let endpoint_path = world
         .legacy_sse_session
         .as_ref()
         .expect("a Legacy SSE session is open")
         .endpoint_path
         .clone();
+    send_mcp_tool_call_on_legacy_sse_session(world, &caller, &endpoint_path).await;
+}
+
+#[when(expr = "caller {string} sends an MCP tool call on that Legacy SSE session through route {string}")]
+async fn caller_sends_mcp_tool_call_on_that_legacy_sse_session_through_route(
+    world: &mut SurfaceWorld,
+    caller: String,
+    route: String,
+) {
+    let endpoint_path = world
+        .legacy_sse_session
+        .as_ref()
+        .expect("a Legacy SSE session is open")
+        .endpoint_path
+        .clone();
+    let messages = endpoint_path
+        .find("/mcp/messages")
+        .map(|index| &endpoint_path[index..])
+        .expect("the session message URL ends in its message path");
+    send_mcp_tool_call_on_legacy_sse_session(world, &caller, &format!("{route}{messages}")).await;
+}
+
+async fn send_mcp_tool_call_on_legacy_sse_session(
+    world: &mut SurfaceWorld,
+    caller: &str,
+    endpoint_path: &str,
+) {
+    let token = create_valid_jwt_for_subject_with_world_claims(world, caller, serde_json::json!({}));
     let url = format!(
         "http://127.0.0.1:{}{endpoint_path}",
         world

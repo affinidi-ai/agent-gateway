@@ -37,6 +37,28 @@ Feature: MCP transport contracts
     And the Legacy SSE session received no message
     And REST API "bravo" was not called
 
+  Scenario: A Legacy SSE session opened on a surface variant is answered on that variant's route
+    Given REST API "bravo" exposes a Weather OpenAPI
+    And MCP surface "alpha" exists for route "/example" targeting an MCP proxy endpoint backed by REST API "bravo"
+    And the surface has a surface variant "beta" that keeps every base setting
+    And the surface requires "JWT Bearer" source authentication
+    And caller "alice" has opened a Legacy SSE session on route "/example$beta"
+    When caller "alice" sends an MCP tool call on that Legacy SSE session
+    Then the Legacy SSE session names a message URL under route "/example$beta"
+    And the response status is 202
+    And the Legacy SSE session received the answer
+
+  Scenario: A Legacy SSE session opened on a surface variant refuses a message through the base route
+    Given REST API "bravo" exposes a Weather OpenAPI
+    And MCP surface "alpha" exists for route "/example" targeting an MCP proxy endpoint backed by REST API "bravo"
+    And the surface has a surface variant "beta" that keeps every base setting
+    And the surface requires "JWT Bearer" source authentication
+    And caller "alice" has opened a Legacy SSE session on route "/example$beta"
+    When caller "alice" sends an MCP tool call on that Legacy SSE session through route "/example"
+    Then the response status is 404
+    And the Legacy SSE session received no message
+    And REST API "bravo" was not called
+
   Scenario: Streamable HTTP initialize response is SSE-wrapped and carries Mcp-Session-Id
     Given MCP surface "alpha" targets MCP server "bravo"
     And MCP server "bravo" supports initialization
