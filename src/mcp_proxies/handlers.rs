@@ -7143,15 +7143,16 @@ mod tests {
     }
 
     /// The next event on a Legacy SSE stream, or `None` when none arrives
-    /// within half a second.
+    /// within half a second. A stream that ends or fails fails the test.
     async fn next_sse_event(events: &mut axum::body::BodyDataStream) -> Option<String> {
         use futures::StreamExt;
 
-        let chunk = tokio::time::timeout(std::time::Duration::from_millis(500), events.next())
-            .await
-            .ok()??
-            .ok()?;
-        Some(String::from_utf8_lossy(&chunk).into_owned())
+        match tokio::time::timeout(std::time::Duration::from_millis(500), events.next()).await {
+            Err(_) => None,
+            Ok(None) => panic!("the Legacy SSE stream ended"),
+            Ok(Some(Err(error))) => panic!("the Legacy SSE stream failed: {error}"),
+            Ok(Some(Ok(chunk))) => Some(String::from_utf8_lossy(&chunk).into_owned()),
+        }
     }
 
     /// Opens a Legacy SSE session on the proxy at `proxy_path`, with `bearer`
