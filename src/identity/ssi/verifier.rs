@@ -15,7 +15,7 @@ use ssi::dids::resolution::{self, Options};
 use ssi::dids::{AnyDidMethod, DID, DIDResolver, DIDURL, VerificationMethodDIDResolver};
 use ssi::verification_methods::{AnyMethod, ControllerProvider, ProofPurpose};
 
-use super::canonicalisation_budget::ensure_canonicalisation_is_bounded;
+use super::canonicalisation_budget::{CanonicalisationBudget, ensure_canonicalisation_is_bounded};
 use super::context::create_signature_environment;
 use super::vp_issuer::VP_LIFETIME_MINUTES;
 
@@ -536,29 +536,52 @@ async fn check_bindings_and_jcs_proofs(
     Ok(())
 }
 
+/// The longest key the gateway expands as JSON-LD. Expanding a key costs work for every value under
+/// it, and a document's keys are terms or IRIs of a vocabulary.
+const MAX_EXPANDED_KEY_BYTES: usize = 1024;
+
+/// What makes a document one the gateway does not expand as JSON-LD.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unexpandable {
+    InlineContext,
+    LongKey,
+}
+
 /// Refuses `document`, which `ssi` expands as JSON-LD, when it defines a JSON-LD context of its own
 /// anywhere rather than naming one by its URL, so expanding it uses only the terms of the contexts
-/// the gateway knows.
-fn ensure_contexts_are_named(
+/// the gateway knows, or when a key it expands is longer than [`MAX_EXPANDED_KEY_BYTES`].
+fn ensure_expandable(
     document: &Value,
     what: &str,
 ) -> Result<()> {
-    anyhow::ensure!(names_its_contexts_only(document), "{what} defines a JSON-LD context of its own");
-    Ok(())
+    match unexpandable(document) {
+        None => Ok(()),
+        Some(Unexpandable::InlineContext) => anyhow::bail!("{what} defines a JSON-LD context of its own"),
+        Some(Unexpandable::LongKey) => {
+            anyhow::bail!("{what} has a key longer than the {MAX_EXPANDED_KEY_BYTES} bytes the gateway expands")
+        }
+    }
 }
 
-/// Whether every `@context` JSON-LD processes in `json` is a URL or a list of URLs. A value under a
-/// term that the contexts `json` names declare a JSON literal (`"@type": "@json"`) is data JSON-LD
-/// does not expand, so an `@context` key inside it is not one. Below a context the gateway does not
-/// carry, whose terms are unknown, no value counts as data.
+/// Whether every `@context` JSON-LD processes in `json` is a URL or a list of URLs.
+#[cfg(test)]
 fn names_its_contexts_only(json: &Value) -> bool {
-    names_contexts_only_under(json, Some(&super::context::JsonLiteralTerms::new()))
+    unexpandable(json) != Some(Unexpandable::InlineContext)
 }
 
-fn names_contexts_only_under(
+/// The first thing in `json` that JSON-LD would expand and the gateway does not: an `@context`
+/// that is not a URL or a list of URLs, or a key longer than [`MAX_EXPANDED_KEY_BYTES`]. A value
+/// under a term that the contexts `json` names declare a JSON literal (`"@type": "@json"`) is data
+/// JSON-LD does not expand, so nothing inside it counts. Below a context the gateway does not carry,
+/// whose terms are unknown, no value counts as data.
+fn unexpandable(json: &Value) -> Option<Unexpandable> {
+    unexpandable_under(json, Some(&super::context::JsonLiteralTerms::new()))
+}
+
+fn unexpandable_under(
     json: &Value,
     literal_terms: Option<&super::context::JsonLiteralTerms>,
-) -> bool {
+) -> Option<Unexpandable> {
     use super::context::TermValue;
     match json {
         Value::Object(object) => {
@@ -572,9 +595,9 @@ fn names_contexts_only_under(
                         .collect::<Option<Vec<_>>>()
                     {
                         Some(urls) => urls,
-                        None => return false,
+                        None => return Some(Unexpandable::InlineContext),
                     },
-                    _ => return false,
+                    _ => return Some(Unexpandable::InlineContext),
                 };
                 for url in urls {
                     active = match (active, super::context::json_literal_terms(url)) {
@@ -591,25 +614,28 @@ fn names_contexts_only_under(
             object
                 .iter()
                 .filter(|(key, _)| key.as_str() != "@context")
-                .all(|(key, value)| {
+                .find_map(|(key, value)| {
+                    if key.len() > MAX_EXPANDED_KEY_BYTES {
+                        return Some(Unexpandable::LongKey);
+                    }
                     let Some(active) = active.as_deref() else {
-                        return names_contexts_only_under(value, None);
+                        return unexpandable_under(value, None);
                     };
                     match active.get(key) {
-                        Some(TermValue::JsonLiteral) => true,
+                        Some(TermValue::JsonLiteral) => None,
                         Some(TermValue::Scoped(scoped)) => {
                             let mut inner = active.clone();
                             inner.extend(scoped.clone());
-                            names_contexts_only_under(value, Some(&inner))
+                            unexpandable_under(value, Some(&inner))
                         }
-                        None => names_contexts_only_under(value, Some(active)),
+                        None => unexpandable_under(value, Some(active)),
                     }
                 })
         }
         Value::Array(values) => values
             .iter()
-            .all(|value| names_contexts_only_under(value, literal_terms)),
-        _ => true,
+            .find_map(|value| unexpandable_under(value, literal_terms)),
+        _ => None,
     }
 }
 
@@ -892,17 +918,21 @@ pub(crate) fn check_credentials_to_pass_on(credentials: &[Value]) -> Result<()> 
     Ok(())
 }
 
-/// The steps an identity binding's credentials leave of [`CANONICALISATION_BUDGET`] for the
-/// credential the gateway adds when it passes them on. The gateway's own credential adds about 100.
-const PASSED_ON_HEADROOM_STEPS: u64 = 200;
+/// What an identity binding's credentials leave of [`CANONICALISATION_BUDGET`] for the credential
+/// the gateway adds when it passes them on. The gateway's own credential adds about 100 steps and
+/// 5 KB of statements.
+const PASSED_ON_HEADROOM: CanonicalisationBudget = CanonicalisationBudget {
+    steps: 200,
+    statement_bytes: 32 * 1024,
+};
 
 /// Refuses identity binding `credentials` the gateway could not pass on in a presentation of its own
 /// that a verifier accepts: one where a credential defines a JSON-LD context of its own, or whose
-/// graphs take more than [`CANONICALISATION_BUDGET`] less [`PASSED_ON_HEADROOM_STEPS`] to
+/// graphs take more than [`CANONICALISATION_BUDGET`] less [`PASSED_ON_HEADROOM`] to
 /// canonicalise. The gateway signs that presentation with `eddsa-rdfc-2022`, so it canonicalises
 /// every credential it passes on, whatever suite signed it.
 pub(crate) async fn check_credentials_to_pass_on_are_bounded(credentials: &[Value]) -> Result<()> {
-    let mut budget = CANONICALISATION_BUDGET - PASSED_ON_HEADROOM_STEPS;
+    let mut budget = CANONICALISATION_BUDGET - PASSED_ON_HEADROOM;
     let refs: Vec<&Value> = credentials.iter().collect();
     documents_for_ssi(&presentation_passing_on(credentials), &refs, &expansion_environment().await?, &mut budget)
         .await?;
@@ -941,12 +971,12 @@ async fn documents_for_ssi(
     presentation: &Value,
     vcs: &[&Value],
     environment: &impl ssi::json_ld::JsonLdLoaderProvider,
-    budget: &mut u64,
+    budget: &mut CanonicalisationBudget,
 ) -> Result<(Option<AnyDataIntegrity<JsonPresentation<Value>>>, Vec<Option<AnyDataIntegrity<JsonCredential>>>)> {
     let vp_for_ssi = if carries_jcs_proofs(presentation, "VP")? {
         None
     } else {
-        ensure_contexts_are_named(presentation, "VP")?;
+        ensure_expandable(presentation, "VP")?;
         // Credentials are parsed as raw values, not as `AnyDataIntegrity`.
         // During the migration a presentation legitimately mixes suites —
         // VTA-signed JCS credentials inside a gateway-signed RDFC
@@ -975,7 +1005,7 @@ async fn documents_for_ssi(
             vcs_for_ssi.push(None);
             continue;
         }
-        ensure_contexts_are_named(vc_json, &what)?;
+        ensure_expandable(vc_json, &what)?;
         let vc: AnyDataIntegrity<JsonCredential> = serde_json::from_value((*vc_json).clone())
             .with_context(|| format!("{} is not a Data Integrity credential", what))?;
         ensure_canonicalisation_is_bounded(&vc, environment, &what, budget).await?;
@@ -1013,12 +1043,16 @@ fn check_document_limits(credentials: &[&Value]) -> Result<()> {
     Ok(())
 }
 
-/// The steps canonicalising one presentation may take, across every graph of the presentation and
-/// its credentials (see [`super::canonicalisation_budget`]). A presentation the gateway signs takes
-/// about 100, and one with 16 delegation credentials for different providers about 2,000; a document whose
-/// look-alike blank nodes are related to each other takes a number of steps that grows with the
-/// factorial of how many there are.
-const CANONICALISATION_BUDGET: u64 = 10_000;
+/// What canonicalising one presentation may take, across every graph of the presentation and its
+/// credentials (see [`super::canonicalisation_budget`]). A presentation the gateway signs takes
+/// about 100 steps, and one with 16 delegation credentials for different providers about 2,000; a
+/// document whose look-alike blank nodes are related to each other takes a number of steps that
+/// grows with the factorial of how many there are. The statements read take about 6 KB and 95 KB
+/// respectively, written as N-Quads.
+const CANONICALISATION_BUDGET: CanonicalisationBudget = CanonicalisationBudget {
+    steps: 10_000,
+    statement_bytes: 1024 * 1024,
+};
 
 fn ensure_verified(
     outcome: Result<Verification, ProofValidationError>,
@@ -2797,7 +2831,8 @@ mod tests {
                 vp["https://vocab.example/nodes"] = shape;
             }
             let typed: AnyDataIntegrity<JsonPresentation<Value>> = serde_json::from_value(vp.clone()).unwrap();
-            let quads = graphs_ssi_canonicalises(&typed, &params, "VP")
+            let mut unlimited = u64::MAX;
+            let quads = graphs_ssi_canonicalises(&typed, &params, "VP", &mut unlimited)
                 .await
                 .unwrap()
                 .claims;
@@ -3125,6 +3160,90 @@ mod tests {
             .expect("their shared resource object has too many orderings to try");
 
         assert!(refusal.contains("more work to canonicalise than the gateway allows"), "{refusal}");
+    }
+
+    /// A node with a long IRI related to `count` numbers: few bytes of JSON, `count` statements that
+    /// each repeat the IRI.
+    fn long_iri_related_to_numbers(
+        iri_bytes: usize,
+        count: usize,
+    ) -> Value {
+        json!({
+            "@id": format!("https://vocab.example/{}", "a".repeat(iri_bytes)),
+            "https://vocab.example/related": vec![0; count],
+        })
+    }
+
+    #[tokio::test]
+    async fn refuses_a_presentation_whose_statements_repeat_a_long_iri_before_building_them() {
+        let f = fixture().await;
+        let (mut vp, _) = mint_vp().await;
+        vp["https://vocab.example/big"] = long_iri_related_to_numbers(65_536, 20_000);
+
+        let Err(refusal) = verify(&f, &vp).await else {
+            panic!("1.3 GB of statements are refused");
+        };
+
+        assert!(refusal.contains("VP would make more RDF statements than the gateway allows"), "{refusal}");
+    }
+
+    #[tokio::test]
+    async fn refuses_a_proof_whose_statements_repeat_a_long_iri_before_building_them() {
+        let f = fixture().await;
+        let (mut vp, _) = mint_vp().await;
+        first_proof_mut(&mut vp)["https://vocab.example/big"] = long_iri_related_to_numbers(65_536, 500);
+
+        let Err(refusal) = verify(&f, &vp).await else {
+            panic!("33 MB of proof statements are refused");
+        };
+
+        assert!(refusal.contains("VP proof 0 would make more RDF statements than the gateway allows"), "{refusal}");
+    }
+
+    #[tokio::test]
+    async fn refuses_a_presentation_with_a_list_too_long_to_read_without_building_it() {
+        let f = fixture().await;
+        let (mut vp, _) = mint_vp().await;
+        vp["https://vocab.example/big"] = json!({ "@list": vec![0; 20_000] });
+
+        let Err(refusal) = verify(&f, &vp).await else {
+            panic!("a list nests one level per entry");
+        };
+
+        assert!(refusal.contains("VP nests its RDF statements deeper than the gateway allows"), "{refusal}");
+    }
+
+    #[tokio::test]
+    async fn a_presentation_with_a_short_list_is_within_the_bound() {
+        let (mut vp, _) = mint_vp().await;
+        vp["https://vocab.example/list"] = json!({ "@list": (0..20).collect::<Vec<_>>() });
+
+        assert_eq!(bound_refusal(&vp).await, None);
+    }
+
+    #[tokio::test]
+    async fn refuses_a_presentation_with_a_key_too_long_to_expand() {
+        let f = fixture().await;
+        let (mut vp, _) = mint_vp().await;
+        vp[format!("https://vocab.example/{}", "k".repeat(MAX_EXPANDED_KEY_BYTES))] = json!(0);
+
+        let Err(refusal) = verify(&f, &vp).await else {
+            panic!("a key longer than the gateway expands is refused");
+        };
+
+        assert!(refusal.contains("VP has a key longer than the 1024 bytes the gateway expands"), "{refusal}");
+    }
+
+    #[test]
+    fn a_long_key_inside_json_literal_data_is_not_expanded() {
+        let mut fields = serde_json::Map::new();
+        fields.insert("k".repeat(MAX_EXPANDED_KEY_BYTES + 1), json!(0));
+        let credential = json!({
+            "@context": ["https://www.w3.org/ns/credentials/v2", crate::identity::ssi::context::CTX_AGENT_IDENTITY_URL],
+            "credentialSubject": { "identityFields": fields },
+        });
+
+        assert_eq!(unexpandable(&credential), None);
     }
 
     #[tokio::test]
@@ -3591,8 +3710,8 @@ mod tests {
         );
     }
 
-    /// The steps the canonicalisation bound takes for `presentation` and its credentials.
-    async fn steps_to_canonicalise(presentation: &Value) -> u64 {
+    /// What the canonicalisation bound takes for `presentation` and its credentials.
+    async fn spent_to_canonicalise(presentation: &Value) -> CanonicalisationBudget {
         let credentials = match &presentation["verifiableCredential"] {
             Value::Array(credentials) => credentials
                 .iter()
@@ -3638,12 +3757,13 @@ mod tests {
         let mut signed_credentials = vec![issue_vc(&f, &f.holder_did).await];
         signed_credentials.extend(passed_on.clone());
         let signed = present(&f.holder_key, &f.holder_did, signed_credentials).await;
-        let checked = steps_to_canonicalise(&presentation_passing_on(&passed_on)).await;
-        let spent = steps_to_canonicalise(&signed).await;
+        let checked = spent_to_canonicalise(&presentation_passing_on(&passed_on)).await;
+        let spent = spent_to_canonicalise(&signed).await;
 
         assert!(
-            spent <= checked + PASSED_ON_HEADROOM_STEPS,
-            "the gateway's presentation took {spent} steps, {checked} checked before it added its own credential"
+            spent.steps <= checked.steps + PASSED_ON_HEADROOM.steps
+                && spent.statement_bytes <= checked.statement_bytes + PASSED_ON_HEADROOM.statement_bytes,
+            "the gateway's presentation took {spent:?}, {checked:?} checked before it added its own credential"
         );
     }
 

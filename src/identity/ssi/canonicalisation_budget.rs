@@ -21,6 +21,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{Context, Result};
+use linked_data::LinkedData;
 use sha2::{Digest, Sha256};
 use ssi::claims::data_integrity::AnyDataIntegrity;
 use ssi::json_ld::rdf_types::{BlankId, BlankIdBuf, Quad, Triple};
@@ -29,7 +30,9 @@ use ssi::rdf::urdna2015::{
     BlankNodeComponents, HashNDegreeQuadsOutput, IdentifierIssuer, NormalizationState, hash_first_degree_quads,
     hash_related_blank_node, issue_identifier,
 };
-use ssi::rdf::{AnyLdEnvironment, LdEnvironment, LexicalQuad, LexicalQuadRef, NQuadsStatement};
+use ssi::rdf::{AnyLdEnvironment, LdEnvironment, LexicalInterpretation, LexicalQuad, LexicalQuadRef, NQuadsStatement};
+
+use super::statement_meter::{self, Measure, Unmeasured};
 
 /// The deepest the n-degree hashing may recurse. Each level is a blank node that canonicalisation
 /// could not yet tell apart from another, reached from the one above it.
@@ -96,12 +99,84 @@ pub(super) struct CanonicalisedGraphs {
     pub(super) proofs: Vec<Vec<LexicalQuad>>,
 }
 
+/// What canonicalising one presentation and its credentials may take: the steps of the
+/// canonicalisation, and the bytes the N-Quads lines of the statements it reads may take, which are
+/// measured before any statement is built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CanonicalisationBudget {
+    pub(super) steps: u64,
+    pub(super) statement_bytes: u64,
+}
+
+impl std::ops::Sub for CanonicalisationBudget {
+    type Output = Self;
+
+    fn sub(
+        self,
+        spent: Self,
+    ) -> Self {
+        Self {
+            steps: self.steps - spent.steps,
+            statement_bytes: self.statement_bytes - spent.statement_bytes,
+        }
+    }
+}
+
+/// The most bytes the N-Quads lines of one proof's configuration may take. A proof the gateway or a
+/// trust agent makes takes about 1 KB; `ssi` builds a proof's statements into an indexed dataset,
+/// which costs far more per byte than the document's own statements.
+const MAX_PROOF_STATEMENT_BYTES: u64 = 16 * 1024;
+
+/// Takes the bytes of the statements `value` turns into, `times` over, from `remaining`, refusing it
+/// before any statement is built when they would take more than is left or `limit`.
+fn spend_statement_bytes(
+    value: &impl LinkedData<LexicalInterpretation, ()>,
+    times: u64,
+    limit: u64,
+    remaining: &mut u64,
+    what: &str,
+) -> Result<Measure> {
+    let measure = statement_meter::measure(value, limit.min(*remaining / times)).map_err(|refusal| match refusal {
+        Unmeasured::TooLarge(_) => anyhow::anyhow!("{what} would make more RDF statements than the gateway allows"),
+        Unmeasured::TooDeep => anyhow::anyhow!("{what} nests its RDF statements deeper than the gateway allows"),
+        Unmeasured::NotAGraph => anyhow::anyhow!("{what} cannot be read as RDF: {refusal}"),
+    })?;
+    *remaining -= measure.bytes * times;
+    Ok(measure)
+}
+
+/// Refuses `quads` unless they are the statements `measured` counted, so a statement the
+/// measurement missed cannot be canonicalised unbounded.
+fn ensure_measured(
+    quads: &[LexicalQuad],
+    measured: Measure,
+    what: &str,
+) -> Result<()> {
+    let built = Measure {
+        statements: quads.len() as u64,
+        bytes: quads
+            .iter()
+            .map(|quad| {
+                NQuadsStatement(quad)
+                    .to_string()
+                    .len() as u64
+            })
+            .sum(),
+    };
+    anyhow::ensure!(built == measured, "{what} makes other RDF statements than the gateway measured");
+    Ok(())
+}
+
 /// The graphs `ssi` canonicalises before it checks `document`'s signatures, expanded with the same
 /// functions `ssi` uses, so the work counted is the work `ssi` does on exactly these statements.
+/// The statements of each graph are measured against `statement_bytes` before they are built: the
+/// document's once for each proof, since `ssi` canonicalises it once for each proof it checks, and
+/// each proof's configuration once, within [`MAX_PROOF_STATEMENT_BYTES`].
 pub(super) async fn graphs_ssi_canonicalises<T>(
     document: &AnyDataIntegrity<T>,
     environment: &impl JsonLdLoaderProvider,
     what: &str,
+    statement_bytes: &mut u64,
 ) -> Result<CanonicalisedGraphs>
 where
     T: JsonLdNodeObject + Expandable,
@@ -112,20 +187,29 @@ where
         .expand_with(&mut ld, environment.loader())
         .await
         .map_err(|e| anyhow::anyhow!("{what} cannot be expanded as JSON-LD: {e}"))?;
+    let checks = document.proofs.len().max(1) as u64;
+    let measured = spend_statement_bytes(&expanded, checks, u64::MAX, statement_bytes, what)?;
     let claims = ld
         .quads_of(&expanded)
         .map_err(|e| anyhow::anyhow!("{what} cannot be read as RDF: {e}"))?;
+    ensure_measured(&claims, measured, what)?;
     let mut proofs = Vec::with_capacity(document.proofs.len());
     for (i, proof) in document
         .proofs
         .iter()
         .enumerate()
     {
-        let configuration = proof
+        let what = format!("{what} proof {i}");
+        let expanded = proof
             .configuration()
-            .expand(environment, &document.claims)
+            .embed(&document.claims)
+            .expand(environment.loader())
             .await
-            .map_err(|e| anyhow::anyhow!("{what} proof {i} cannot be expanded as JSON-LD: {e}"))?;
+            .map_err(|e| anyhow::anyhow!("{what} cannot be expanded as JSON-LD: {e}"))?;
+        spend_statement_bytes(&expanded, 1, MAX_PROOF_STATEMENT_BYTES, statement_bytes, &what)?;
+        let configuration = expanded
+            .extract(&mut (), &mut LexicalInterpretation::new((), ssi::rdf::generator::Blank::new()))
+            .map_err(|e| anyhow::anyhow!("{what} cannot be expanded as JSON-LD: {e}"))?;
         let quads = configuration
             .graph
             .iter()
@@ -145,13 +229,13 @@ where
                 )
             })
             .collect::<Option<Vec<_>>>()
-            .with_context(|| format!("{what} proof {i} is not a graph of statements"))?;
+            .with_context(|| format!("{what} is not a graph of statements"))?;
         proofs.push(quads);
     }
     Ok(CanonicalisedGraphs { claims, proofs })
 }
 
-/// Takes the work of canonicalising `document` from `remaining`, refusing it when that would spend
+/// Takes the work of canonicalising `document` from `budget`, refusing it when that would spend
 /// more than is left, before `ssi` canonicalises it, which it does before checking any signature.
 /// `ssi` canonicalises the document without its proofs once for each proof it checks, and each
 /// proof's configuration on its own.
@@ -159,20 +243,20 @@ pub(super) async fn ensure_canonicalisation_is_bounded<T>(
     document: &AnyDataIntegrity<T>,
     environment: &impl JsonLdLoaderProvider,
     what: &str,
-    remaining: &mut u64,
+    budget: &mut CanonicalisationBudget,
 ) -> Result<()>
 where
     T: JsonLdNodeObject + Expandable,
 {
-    let graphs = graphs_ssi_canonicalises(document, environment, what).await?;
+    let graphs = graphs_ssi_canonicalises(document, environment, what, &mut budget.statement_bytes).await?;
     let checks = graphs.proofs.len().max(1) as u64;
-    spend_canonicalisation_work(&graphs.claims, checks, remaining, what)?;
+    spend_canonicalisation_work(&graphs.claims, checks, &mut budget.steps, what)?;
     for (i, proof) in graphs
         .proofs
         .iter()
         .enumerate()
     {
-        spend_canonicalisation_work(proof, 1, remaining, &format!("{what} proof {i}"))?;
+        spend_canonicalisation_work(proof, 1, &mut budget.steps, &format!("{what} proof {i}"))?;
     }
     Ok(())
 }

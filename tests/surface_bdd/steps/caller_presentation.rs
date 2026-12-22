@@ -613,6 +613,40 @@ async fn caller_sends_signed_presentation_naming_a_canonical_label(world: &mut S
     send_timed_presentation(world, presentation).await;
 }
 
+#[when(
+    expr = "the caller sends a request with a presentation carrying {int} unsigned statements about a node with a {int} KiB IRI, of a credential it issued itself"
+)]
+async fn caller_sends_presentation_with_statements_about_a_long_iri(
+    world: &mut SurfaceWorld,
+    count: usize,
+    kibibytes: usize,
+) {
+    let receiver = access_point_origin(world).await;
+    let mut presentation = presentation_signer(world)
+        .present_own_credential_addressed_to(&receiver)
+        .await;
+    presentation["https://vocab.example/big"] = json!({
+        "@id": format!("https://vocab.example/{}", "a".repeat(kibibytes * 1024)),
+        "https://vocab.example/related": vec![0; count],
+    });
+    send_timed_presentation(world, presentation).await;
+}
+
+#[when(
+    expr = "the caller sends a request with a presentation carrying an unsigned list of {int} entries, of a credential it issued itself"
+)]
+async fn caller_sends_presentation_with_long_list(
+    world: &mut SurfaceWorld,
+    count: usize,
+) {
+    let receiver = access_point_origin(world).await;
+    let mut presentation = presentation_signer(world)
+        .present_own_credential_addressed_to(&receiver)
+        .await;
+    presentation["https://vocab.example/list"] = json!({ "@list": vec![0; count] });
+    send_timed_presentation(world, presentation).await;
+}
+
 async fn send_timed_presentation(
     world: &mut SurfaceWorld,
     presentation: Value,

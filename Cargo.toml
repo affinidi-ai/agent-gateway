@@ -148,6 +148,9 @@ ssi = "0.16.0"
 # `src/identity/ssi/canonicalisation_budget.rs` copies part of `ssi-rdf`'s canonicalisation and
 # counts its work, so an upgrade of `ssi-rdf` or `combination` must come with a review of that copy.
 ssi-rdf = "=0.1.1"
+# `src/identity/ssi/statement_meter.rs` drives `linked-data`'s traversal with a sink of its own, so
+# an upgrade must come with a check that it still measures what `ssi` builds.
+linked-data = "=0.1.2"
 ssi-json-ld = "0.3.3"
 ssi-claims-core = "0.2.0"
 did-peer = "0.7.5"

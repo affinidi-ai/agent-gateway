@@ -14,6 +14,18 @@ changes:
   fixed: []
   removed: []
   security:
+    - timestamp: '2026-12-22T16:00:00Z'
+      title: ⭐ Measure a presentation's RDF statements before building them
+      description: >-
+        A small presentation could make the gateway build RDF statements
+        taking far more memory than the presentation itself, or exhaust its
+        resources with a long JSON-LD list, before its signature was
+        checked. The gateway now measures the
+        statements of each graph it verifies before they are built, and
+        refuses a presentation whose statements would take more than 1 MiB
+        (16 KiB for a proof), nest more than 256 levels deep, or whose keys
+        are longer than 1,024 bytes. A presentation the gateway signs takes
+        about 6 KB.
     - timestamp: '2026-12-15T16:00:00Z'
       title: ⭐ Bound the work of canonicalising a caller's presentation
       description: >-

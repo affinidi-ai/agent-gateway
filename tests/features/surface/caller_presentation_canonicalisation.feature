@@ -9,6 +9,8 @@ Feature: Caller presentation canonicalisation
   signature, and the request carries no caller identity. A presentation that names a blank node
   like a label canonicalisation issues is refused the same way. A statement in the proof does not tell
   apart blank nodes outside it, since the two are canonicalised apart.
+  The statements a presentation turns into are measured before they are built, so one whose
+  statements would take more memory than the gateway allows, or nest deeper, is refused at once too.
 
   Background:
     Given an A2A surface targeting managed agent "bravo"
@@ -39,3 +41,15 @@ Feature: Caller presentation canonicalisation
     When the caller sends a request with a presentation signed over a blank node named like a canonical label, of a credential it issued itself
     Then the response status is 403
     And managed agent "bravo" was not called
+
+  Scenario: A presentation whose statements would take more memory than the gateway allows is refused at once
+    When the caller sends a request with a presentation carrying 20000 unsigned statements about a node with a 64 KiB IRI, of a credential it issued itself
+    Then the response status is 403
+    And managed agent "bravo" was not called
+    And the gateway answered the presentation within 2 seconds
+
+  Scenario: A presentation whose statements nest deeper than the gateway allows is refused at once
+    When the caller sends a request with a presentation carrying an unsigned list of 20000 entries, of a credential it issued itself
+    Then the response status is 403
+    And managed agent "bravo" was not called
+    And the gateway answered the presentation within 2 seconds

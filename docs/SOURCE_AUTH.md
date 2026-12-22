@@ -1841,12 +1841,21 @@ many properties cost more: 2 delegation credentials for one provider with the sa
 with the same 2, exceed the budget. Canonicalisation may go at most 32 levels deep. A document
 that names a blank node with the `_:c14n` prefix is refused too.
 
+The statements of each graph are measured before `ssi` builds them, as the length of their N-Quads
+lines, so a small document whose statements repeat a long IRI or literal is refused without taking
+the memory they would. One presentation's statements, its credentials included, may take 1 MiB, and
+the statements of one proof's configuration 16 KiB, counted once for each time `ssi` reads them as
+the steps are. A presentation the gateway signs takes about 6 KB, and one with 16 delegation
+credentials about 95 KB. Statements may nest at most 256 levels deep, each nested node, graph or
+entry of a JSON-LD list being one level, and a document with a key longer than 1,024 bytes, outside a JSON literal, is
+refused before it is expanded.
+
 The gateway signs the presentation that passes on an identity binding's credentials in
 `eddsa-rdfc-2022`, so it canonicalises every credential it passes on, including ones signed in a
 JCS format that it did not canonicalise to verify them. After verifying an identity binding
 presentation, the gateway applies these checks to a presentation holding its credentials, with 200
-steps of the budget left for its own credential, and gives no binding when a credential defines a
-JSON-LD context of its own or the presentation would take more steps.
+steps and 32 KiB of statements left for its own credential, and gives no binding when a credential
+defines a JSON-LD context of its own or the presentation would take more.
 
 The receiver check has no exception for an issuer. A presentation from the peer's own issuer and
 one from an issuer the operator trusts for the connection (`trusted_issuer_dids`, see
