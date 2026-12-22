@@ -3651,7 +3651,8 @@ async fn legacy_sse_session_received_no_message(world: &mut SurfaceWorld) {
         .as_mut()
         .expect("a Legacy SSE session is open")
         .next_message(std::time::Duration::from_secs(1))
-        .await;
+        .await
+        .expect("the Legacy SSE session stays open");
     assert!(message.is_none(), "the Legacy SSE session received {message:?}");
 }
 
@@ -3668,6 +3669,7 @@ async fn legacy_sse_session_received_the_answer(world: &mut SurfaceWorld) {
         .expect("a Legacy SSE session is open")
         .next_message(std::time::Duration::from_secs(10))
         .await
+        .expect("the Legacy SSE session stays open")
         .expect("the Legacy SSE session received no answer");
     let reply: serde_json::Value = serde_json::from_str(&message).expect("the answer is JSON");
     assert_eq!(reply.get("id").cloned(), sent_id, "{reply}");

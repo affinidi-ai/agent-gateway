@@ -49,12 +49,47 @@ use response_policy::{
 static CHANNEL_SSE_SESSION_MGR: std::sync::LazyLock<crate::mcp::sse_server::SseSessionManager> =
     std::sync::LazyLock::new(|| crate::mcp::sse_server::SseSessionManager::new(None));
 
-/// The owner of a Legacy SSE session opened on `surface` by `caller`.
+/// The owner of a Legacy SSE session opened on the surface variant `state`
+/// serves by `caller`.
 fn legacy_sse_owner(
-    surface: &crate::config::agent_surface::AgentSurface,
+    state: &ProxyState,
     caller: Option<&crate::source_auth::AuthenticatedIdentity>,
 ) -> crate::mcp::sse_server::SessionOwner {
-    crate::mcp::sse_server::SessionOwner::new(listen_surface_key(surface), caller)
+    let surface = listen_surface_key(&state.surface);
+    let scope = match state
+        .active_variant_alias
+        .as_deref()
+    {
+        Some(alias) => format!("{surface}${alias}"),
+        None => surface,
+    };
+    crate::mcp::sse_server::SessionOwner::new(scope, caller)
+}
+
+/// The answer to a Legacy SSE message POST: `202` once its answer, if any,
+/// reached the session's stream, `410` when the session lost it.
+fn legacy_sse_acknowledgement(delivered: bool) -> Result<Response, Response> {
+    if delivered {
+        Ok(StatusCode::ACCEPTED.into_response())
+    } else {
+        Err(create_error_response(StatusCode::GONE, "SSE session disconnected"))
+    }
+}
+
+/// The route a Legacy SSE client posts its messages under: the Access Point
+/// route, with the variant alias the stream was opened on.
+fn legacy_sse_route(state: &ProxyState) -> String {
+    let route = state
+        .surface
+        .route()
+        .trim_end_matches('/');
+    match state
+        .active_variant_alias
+        .as_deref()
+    {
+        Some(alias) => format!("{route}${alias}"),
+        None => route.to_string(),
+    }
 }
 
 async fn resolve_legacy_mcp_session(
@@ -3174,7 +3209,7 @@ async fn proxy_charged_request(
         {
             let (session_evidence, known_session_id) = resolve_legacy_mcp_session(
                 config_id,
-                &legacy_sse_owner(&state.surface, authenticated_identity.as_ref()),
+                &legacy_sse_owner(&state, authenticated_identity.as_ref()),
                 &headers,
             )
             .await;
@@ -4276,23 +4311,14 @@ async fn proxy_charged_request(
             channel_info!(config_id, "🔌 SSE connect for fabric:// MCP channel (handled locally at GW1)");
 
             let Some((session_id, rx_stream)) = CHANNEL_SSE_SESSION_MGR
-                .create_session(legacy_sse_owner(&state.surface, authenticated_identity.as_ref()))
+                .create_session(legacy_sse_owner(&state, authenticated_identity.as_ref()))
                 .await
             else {
                 return Ok(sse_session_limit_response(connection_guard, &audit_facts));
             };
 
-            // The `endpoint` event must advertise a path the client can POST to
-            // through the gateway's public-facing router — i.e. the channel
-            // route prefix, not the already-stripped per-channel tail. Without
-            // the prefix, the client POSTs to a path no channel matches and
-            // axum returns 404 before `proxy_handler_with_mcp_runtime` ever sees it.
-            // Mirrors the proxy:// SSE fix in the block below.
-            let surface_route = state
-                .surface
-                .route()
-                .trim_end_matches('/');
-            let response = crate::mcp::sse_server::build_legacy_sse_response(session_id, rx_stream, surface_route);
+            let response =
+                crate::mcp::sse_server::build_legacy_sse_response(session_id, rx_stream, &legacy_sse_route(&state));
             return Ok(hold_connection_for_body(connection_guard, response));
         }
 
@@ -4303,7 +4329,7 @@ async fn proxy_charged_request(
             && let Some(session_id) = crate::mcp::sse_server::extract_session_id(uri.query())
         {
             if !CHANNEL_SSE_SESSION_MGR
-                .session_owned_by(&session_id, &legacy_sse_owner(&state.surface, authenticated_identity.as_ref()))
+                .session_owned_by(&session_id, &legacy_sse_owner(&state, authenticated_identity.as_ref()))
                 .await
             {
                 connection_guard
@@ -4389,7 +4415,7 @@ async fn proxy_charged_request(
                 }
             }
 
-            match fabric_result {
+            let delivered = match fabric_result {
                 Ok(resp) if !is_notification => {
                     let (parts, body) = resp.into_parts();
                     let body_bytes_resp = axum::body::to_bytes(body, 10 * 1024 * 1024)
@@ -4407,7 +4433,7 @@ async fn proxy_charged_request(
                     if (parts.status.is_success() && !json_str.is_empty()) || is_jsonrpc_message(&json_str) {
                         CHANNEL_SSE_SESSION_MGR
                             .send_response(&session_id, &json_str)
-                            .await;
+                            .await
                     } else {
                         // Non-success from Fabric path — send error via SSE
                         let error_json = serde_json::json!({
@@ -4421,7 +4447,7 @@ async fn proxy_charged_request(
                         let error_str = serde_json::to_string(&error_json).unwrap_or_default();
                         CHANNEL_SSE_SESSION_MGR
                             .send_response(&session_id, &error_str)
-                            .await;
+                            .await
                     }
                 }
                 Err(err_resp) if !is_notification => {
@@ -4453,15 +4479,15 @@ async fn proxy_charged_request(
                     });
                     CHANNEL_SSE_SESSION_MGR
                         .send_response(&session_id, &to_send)
-                        .await;
+                        .await
                 }
-                _ => {} // Notification — no response
-            }
+                _ => true,
+            };
 
             connection_guard
                 .decrement()
                 .await;
-            return Ok(StatusCode::ACCEPTED.into_response());
+            return legacy_sse_acknowledgement(delivered);
         }
     }
 
@@ -4963,22 +4989,14 @@ async fn proxy_charged_request(
             channel_info!(config_id, "🔌 SSE connect for proxy:// channel proxy_id={}", proxy_id);
 
             let Some((session_id, rx_stream)) = CHANNEL_SSE_SESSION_MGR
-                .create_session(legacy_sse_owner(&state.surface, authenticated_identity.as_ref()))
+                .create_session(legacy_sse_owner(&state, authenticated_identity.as_ref()))
                 .await
             else {
                 return Ok(sse_session_limit_response(connection_guard, &audit_facts));
             };
 
-            // The `endpoint` event must advertise a path the client can POST to
-            // through the gateway's public-facing router — i.e. the channel
-            // route prefix, not the already-stripped per-channel tail. Without
-            // the prefix, the client POSTs to a path no channel matches and
-            // axum returns 404 before `proxy_handler_with_mcp_runtime` ever sees it.
-            let surface_route = state
-                .surface
-                .route()
-                .trim_end_matches('/');
-            let response = crate::mcp::sse_server::build_legacy_sse_response(session_id, rx_stream, surface_route);
+            let response =
+                crate::mcp::sse_server::build_legacy_sse_response(session_id, rx_stream, &legacy_sse_route(&state));
             return Ok(hold_connection_for_body(connection_guard, response));
         }
 
@@ -4988,7 +5006,7 @@ async fn proxy_charged_request(
             && let Some(session_id) = crate::mcp::sse_server::extract_session_id(uri.query())
         {
             if !CHANNEL_SSE_SESSION_MGR
-                .session_owned_by(&session_id, &legacy_sse_owner(&state.surface, authenticated_identity.as_ref()))
+                .session_owned_by(&session_id, &legacy_sse_owner(&state, authenticated_identity.as_ref()))
                 .await
             {
                 connection_guard
@@ -5065,7 +5083,7 @@ async fn proxy_charged_request(
             )
             .await;
 
-            match response {
+            let delivered = match response {
                 Ok(resp) if !is_notification => {
                     let (parts, body) = resp.into_parts();
                     let body_bytes_resp = axum::body::to_bytes(body, 10 * 1024 * 1024)
@@ -5076,7 +5094,9 @@ async fn proxy_charged_request(
                     if (parts.status.is_success() && !json_str.is_empty()) || is_jsonrpc_message(&json_str) {
                         CHANNEL_SSE_SESSION_MGR
                             .send_response(&session_id, &json_str)
-                            .await;
+                            .await
+                    } else {
+                        true
                     }
                 }
                 Err(resp) if !is_notification => {
@@ -5090,16 +5110,15 @@ async fn proxy_charged_request(
                     });
                     CHANNEL_SSE_SESSION_MGR
                         .send_response(&session_id, &to_send)
-                        .await;
+                        .await
                 }
-                _ => {} // Notification — no response needed
-            }
+                _ => true,
+            };
 
-            // Legacy SSE: return 202 Accepted
             connection_guard
                 .decrement()
                 .await;
-            return Ok(StatusCode::ACCEPTED.into_response());
+            return legacy_sse_acknowledgement(delivered);
         }
 
         // POST with Accept: text/event-stream → Streamable HTTP
@@ -33722,6 +33741,79 @@ mod fabric_send_tests {
             super::CHANNEL_SSE_SESSION_MGR
                 .remove_session(&session_id)
                 .await;
+        });
+    }
+
+    #[test]
+    fn a_legacy_sse_session_over_the_fabric_takes_messages_only_from_its_own_surface_and_caller() {
+        run_on_large_stack(async {
+            use http_body_util::BodyExt;
+
+            let peer = fabric_peer_fronted_by(200, json!({"jsonrpc": "2.0", "id": 7, "result": {}}), |peer_id| {
+                json!({
+                    "surface_id": "fabric-owned-mcp", "name": "Fabric owned MCP",
+                    "access_point": {"listen_address": "https://gateway.example", "route": "/mcp", "protocol": "mcp"},
+                    "target": {"endpoint": format!("fabric://{peer_id}/remote-surface")}
+                })
+            })
+            .await;
+            let alice = crate::source_auth::AuthenticatedIdentity::DidAuth {
+                did: "did:example:alice".into(),
+            };
+            for owner in [
+                crate::mcp::sse_server::SessionOwner::new("surface:another-surface", None),
+                crate::mcp::sse_server::SessionOwner::new(super::listen_surface_key(&peer.state.surface), Some(&alice)),
+            ] {
+                let (session_id, stream) = super::CHANNEL_SSE_SESSION_MGR
+                    .create_session(owner.clone())
+                    .await
+                    .unwrap();
+                let mut events =
+                    crate::mcp::sse_server::build_legacy_sse_response(session_id.clone(), stream, "/mcp").into_body();
+                let (name, _) = next_event(&mut events).await;
+                assert_eq!(name, "endpoint");
+                let url = format!("https://gateway.example/mcp/messages/?session_id={session_id}");
+
+                let (status, _, _) = answer(post(&peer.state, &url, &tool_call("any_tool"), None).await).await;
+
+                assert_eq!(status, axum::http::StatusCode::NOT_FOUND, "{owner:?}");
+                assert!(
+                    tokio::time::timeout(std::time::Duration::from_millis(500), events.frame())
+                        .await
+                        .is_err(),
+                    "the session's stream receives nothing: {owner:?}"
+                );
+                assert!(
+                    peer.forwards
+                        .lock()
+                        .unwrap()
+                        .is_empty(),
+                    "nothing crosses the Fabric: {owner:?}"
+                );
+                super::CHANNEL_SSE_SESSION_MGR
+                    .remove_session(&session_id)
+                    .await;
+            }
+        });
+    }
+
+    #[test]
+    fn a_legacy_sse_answer_over_the_fabric_that_cannot_be_delivered_is_answered_gone() {
+        run_on_large_stack(async {
+            let (peer, session_id, _events, url) = unconnected_fabric_mcp_legacy_sse_session().await;
+            for _ in 0..64 {
+                assert!(
+                    super::CHANNEL_SSE_SESSION_MGR
+                        .send_response(&session_id, "{}")
+                        .await
+                );
+            }
+
+            let (status, _, _) = answer(post(&peer.state, &url, &tool_call("any_tool"), None).await).await;
+
+            assert_eq!(status, axum::http::StatusCode::GONE);
+            let (status, _, _) = answer(post(&peer.state, &url, &tool_call("any_tool"), None).await).await;
+            assert_eq!(status, axum::http::StatusCode::NOT_FOUND, "the session is gone");
         });
     }
 

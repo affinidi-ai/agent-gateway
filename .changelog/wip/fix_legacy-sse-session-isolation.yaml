@@ -24,4 +24,16 @@ changes:
         caller that opened it, when that caller authenticated. A POST through another surface or
         proxy, or from another caller, is answered `404` as an unknown session is, and nothing
         reaches the Target or the stream. A client that opened its stream with one credential or
-        route and posted with another must use the same for both.
+        route and posted with another must use the same for both. A session opened on a surface
+        variant belongs to that variant, and its `endpoint` event now names the variant's route.
+        Callers whose JWT names no principal no longer share sessions, and a session opened
+        without a caller takes messages from any caller of its surface variant or proxy. A
+        standalone MCP proxy authenticates `GET .../sse` against the proxy the session is opened
+        on.
+    - timestamp: '2026-12-21T12:00:00Z'
+      title: Answer 410 when a Legacy SSE answer cannot reach the session's stream
+      description: >-
+        A message POST on a `proxy://` or `fabric://` surface was answered `202` even when its
+        answer never reached the session's stream because the client had disconnected or stopped
+        reading. It is now answered `410` "SSE session disconnected", as a standalone MCP proxy
+        already answered.

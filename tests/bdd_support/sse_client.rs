@@ -188,15 +188,15 @@ impl std::fmt::Debug for OpenLegacySseSession {
 
 impl OpenLegacySseSession {
     /// The data of the next `message` event, or `None` when none arrives
-    /// within `wait` or the stream ends.
+    /// within `wait`. An error says the stream failed or ended first.
     pub async fn next_message(
         &mut self,
         wait: Duration,
-    ) -> Option<String> {
-        timeout(wait, read_named_event(&mut self.stream, &mut self.buf, "message"))
-            .await
-            .ok()?
-            .ok()
+    ) -> Result<Option<String>> {
+        match timeout(wait, read_named_event(&mut self.stream, &mut self.buf, "message")).await {
+            Ok(message) => message.map(Some),
+            Err(_) => Ok(None),
+        }
     }
 }
 

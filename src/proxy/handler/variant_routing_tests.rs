@@ -951,3 +951,82 @@ async fn a_card_preview_reads_the_base_route_state_of_a_surface_running_on_this_
             .is_none()
     );
 }
+
+async fn legacy_sse_request(
+    router: crate::state::MultiSurfaceProxyState,
+    method: &str,
+    path: &str,
+    body: &str,
+) -> axum::response::Response {
+    let request = axum::http::Request::builder()
+        .method(method)
+        .uri(path)
+        .header("content-type", "application/json")
+        .header("mcp-protocol-version", crate::mcp::MCP_LEGACY_VERSION)
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap();
+    Box::pin(super::multi_channel_proxy_handler_with_mcp_runtime(
+        "127.0.0.1:12345"
+            .parse()
+            .unwrap(),
+        router,
+        request,
+        crate::mcp::request_validation::MODERN_CAPABLE_POLICY,
+        None,
+    ))
+    .await
+}
+
+#[test]
+fn a_legacy_sse_session_opened_on_a_variant_takes_messages_only_on_that_variant() {
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(a_legacy_sse_session_opened_on_a_variant_takes_messages_only_on_that_variant_flow());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn a_legacy_sse_session_opened_on_a_variant_takes_messages_only_on_that_variant_flow() {
+    use http_body_util::BodyExt;
+
+    let mut surface = mcp_surface(Some("v-prod"));
+    surface.target.endpoint = "fabric://not-connected/remote-surface".into();
+    let router = router(surface);
+    let opened = legacy_sse_request(router.clone(), "GET", "/mcp$beta/sse", "").await;
+    assert_eq!(opened.status(), axum::http::StatusCode::OK);
+    let mut events = opened.into_body();
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(5), events.frame())
+        .await
+        .expect("the endpoint event arrives")
+        .expect("the stream is open")
+        .unwrap();
+    let endpoint = String::from_utf8(
+        frame
+            .into_data()
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    let messages = endpoint
+        .lines()
+        .find_map(|line| line.strip_prefix("data:"))
+        .map(str::trim)
+        .expect("the endpoint event names the message URL")
+        .to_string();
+    assert!(messages.starts_with("/mcp$beta/mcp/messages/?session_id="), "{messages}");
+    let call = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/list"}).to_string();
+
+    for other in [messages.replacen("/mcp$beta/", "/mcp/", 1), messages.replacen("/mcp$beta/", "/mcp$prod/", 1)] {
+        let refused = legacy_sse_request(router.clone(), "POST", &other, &call).await;
+        assert_eq!(refused.status(), axum::http::StatusCode::NOT_FOUND, "{other}");
+    }
+    let accepted = legacy_sse_request(router.clone(), "POST", &messages, &call).await;
+    assert_eq!(accepted.status(), axum::http::StatusCode::ACCEPTED);
+}

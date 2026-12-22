@@ -1057,14 +1057,19 @@ The gateway holds at most 10,000 Legacy SSE sessions (`GET /sse` on `proxy://` a
 surfaces, and on standalone MCP proxies). A `GET /sse` beyond that, after sessions whose client has
 disconnected are dropped, is answered with HTTP `429` "Too many active SSE sessions".
 
-A Legacy SSE session belongs to the surface or standalone MCP proxy it was opened on, and to the
-caller that opened it when that caller authenticated (known by its identity hash, or by its
-authentication method and principal). A `POST …/mcp/messages/?session_id=…` through another
-surface or proxy, or from another caller, is answered as an unknown session would be (`404`), and
-nothing reaches the Target or the session's stream. A session opened by a caller that did not
-authenticate belongs to its surface or proxy alone. A response waits at most 5 seconds for room in
-its session's buffer of 64 events; a client that has not read by then loses its session and its
-stream ends, and no other session waits on it.
+A Legacy SSE session belongs to the surface variant or standalone MCP proxy it was opened on, and
+to the caller that opened it when that caller authenticated (known by its identity hash; a JWT
+that names no principal by its verification and whole claim set; any other credential without a
+hash by its authentication method and principal). The `endpoint` event of a stream opened on a
+variant (`/route$alias/sse`) names that variant's route. A `POST …/mcp/messages/?session_id=…`
+through another surface, variant or proxy, or from another caller, is answered as an unknown
+session would be (`404`), and nothing reaches the Target or the session's stream. A session opened
+by a caller that did not authenticate belongs to its surface variant or proxy alone, and takes
+messages from any caller there. A standalone MCP proxy authenticates `GET …/sse` against the proxy
+the session is opened on. A response waits at most 5 seconds for room in its session's buffer of
+64 events; a client that has not read by then loses its session and its stream ends, and no other
+session waits on it. A POST whose answer could not reach its session's stream is answered `410`
+"SSE session disconnected", on surfaces and standalone MCP proxies alike.
 
 - A body larger than `[a2a] max_body_size` (default 10 MB, which also caps requests) is answered
   with HTTP `502` "Upstream response too large".

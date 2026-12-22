@@ -66,8 +66,10 @@ pub struct SessionOwner {
 
 impl SessionOwner {
     /// The owner of a session opened on `scope` by `caller`. A caller is known
-    /// by its identity hash, or by its method and principal when its
-    /// credential gives no hash.
+    /// by its identity hash. A JWT that names no principal is known by its
+    /// verification and whole claim set, since its principal reads `<none>`
+    /// for every such caller; any other credential without a hash by its
+    /// method and principal.
     pub fn new(
         scope: impl Into<String>,
         caller: Option<&crate::source_auth::AuthenticatedIdentity>,
@@ -77,9 +79,34 @@ impl SessionOwner {
             caller: caller.map(|identity| {
                 identity
                     .principal_hash(None)
-                    .unwrap_or_else(|| format!("{}:{}", identity.method(), identity.principal()))
+                    .unwrap_or_else(|| unhashed_caller(identity))
             }),
         }
+    }
+
+    fn admits(
+        &self,
+        poster: &SessionOwner,
+    ) -> bool {
+        self.scope == poster.scope && (self.caller.is_none() || self.caller == poster.caller)
+    }
+}
+
+fn unhashed_caller(identity: &crate::source_auth::AuthenticatedIdentity) -> String {
+    use sha2::{Digest, Sha256};
+
+    match identity {
+        crate::source_auth::AuthenticatedIdentity::JwtBearer { claims, verification, .. } => {
+            let encoded = serde_json_canonicalizer::to_vec(&(
+                &verification.key_source,
+                &verification.audience_claim,
+                &verification.audiences,
+                claims,
+            ))
+            .unwrap_or_default();
+            format!("jwt_claims:{}", hex::encode(Sha256::digest(encoded)))
+        }
+        _ => format!("{}:{}", identity.method(), identity.principal()),
     }
 }
 
@@ -230,8 +257,10 @@ impl SseSessionManager {
         }
     }
 
-    /// Whether a session exists, is still alive and belongs to `owner`. A
-    /// session of another owner reads the same as one that does not exist.
+    /// Whether a session exists, is still alive and takes messages from
+    /// `owner`: its own scope and caller, or any caller of its scope when it
+    /// was opened without one. A session of another owner reads the same as
+    /// one that does not exist.
     pub async fn session_owned_by(
         &self,
         session_id: &str,
@@ -240,7 +269,7 @@ impl SseSessionManager {
         let sessions = self.sessions.read().await;
         sessions
             .get(session_id)
-            .is_some_and(|s| !s.tx.is_closed() && s.owner == *owner)
+            .is_some_and(|s| !s.tx.is_closed() && s.owner.admits(owner))
     }
 
     /// Remove a session (called when the SSE stream closes).
@@ -634,6 +663,48 @@ mod tests {
                 "{other:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_session_opened_without_a_caller_belongs_to_its_scope_alone() {
+        let alice = crate::source_auth::AuthenticatedIdentity::DidAuth {
+            did: "did:example:alice".to_string(),
+        };
+        let manager = manager();
+        let (session, _events) = manager
+            .create_session(SessionOwner::new("surface:alpha", None))
+            .await
+            .unwrap();
+
+        for (poster, owned) in [
+            (SessionOwner::new("surface:alpha", None), true),
+            (SessionOwner::new("surface:alpha", Some(&alice)), true),
+            (SessionOwner::new("surface:bravo", None), false),
+            (SessionOwner::new("surface:bravo", Some(&alice)), false),
+        ] {
+            assert_eq!(
+                manager
+                    .session_owned_by(&session, &poster)
+                    .await,
+                owned,
+                "{poster:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn callers_whose_tokens_name_no_principal_are_told_apart_by_their_claims() {
+        let unnamed = |client: &str| crate::source_auth::AuthenticatedIdentity::JwtBearer {
+            subject: "<none>".to_string(),
+            principal_claim: "sub".to_string(),
+            claims: serde_json::json!({"aud": "https://gateway.example", "client_id": client}),
+            verification: crate::source_auth::JwtVerification::default(),
+            strategy_id: None,
+        };
+        let owner = |client: &str| SessionOwner::new("surface:alpha", Some(&unnamed(client)));
+
+        assert_eq!(owner("alice"), owner("alice"));
+        assert_ne!(owner("alice"), owner("mallory"));
     }
 
     fn manager() -> SseSessionManager {
