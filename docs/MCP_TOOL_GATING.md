@@ -94,6 +94,11 @@ inherited from the surface-wide target gate.
   it; else if any active `Allow` gate matches it the tool survives (active Allow
   gates union into an allow-list); else the tool falls back to `default_effect`.
   `Deny` overrides `Allow`.
+- **Refusal** — a blocked `tools/call` is answered "Tool is not available" in the
+  tool policy error, the same answer whatever the gate's condition read. It never
+  names a Trust Check result, such as a trust registry that could not be reached,
+  since that would tell the caller the tool exists and is gated; the reason is in
+  the audit record (`blocked by MCP tool gating`).
 
 ```mermaid
 flowchart TD

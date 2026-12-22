@@ -26,6 +26,16 @@ pub struct TrustCheckError {
     pub code: String,
     /// Human-readable error message
     pub message: String,
+    /// The check failed before any trust registry was queried: the registry it
+    /// names is unknown to the surface's tenant, or cannot be queried that way.
+    /// Not part of the policy input.
+    #[serde(skip)]
+    pub registry_not_queried: bool,
+    /// The registry's mediator refused the query, so the registry never saw
+    /// it; recorded under the code of a refusal from the registry itself. Not
+    /// part of the policy input.
+    #[serde(skip)]
+    pub refused_by_mediator: bool,
 }
 
 /// Per-element `name` cap: max code points (chars), not bytes.
@@ -465,6 +475,41 @@ pub struct TrustCheckResultsContext {
     /// when the Transit Point has none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub managed_agent: Vec<TrustCheckResult>,
+}
+
+/// Trust Check codes for a query its trust registry never answered.
+const UNANSWERED_CODES: [&str; 3] = [
+    super::trust_check_executor::TRUST_REGISTRY_UNREACHABLE,
+    super::trust_check_executor::QUERY_FAILED,
+    super::trust_check_executor::QUERY_TIMEOUT,
+];
+
+/// The reason a caller is told when a policy refuses it without a reason of its
+/// own (none, or [`crate::policies::opa::DEFAULT_DENY_REASON`]) and a Trust
+/// Check about the caller got no answer from its trust registry: "trust
+/// registry could not be reached (`<code>`)". Only caller-leg and managed-agent
+/// checks count, never a target-leg one, which concerns the operator's own
+/// registry rather than the caller. Only the code is given, never the check's
+/// detail. `None` when the policy gave a reason or no such check went
+/// unanswered.
+pub fn unreachable_registry_reason(
+    policy_reason: Option<&str>,
+    results: Option<&TrustCheckResultsContext>,
+) -> Option<String> {
+    let policy_gave_reason =
+        policy_reason.is_some_and(|reason| !reason.is_empty() && reason != crate::policies::opa::DEFAULT_DENY_REASON);
+    if policy_gave_reason {
+        return None;
+    }
+    let results = results?;
+    results
+        .caller
+        .iter()
+        .chain(&results.managed_agent)
+        .filter_map(|result| result.error.as_ref())
+        .filter(|error| !error.registry_not_queried)
+        .find(|error| error.refused_by_mediator || UNANSWERED_CODES.contains(&error.code.as_str()))
+        .map(|error| format!("trust registry could not be reached ({})", error.code))
 }
 
 /// Placement-derived leg label. Threaded from the runtime call site to the
@@ -1011,6 +1056,148 @@ mod tests {
                 ("authority-recognised", "did:web:authority-b"),
                 ("single", "did:a")
             ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod unreachable_registry_reason_tests {
+    use super::*;
+
+    fn result(error: Option<(&str, &str)>) -> TrustCheckResult {
+        TrustCheckResult {
+            id: "check".to_string(),
+            trust_registry_id: "tr-a".to_string(),
+            query_type: TrqpQueryType::Recognition,
+            ok: error.is_none(),
+            error: error.map(|(code, message)| TrustCheckError {
+                registry_not_queried: false,
+                refused_by_mediator: false,
+                code: code.to_string(),
+                message: message.to_string(),
+            }),
+            name: None,
+            authority_id: None,
+            entity_id: None,
+            action: "is".to_string(),
+            resource: "ownedAgent".to_string(),
+            query_resolved: true,
+        }
+    }
+
+    fn caller_results(errors: &[Option<(&str, &str)>]) -> TrustCheckResultsContext {
+        TrustCheckResultsContext {
+            caller: errors
+                .iter()
+                .map(|error| result(*error))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_refusal_without_a_reason_names_the_check_that_got_no_answer() {
+        for code in ["TRUST_REGISTRY_UNREACHABLE", "QUERY_FAILED", "QUERY_TIMEOUT"] {
+            let results = caller_results(&[None, Some((code, "internal detail"))]);
+
+            assert_eq!(
+                unreachable_registry_reason(None, Some(&results)),
+                Some(format!("trust registry could not be reached ({code})"))
+            );
+        }
+    }
+
+    #[test]
+    fn the_default_deny_reason_counts_as_no_reason() {
+        let results = caller_results(&[Some(("TRUST_REGISTRY_UNREACHABLE", "detail"))]);
+
+        assert_eq!(
+            unreachable_registry_reason(Some(crate::policies::opa::DEFAULT_DENY_REASON), Some(&results)),
+            Some("trust registry could not be reached (TRUST_REGISTRY_UNREACHABLE)".to_string())
+        );
+    }
+
+    #[test]
+    fn a_reason_the_policy_gave_wins() {
+        let results = caller_results(&[Some(("TRUST_REGISTRY_UNREACHABLE", "detail"))]);
+
+        assert_eq!(unreachable_registry_reason(Some("caller is not trusted"), Some(&results)), None);
+    }
+
+    #[test]
+    fn checks_that_were_answered_give_no_reason() {
+        let answered =
+            caller_results(&[None, Some(("NOT_RECOGNIZED", "no")), Some(("TRUST_REGISTRY_PROBLEM_REPORT", "x"))]);
+
+        assert_eq!(unreachable_registry_reason(None, Some(&answered)), None);
+        assert_eq!(unreachable_registry_reason(None, None), None);
+    }
+
+    #[test]
+    fn a_target_check_without_an_answer_is_never_named() {
+        let target = TrustCheckResultsContext {
+            target: vec![result(Some(("QUERY_TIMEOUT", "slow")))],
+            ..Default::default()
+        };
+
+        assert_eq!(unreachable_registry_reason(None, Some(&target)), None);
+    }
+
+    #[test]
+    fn a_check_whose_registry_was_never_queried_is_never_named() {
+        let mut unknown = result(Some(("TRUST_REGISTRY_UNREACHABLE", "trust registry 'tr-gone' not found")));
+        if let Some(error) = unknown.error.as_mut() {
+            error.registry_not_queried = true;
+        }
+        let caller = TrustCheckResultsContext {
+            caller: vec![unknown.clone()],
+            ..Default::default()
+        };
+        let with_an_outage = TrustCheckResultsContext {
+            caller: vec![unknown, result(Some(("QUERY_TIMEOUT", "exceeded 2s budget")))],
+            ..Default::default()
+        };
+
+        assert_eq!(unreachable_registry_reason(None, Some(&caller)), None);
+        assert_eq!(
+            unreachable_registry_reason(None, Some(&with_an_outage)),
+            Some("trust registry could not be reached (QUERY_TIMEOUT)".to_string()),
+            "a registry that did not answer is still named"
+        );
+    }
+
+    #[test]
+    fn a_query_the_mediator_refused_is_named_but_a_refusal_from_the_registry_is_not() {
+        let mut mediator = result(Some(("TRUST_REGISTRY_PROBLEM_REPORT", "mediator refused [e.p.limits.queue.peer]")));
+        if let Some(error) = mediator.error.as_mut() {
+            error.refused_by_mediator = true;
+        }
+        let refused_by_the_mediator = TrustCheckResultsContext {
+            caller: vec![mediator],
+            ..Default::default()
+        };
+        let refused_by_the_registry = TrustCheckResultsContext {
+            caller: vec![result(Some(("TRUST_REGISTRY_PROBLEM_REPORT", "[e.p.trust.denied] no")))],
+            ..Default::default()
+        };
+
+        assert_eq!(
+            unreachable_registry_reason(None, Some(&refused_by_the_mediator)),
+            Some("trust registry could not be reached (TRUST_REGISTRY_PROBLEM_REPORT)".to_string())
+        );
+        assert_eq!(unreachable_registry_reason(None, Some(&refused_by_the_registry)), None);
+    }
+
+    #[test]
+    fn a_managed_agent_check_without_an_answer_counts_too() {
+        let managed_agent = TrustCheckResultsContext {
+            managed_agent: vec![result(Some(("QUERY_FAILED", "send")))],
+            ..Default::default()
+        };
+
+        assert_eq!(
+            unreachable_registry_reason(None, Some(&managed_agent)),
+            Some("trust registry could not be reached (QUERY_FAILED)".to_string())
         );
     }
 }

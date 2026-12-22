@@ -3380,9 +3380,14 @@ async fn enrich_and_evaluate_surface_policies(
                         policy_content_hash: channel_opa_hash.as_deref(),
                         ..Default::default()
                     });
-                    return Err(ForwardRefusal::SurfacePolicyDenied {
-                        reason: decision.authored_reason,
-                    });
+                    let reason = crate::trust_registry_verification::trust_check_element::unreachable_registry_reason(
+                        decision
+                            .authored_reason
+                            .as_deref(),
+                        trust_check_results.as_ref(),
+                    )
+                    .or(decision.authored_reason);
+                    return Err(ForwardRefusal::SurfacePolicyDenied { reason });
                 }
                 Err(e) => {
                     channel_warn!(config_id, "GW2: Surface-level OPA policy evaluation error (denying request): {}", e);

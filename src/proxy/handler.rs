@@ -6450,13 +6450,13 @@ async fn proxy_charged_request(
                 connection_guard
                     .decrement()
                     .await;
-                return Err(surface_policy_refusal(
+                return Err(surface_policy_denied_response(
                     &state.surface,
                     &body_bytes,
                     decision
                         .authored_reason
                         .as_deref(),
-                    crate::policies::SURFACE_POLICY_REFUSAL,
+                    trust_check_results.as_ref(),
                     legacy_sse_message,
                 ));
             }
@@ -6689,13 +6689,13 @@ async fn proxy_charged_request(
                 connection_guard
                     .decrement()
                     .await;
-                return Err(surface_policy_refusal(
+                return Err(surface_policy_denied_response(
                     &state.surface,
                     &body_bytes,
                     decision
                         .authored_reason
                         .as_deref(),
-                    crate::policies::SURFACE_POLICY_REFUSAL,
+                    trust_check_results.as_ref(),
                     legacy_sse_message,
                 ));
             }
@@ -10673,6 +10673,36 @@ async fn proxy_charged_request(
     process_response(status, response_headers, response_body).await
 }
 
+/// The answer to a request an Access Point or surface policy denied, shaped by
+/// [`surface_policy_refusal`] with the policy's own `deny_reason`. When the
+/// policy gave none and a Trust Check of the request got no answer from its
+/// trust registry, the answer names that registry's code instead
+/// ([`crate::trust_registry_verification::trust_check_element::unreachable_registry_reason`]),
+/// in the plain `403` as well.
+fn surface_policy_denied_response(
+    surface: &crate::config::agent_surface::AgentSurface,
+    body_bytes: &[u8],
+    authored_reason: Option<&str>,
+    trust_check_results: Option<&crate::trust_registry_verification::TrustCheckResultsContext>,
+    legacy_sse_message: bool,
+) -> Response {
+    let unreachable = crate::trust_registry_verification::trust_check_element::unreachable_registry_reason(
+        authored_reason,
+        trust_check_results,
+    );
+    let plain_message =
+        crate::mcp::policy_refusal_message(crate::policies::SURFACE_POLICY_REFUSAL, unreachable.as_deref());
+    surface_policy_refusal(
+        surface,
+        body_bytes,
+        unreachable
+            .as_deref()
+            .or(authored_reason),
+        &plain_message,
+        legacy_sse_message,
+    )
+}
+
 /// Refuses an Access Point request whose surface variant can't be resolved,
 /// recording the refusal once. A modern MCP request, told by its headers, is
 /// answered with a JSON-RPC error whatever its method: its body is read,
@@ -13357,13 +13387,24 @@ async fn handle_fabric_request_inner(
                     connection_guard
                         .decrement()
                         .await;
-                    return Err(surface_policy_refusal_plain_on_legacy_sse(
+                    if legacy_sse_message {
+                        return Err(surface_policy_refusal_plain_on_legacy_sse(
+                            &state.surface,
+                            &body_bytes,
+                            None,
+                            true,
+                        ));
+                    }
+                    return Err(surface_policy_denied_response(
                         &state.surface,
                         &body_bytes,
                         decision
                             .authored_reason
                             .as_deref(),
-                        legacy_sse_message,
+                        policy_input
+                            .trust_check_results
+                            .as_ref(),
+                        false,
                     ));
                 }
                 Err(e) => {
@@ -17084,13 +17125,15 @@ async fn evaluate_mcp_proxy_opa_policies(
                     identity: authenticated_identity,
                     ..Default::default()
                 });
-                return Err(surface_policy_refusal(
+                return Err(surface_policy_denied_response(
                     &state.surface,
                     body_bytes,
                     decision
                         .authored_reason
                         .as_deref(),
-                    crate::policies::SURFACE_POLICY_REFUSAL,
+                    policy_input
+                        .trust_check_results
+                        .as_ref(),
                     legacy_sse_message,
                 ));
             }
@@ -17220,13 +17263,15 @@ async fn evaluate_mcp_proxy_opa_policies(
                     identity: authenticated_identity,
                     ..Default::default()
                 });
-                return Err(surface_policy_refusal(
+                return Err(surface_policy_denied_response(
                     &state.surface,
                     body_bytes,
                     decision
                         .authored_reason
                         .as_deref(),
-                    crate::policies::SURFACE_POLICY_REFUSAL,
+                    policy_input
+                        .trust_check_results
+                        .as_ref(),
                     legacy_sse_message,
                 ));
             }

@@ -140,7 +140,10 @@ async fn caller_trust_check_failure_denies_via_surface_opa() {
         .await
         .expect("parse 403 body");
     assert_eq!(body["error"], "Forbidden");
-    assert_eq!(body["message"], "Agent trust policy denied the request");
+    assert_eq!(
+        body["message"],
+        "Agent trust policy denied the request: trust registry could not be reached (TRUST_REGISTRY_UNREACHABLE)"
+    );
     assert_eq!(
         h.mock
             .request_count
