@@ -125,6 +125,37 @@ impl McpReplay {
             }
         }
     }
+
+    /// Whether an MCP ID-JAG is already recorded as redeemed, read without
+    /// recording it, so a replay is refused before a token is signed.
+    /// [`Self::record_unique`] stays the authoritative check, against two
+    /// redemptions at once and when this read fails: a store that cannot be
+    /// read (a DynamoDB table without `GetItem`) answers `false`.
+    pub async fn id_jag_redeemed(
+        &self,
+        profile_issuer: &str,
+        grant_issuer: &str,
+        jti: &str,
+        now: u64,
+    ) -> Result<bool, StsError> {
+        let digest = binding_digest(&(profile_issuer, grant_issuer, jti))?;
+        let redeemed = match self {
+            Self::Embedded(store) => store
+                .is_recorded(Namespace::McpIdJag, &digest, now)
+                .await
+                .map_err(|error| error.to_string()),
+            Self::Dynamodb { client, table } => {
+                crate::storage::single_use::dynamodb_record_expiry(client, table, "StsMcpReplay", &digest)
+                    .await
+                    .map(|expiry| expiry.is_some_and(|expiry| expiry > now))
+                    .map_err(|error| error.to_string())
+            }
+        };
+        Ok(redeemed.unwrap_or_else(|error| {
+            tracing::warn!(%error, "Could not read whether an MCP ID-JAG was redeemed; recording it decides");
+            false
+        }))
+    }
 }
 
 /// Records the redemption of the ID-JAG `jti` issued by `issuer` until
@@ -145,6 +176,27 @@ pub async fn record_id_jag(
             tracing::error!(%error, "Failed to record an ID-JAG redemption");
             StsError::ServerError("ID-JAG replay storage unavailable".into())
         })
+}
+
+/// Whether the ID-JAG `jti` issued by `issuer` is already recorded as
+/// redeemed, read without recording it, so a replay is refused before a token
+/// is signed. [`record_id_jag`] stays the authoritative check, against two
+/// redemptions at once and when this read fails: a store that cannot be read
+/// answers `false`.
+pub async fn id_jag_redeemed(
+    store: &SingleUseStore,
+    issuer: &str,
+    jti: &str,
+    now: u64,
+) -> Result<bool, StsError> {
+    let digest = binding_digest(&(issuer, jti))?;
+    Ok(store
+        .is_recorded(Namespace::IdJag, &digest, now)
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "Could not read whether an ID-JAG was redeemed; recording it decides");
+            false
+        }))
 }
 
 fn binding_digest(binding: &impl Serialize) -> Result<[u8; 32], StsError> {
@@ -194,6 +246,90 @@ mod tests {
             "the configured cap, not a fixed one, bounds the lifetime"
         );
         assert!(McpReplay::new(&McpReplayConfig::Dynamodb { table: "replays".into() }, None).is_err());
+    }
+
+    #[tokio::test]
+    async fn an_id_jag_reads_as_redeemed_only_once_recorded() {
+        let replay = McpReplay::Embedded(Arc::new(SingleUseStore::in_memory()));
+        let redeemed = |issuer: &'static str, now: u64| replay.id_jag_redeemed(PROFILE, issuer, "grant", now);
+        assert!(
+            !redeemed("https://idp.example", 10)
+                .await
+                .unwrap(),
+            "nothing is recorded yet"
+        );
+        assert!(
+            replay
+                .record_unique(PROFILE, "https://idp.example", "grant", 100, 10, 900)
+                .await
+                .unwrap()
+        );
+        assert!(
+            redeemed("https://idp.example", 10)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !redeemed("https://other.example", 10)
+                .await
+                .unwrap(),
+            "another issuer's grant is not"
+        );
+        assert!(
+            !redeemed("https://idp.example", 100)
+                .await
+                .unwrap(),
+            "an expired record no longer counts"
+        );
+
+        let store = SingleUseStore::in_memory();
+        assert!(
+            !id_jag_redeemed(&store, "https://idp.example", "grant", 10)
+                .await
+                .unwrap()
+        );
+        assert!(
+            record_id_jag(&store, "https://idp.example", "grant", 100, 10)
+                .await
+                .unwrap()
+        );
+        assert!(
+            id_jag_redeemed(&store, "https://idp.example", "grant", 10)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_store_that_cannot_be_read_is_no_redemption_and_still_refuses_to_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let open =
+            || SingleUseStore::open(&crate::storage::single_use::SingleUseStoreConfig::Disk {}, dir.path(), None, 10);
+        let _holder = open().await.unwrap();
+        let store = Arc::new(open().await.unwrap());
+        assert!(
+            matches!(id_jag_redeemed(&store, "https://idp.example", "grant", 10).await, Ok(false)),
+            "a read that fails leaves the decision to the record"
+        );
+        assert!(
+            record_id_jag(&store, "https://idp.example", "grant", 100, 10)
+                .await
+                .is_err(),
+            "the record still fails closed"
+        );
+        let replay = McpReplay::Embedded(store);
+        assert!(matches!(
+            replay
+                .id_jag_redeemed(PROFILE, "https://idp.example", "grant", 10)
+                .await,
+            Ok(false)
+        ));
+        assert!(
+            replay
+                .record_unique(PROFILE, "https://idp.example", "grant", 100, 10, 900)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
