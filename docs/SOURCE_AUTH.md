@@ -28,6 +28,16 @@ Configured on the Access Point as `caller_authentication.methods`, and on a Tran
 | DID Auth | `did_auth` | A DID Auth session token |
 | mTLS | `mtls` | A TLS client certificate |
 
+### How an API key is read
+
+An `api_key` or `api_key_provider` method reads the key from the header its `extraction.field`
+names. The header may carry the key bare or as a `Bearer` token, so `Authorization: <key>` and
+`Authorization: Bearer <key>` both authenticate. The scheme matches in any case. An API Key
+Provider key is looked up once, by the token after the scheme, or by the value as sent when it
+has no `Bearer` scheme. The keys in an `api_key` secret are compared with the token and with the
+value as sent, so a stored key that itself starts with `Bearer ` still matches. Any other scheme,
+such as `Basic`, is compared as sent.
+
 ### Which claim names a JWT caller
 
 A JWT verification strategy names the claim that identifies a caller with `principal_claim`

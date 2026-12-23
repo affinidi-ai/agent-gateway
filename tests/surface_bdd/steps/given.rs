@@ -3082,6 +3082,23 @@ fn surface_requires_source_auth(
         .source_auth = Some(source_auth_fixture(&auth_type));
 }
 
+#[given(expr = "the surface requires {string} source authentication in header {string}")]
+fn surface_requires_source_auth_in_header(
+    world: &mut SurfaceWorld,
+    auth_type: String,
+    header: String,
+) {
+    let mut source_auth = source_auth_fixture(&auth_type);
+    match &mut source_auth {
+        SurfaceSourceAuthConfig::ApiKey(config) => config.header_name = header,
+        SurfaceSourceAuthConfig::ApiKeyProvider(config) => config.header_name = header,
+        _ => panic!("{auth_type} source authentication takes no API key header"),
+    }
+    world
+        .surface_config
+        .source_auth = Some(source_auth);
+}
+
 #[given("the surface is stored as a legacy surface")]
 fn surface_is_stored_as_a_legacy_surface(world: &mut SurfaceWorld) {
     world

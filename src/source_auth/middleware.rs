@@ -362,10 +362,7 @@ impl SourceAuthMiddleware {
         headers: &HeaderMap,
         channel_name: &str,
     ) -> SourceAuthResult<AuthenticatedIdentity> {
-        let key_value =
-            extract_credential(&config.extraction, headers).ok_or_else(|| SourceAuthError::MissingCredential {
-                reason: "API key not found in request".to_string(),
-            })?;
+        let presented = PresentedApiKey::from_request(&config.extraction, headers)?;
 
         let valid_keys = get_cached_secret(&config.secret_id, &self.secrets_store, &self.secrets_cache)
             .await
@@ -383,7 +380,10 @@ impl SourceAuthMiddleware {
             })?;
 
         for valid in &valid_keys {
-            if constant_time_compare(&key_value, valid) {
+            if presented
+                .stored_key_candidates()
+                .any(|key| constant_time_compare(key, valid))
+            {
                 info!(
                     surface = %channel_name,
                     secret_id = %config.secret_id,
@@ -409,10 +409,7 @@ impl SourceAuthMiddleware {
         headers: &HeaderMap,
         channel_name: &str,
     ) -> SourceAuthResult<AuthenticatedIdentity> {
-        let key_value =
-            extract_credential(&config.extraction, headers).ok_or_else(|| SourceAuthError::MissingCredential {
-                reason: "API key not found in request".to_string(),
-            })?;
+        let presented = PresentedApiKey::from_request(&config.extraction, headers)?;
 
         let store = self
             .api_key_validator
@@ -422,7 +419,7 @@ impl SourceAuthMiddleware {
             })?;
 
         match store
-            .validate(&config.agent_id, &key_value)
+            .validate(&config.agent_id, presented.managed_key())
             .await
         {
             Ok(Some(meta)) => {
@@ -747,6 +744,48 @@ fn extract_credential(
     }
 }
 
+/// An API key as the caller sent it, and the token after its `Bearer` scheme when it has one.
+struct PresentedApiKey {
+    as_sent: String,
+    bearer_token: Option<String>,
+}
+
+impl PresentedApiKey {
+    fn from_request(
+        extraction: &CredentialExtraction,
+        headers: &HeaderMap,
+    ) -> SourceAuthResult<Self> {
+        let as_sent = extract_credential(extraction, headers).ok_or_else(|| SourceAuthError::MissingCredential {
+            reason: "API key not found in request".to_string(),
+        })?;
+        let bearer_token = bearer_token(&as_sent).map(str::to_string);
+        Ok(Self { as_sent, bearer_token })
+    }
+
+    fn managed_key(&self) -> &str {
+        self.bearer_token
+            .as_deref()
+            .unwrap_or(&self.as_sent)
+    }
+
+    /// The token, then the value as sent, so a stored key that itself starts with `Bearer `
+    /// still matches.
+    fn stored_key_candidates(&self) -> impl Iterator<Item = &str> {
+        self.bearer_token
+            .as_deref()
+            .into_iter()
+            .chain(std::iter::once(self.as_sent.as_str()))
+    }
+}
+
+/// The token of a `Bearer` value, the scheme matched in any case as HTTP authentication schemes
+/// are; `None` for a bare value, another scheme or an empty token.
+fn bearer_token(value: &str) -> Option<&str> {
+    let (scheme, token) = value.split_once(' ')?;
+    let token = token.trim();
+    (scheme.eq_ignore_ascii_case("Bearer") && !token.is_empty()).then_some(token)
+}
+
 /// Whether a token header value is in `scheme`, compared ignoring case as HTTP
 /// authentication schemes are. With no scheme, every value is a token.
 fn in_token_scheme(
@@ -975,13 +1014,20 @@ pub(crate) mod tests {
 
     struct InMemoryApiKeyValidator {
         keys: RwLock<HashMap<(String, String), ApiKeyMeta>>,
+        lookups: std::sync::atomic::AtomicUsize,
     }
 
     impl InMemoryApiKeyValidator {
         fn new() -> Self {
             Self {
                 keys: RwLock::new(HashMap::new()),
+                lookups: std::sync::atomic::AtomicUsize::new(0),
             }
+        }
+
+        fn lookups(&self) -> usize {
+            self.lookups
+                .load(std::sync::atomic::Ordering::SeqCst)
         }
 
         async fn add_key(
@@ -1020,6 +1066,8 @@ pub(crate) mod tests {
             agent_id: &str,
             presented_key: &str,
         ) -> ApiKeyResult<Option<ApiKeyMeta>> {
+            self.lookups
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(self
                 .keys
                 .read()
@@ -1323,6 +1371,158 @@ pub(crate) mod tests {
             .await;
         let err = result.expect_err("should fail");
         assert!(matches!(err, SourceAuthError::InvalidCredential { .. }), "expected InvalidCredential, got: {err:?}");
+    }
+
+    // ── API keys sent bare or as a Bearer token ─────────────────────────────
+
+    fn header(
+        name: &'static str,
+        value: &'static str,
+    ) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(name, HeaderValue::from_static(value));
+        headers
+    }
+
+    #[tokio::test]
+    async fn an_api_key_is_accepted_bare_or_as_a_bearer_token() {
+        let (secrets_store, didauth_store, strategy_store) = default_stores();
+        secrets_store
+            .add_secret("my-secret", "secret-123,Bearer stored-with-scheme")
+            .await;
+        let mw = build_middleware(Some(secrets_store), None, didauth_store, strategy_store, default_jwks_client());
+        let config_for = |field: &str| {
+            SourceAuthConfig::ApiKey(ApiKeyAuthConfig {
+                extraction: CredentialExtraction::HttpHeader { field: field.to_string() },
+                secret_id: "my-secret".to_string(),
+            })
+        };
+        let identity = AuthenticatedIdentity::ApiKey {
+            key_name: "my-secret".to_string(),
+            provider_agent_id: None,
+        };
+
+        for (name, accepted) in [
+            ("Authorization", "secret-123"),
+            ("Authorization", "Bearer secret-123"),
+            ("Authorization", "bearer secret-123"),
+            ("Authorization", "BEARER secret-123"),
+            ("Authorization", "Bearer stored-with-scheme"),
+            ("X-API-Key", "Bearer secret-123"),
+        ] {
+            assert_eq!(
+                mw.authenticate(
+                    &config_for(name),
+                    &header(name, accepted),
+                    "test-channel",
+                    SessionView::base("test-surface-id"),
+                    None
+                )
+                .await
+                .expect(accepted),
+                identity,
+                "{name}: {accepted}"
+            );
+        }
+        for refused in ["Bearer wrong-key", "Basic secret-123", "Bearer ", "bearer ", "Bearersecret-123"] {
+            let err = mw
+                .authenticate(
+                    &config_for("Authorization"),
+                    &header("Authorization", refused),
+                    "test-channel",
+                    SessionView::base("test-surface-id"),
+                    None,
+                )
+                .await
+                .expect_err(refused);
+            assert!(matches!(err, SourceAuthError::InvalidCredential { .. }), "{refused}: {err:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_provider_key_is_accepted_bare_or_as_a_bearer_token_with_one_lookup() {
+        let (_, didauth_store, strategy_store) = default_stores();
+        let validator = Arc::new(InMemoryApiKeyValidator::new());
+        validator
+            .add_key("agent-1", "provider-key-123", "key-id-1")
+            .await;
+        let mw = build_middleware(None, Some(validator.clone()), didauth_store, strategy_store, default_jwks_client());
+        let config = SourceAuthConfig::ApiKeyProvider(ApiKeyProviderAuthConfig {
+            extraction: CredentialExtraction::HttpHeader {
+                field: "Authorization".to_string(),
+            },
+            agent_id: "agent-1".to_string(),
+        });
+        let identity = AuthenticatedIdentity::ApiKey {
+            key_name: "key-id-1".to_string(),
+            provider_agent_id: Some("agent-1".to_string()),
+        };
+
+        let accepted = ["provider-key-123", "Bearer provider-key-123", "bearer provider-key-123"];
+        for value in accepted {
+            assert_eq!(
+                mw.authenticate(
+                    &config,
+                    &header("Authorization", value),
+                    "test-channel",
+                    SessionView::base("test-surface-id"),
+                    None
+                )
+                .await
+                .expect(value),
+                identity,
+                "{value}"
+            );
+        }
+        let refused = ["Bearer bad-key", "Basic provider-key-123", "Bearer ", "bearer bad-key"];
+        for value in refused {
+            let err = mw
+                .authenticate(
+                    &config,
+                    &header("Authorization", value),
+                    "test-channel",
+                    SessionView::base("test-surface-id"),
+                    None,
+                )
+                .await
+                .expect_err(value);
+            assert!(matches!(err, SourceAuthError::InvalidCredential { .. }), "{value}: {err:?}");
+        }
+        assert_eq!(
+            validator.lookups(),
+            accepted.len() + refused.len(),
+            "each request is one provider key lookup, accepted or refused"
+        );
+    }
+
+    #[test]
+    fn a_presented_api_key_is_its_bearer_token_or_the_value_as_sent() {
+        let extraction = CredentialExtraction::HttpHeader {
+            field: "Authorization".to_string(),
+        };
+        let presented =
+            |value| PresentedApiKey::from_request(&extraction, &header("Authorization", value)).expect("presented");
+
+        for (value, managed, candidates) in [
+            ("Bearer key-1", "key-1", vec!["key-1", "Bearer key-1"]),
+            ("bearer  key-1 ", "key-1", vec!["key-1", "bearer  key-1 "]),
+            ("key-1", "key-1", vec!["key-1"]),
+            ("Bearer ", "Bearer ", vec!["Bearer "]),
+            ("Basic key-1", "Basic key-1", vec!["Basic key-1"]),
+        ] {
+            let key = presented(value);
+            assert_eq!(key.managed_key(), managed, "{value}");
+            assert_eq!(
+                key.stored_key_candidates()
+                    .collect::<Vec<_>>(),
+                candidates,
+                "{value}"
+            );
+        }
+        assert!(matches!(
+            PresentedApiKey::from_request(&extraction, &HeaderMap::new()),
+            Err(SourceAuthError::MissingCredential { .. })
+        ));
     }
 
     // ── DID Auth tests ──────────────────────────────────────────────────────
