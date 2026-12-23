@@ -1,0 +1,86 @@
+branch: fix/legacy-sse-session-isolation
+changes:
+  added:
+    - timestamp: '2026-12-23T13:00:00Z'
+      title: Log and audit a Legacy SSE message sent on another caller's session
+      description: >-
+        A Legacy SSE message POST for a session another caller, surface, surface variant or MCP
+        proxy opened is still answered `404` as an unknown session is, but the gateway now logs
+        it as a warning with the start of the session id, and on a surface records a
+        `request_rejected` with reason `legacy_sse_session_not_owned`, so operators can tell it
+        from an expired session. A session that does not exist or has ended is neither logged nor recorded.
+  changed: []
+  fixed:
+    - timestamp: '2026-12-22T12:00:00Z'
+      title: Advertise a working message URL on standalone MCP proxy Legacy SSE streams
+      description: >-
+        The `endpoint` event of a Legacy SSE stream on a standalone MCP proxy named the message
+        URL without the proxy's route prefix (`/owned/mcp/messages/...` for a proxy served at
+        `/mcp/owned`), so a client that posted to it got `404` and could not use its session. It
+        now names the path the proxy is served at.
+    - timestamp: '2026-12-23T12:00:00Z'
+      title: Answer a Legacy SSE call on an MCP proxy surface whose answer can't be forwarded
+      description: >-
+        A Legacy SSE message POST on a `proxy://` surface whose answer was empty, a failure that
+        is not JSON-RPC, or over 10 MiB was answered `202` and nothing reached the stream, so the
+        client waited for an answer that never came. Such an answer now reaches the stream as a
+        JSON-RPC error with the request's `id`, as on a `fabric://` surface, where an answer over
+        10 MiB now says it was too large to forward.
+  removed: []
+  security:
+    - timestamp: '2026-12-21T12:00:00Z'
+      title: Stop one stalled Legacy SSE client from blocking every Legacy SSE session
+      description: >-
+        A response to a Legacy SSE session waited for room in that session's buffer while holding
+        the lock every session shares, with no time limit, so one client that stopped reading
+        stalled every Legacy SSE session on the gateway, new ones included, and the idle cleanup
+        with them. A response now waits without the lock and for at most 5 seconds; a client that
+        has not read by then loses its own session and its stream ends, and no other session waits
+        on it.
+    - timestamp: '2026-12-21T12:00:00Z'
+      title: Authenticate a standalone MCP proxy's Legacy SSE stream against its own proxy
+      description: >-
+        `GET .../sse` on a standalone MCP proxy authenticated the caller against the proxy the
+        whole path matched, which could be another proxy served at `.../sse`, and then opened the
+        session on the proxy without `/sse`. It now authenticates against the proxy the session is
+        opened on, so an open proxy at `.../sse` no longer lets a caller skip the authorization of
+        the proxy beside it.
+  breaking:
+    - timestamp: '2026-12-21T12:00:00Z'
+      title: Accept Legacy SSE messages only through the surface or proxy of the session
+      description: >-
+        A message POST for a Legacy SSE session was accepted on any surface or standalone MCP
+        proxy that knew the session id, and its answer went to that session's stream. A session
+        now belongs to the surface or MCP proxy it was opened on. A POST through another surface
+        or proxy is answered `404` as an unknown session is, in either MCP revision, and nothing
+        reaches the Target or the stream. A surface whose Target is an MCP server still passes
+        that server's own session messages on, but answers `404` to an id the gateway holds.
+    - timestamp: '2026-12-21T12:00:00Z'
+      title: Accept Legacy SSE messages only from the caller that opened the session
+      description: >-
+        Any caller that knew a Legacy SSE session id could post to it. A session opened by an
+        authenticated caller now takes messages only from that caller, and is answered `404` to
+        any other, so a client must post with the identity it opened its stream with. Callers
+        whose JWT names no principal are told apart by their verified claims instead of sharing
+        one owner, so after a token refresh such a client must open a new stream. A session opened
+        without a caller takes messages from any caller of its surface variant or proxy. Another
+        caller sending the session's id as `Mcp-Session-Id` on a `POST` has it treated as unknown,
+        even when it was also registered for a Streamable HTTP stream.
+    - timestamp: '2026-12-21T12:00:00Z'
+      title: Bind a Legacy SSE session opened on a surface variant to that variant
+      description: >-
+        A Legacy SSE stream opened on a variant route (`/route$alias/sse`) advertised the base
+        route in its `endpoint` event, so its messages ran under the base variant. The event now
+        names the variant's route, and a POST through the base route or another variant is
+        answered `404`. A client that built its message URL from the bare route must use the
+        URL the `endpoint` event names. A session opened on the base route belongs to the default
+        variant serving it then, so once the surface's default changes its messages are answered
+        `404` and the client must open a new stream.
+    - timestamp: '2026-12-21T12:00:00Z'
+      title: Answer 410 when a Legacy SSE answer cannot reach the session's stream
+      description: >-
+        A message POST on a `proxy://` or `fabric://` surface was answered `202` even when its
+        answer never reached the session's stream because the client had disconnected or stopped
+        reading. It is now answered `410` "SSE session disconnected", as a standalone MCP proxy
+        already answered. The request has reached the Target by then, so a client must not retry
+        a `410` as if the call had not run.

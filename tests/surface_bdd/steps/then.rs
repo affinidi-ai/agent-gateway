@@ -994,6 +994,7 @@ fn audited_refusal_reason(refusal: &str) -> &'static str {
         "a Target response that is not authenticated" => "target_response_auth_failed",
         "a caller whose identity could not be resolved" => "caller_identity_unresolved",
         "a request whose identity presentation could not be signed" => "identity_presentation_unavailable",
+        "a message on another caller's Legacy SSE session" => "legacy_sse_session_not_owned",
         other => panic!("no audited reason for the request refusal '{other}'"),
     }
 }
@@ -3642,6 +3643,54 @@ fn sse_stream_emits_endpoint_event(world: &mut SurfaceWorld) {
         "endpoint event must carry a non-empty URL path starting with '/'; got '{}'",
         path
     );
+}
+
+#[then("the Legacy SSE session received no message")]
+async fn legacy_sse_session_received_no_message(world: &mut SurfaceWorld) {
+    let message = world
+        .legacy_sse_session
+        .as_mut()
+        .expect("a Legacy SSE session is open")
+        .next_message(std::time::Duration::from_secs(1))
+        .await
+        .expect("the Legacy SSE session stays open");
+    assert!(message.is_none(), "the Legacy SSE session received {message:?}");
+}
+
+#[then(expr = "the Legacy SSE session names a message URL under route {string}")]
+fn legacy_sse_session_names_message_url_under_route(
+    world: &mut SurfaceWorld,
+    route: String,
+) {
+    let endpoint_path = &world
+        .legacy_sse_session
+        .as_ref()
+        .expect("a Legacy SSE session is open")
+        .endpoint_path;
+    assert!(
+        endpoint_path.starts_with(&format!("{route}/mcp/messages/?session_id=")),
+        "the Legacy SSE session names {endpoint_path}"
+    );
+}
+
+#[then("the Legacy SSE session received the answer")]
+async fn legacy_sse_session_received_the_answer(world: &mut SurfaceWorld) {
+    let sent_id = world
+        .sent_body
+        .as_ref()
+        .and_then(|body| body.get("id"))
+        .cloned();
+    let message = world
+        .legacy_sse_session
+        .as_mut()
+        .expect("a Legacy SSE session is open")
+        .next_message(std::time::Duration::from_secs(10))
+        .await
+        .expect("the Legacy SSE session stays open")
+        .expect("the Legacy SSE session received no answer");
+    let reply: serde_json::Value = serde_json::from_str(&message).expect("the answer is JSON");
+    assert_eq!(reply.get("id").cloned(), sent_id, "{reply}");
+    assert!(reply.get("result").is_some(), "the answer carries a result: {reply}");
 }
 
 #[then("both calls receive a reply as an SSE message event")]

@@ -32,13 +32,18 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{RwLock, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::observability::loggable;
 
 /// Channel buffer size for SSE event delivery.
 const SSE_CHANNEL_BUFFER: usize = 64;
+
+/// How long a response waits for room in a session's buffer. A client that
+/// has not read for this long loses its session, and no other session waits
+/// on it.
+const SSE_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Default idle timeout for SSE sessions (5 minutes).
 const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 300;
@@ -50,10 +55,73 @@ const CLEANUP_INTERVAL_SECS: u64 = 60;
 /// limit, `create_session` returns `None` and the caller responds 429.
 const MAX_SESSIONS: usize = 10_000;
 
+/// Who a Legacy SSE session belongs to: the surface or MCP proxy it was
+/// opened on, and the caller that opened it when that caller authenticated.
+/// Only a message from the same owner is delivered to the session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionOwner {
+    scope: String,
+    caller: Option<String>,
+}
+
+impl SessionOwner {
+    /// The owner of a session opened on `scope` by `caller`. A caller is known
+    /// by its identity hash. A JWT that names no principal is known by its
+    /// verification and whole claim set, since its principal reads `<none>`
+    /// for every such caller; any other credential without a hash by its
+    /// method and principal. A caller that gives none of these gets an owner
+    /// no other caller matches.
+    pub fn new(
+        scope: impl Into<String>,
+        caller: Option<&crate::source_auth::AuthenticatedIdentity>,
+    ) -> Self {
+        Self {
+            scope: scope.into(),
+            caller: caller.map(|identity| {
+                identity
+                    .principal_hash(None)
+                    .unwrap_or_else(|| unhashed_caller(identity))
+            }),
+        }
+    }
+
+    fn admits(
+        &self,
+        poster: &SessionOwner,
+    ) -> bool {
+        self.scope == poster.scope && (self.caller.is_none() || self.caller == poster.caller)
+    }
+}
+
+fn unhashed_caller(identity: &crate::source_auth::AuthenticatedIdentity) -> String {
+    use sha2::{Digest, Sha256};
+
+    let key = match identity {
+        crate::source_auth::AuthenticatedIdentity::JwtBearer { claims, verification, .. } => {
+            serde_json_canonicalizer::to_vec(&(
+                &verification.key_source,
+                &verification.audience_claim,
+                &verification.audiences,
+                claims,
+            ))
+            .ok()
+            .map(|encoded| format!("jwt_claims:{}", hex::encode(Sha256::digest(encoded))))
+        }
+        _ => Some(identity.principal())
+            .filter(|principal| !principal.is_empty())
+            .map(|principal| format!("{}:{principal}", identity.method())),
+    };
+    key.unwrap_or_else(|| {
+        warn!(method = %identity.method(), "Legacy SSE caller has no key; its session takes no messages");
+        format!("unkeyed:{}", Uuid::new_v4().simple())
+    })
+}
+
 /// An active SSE session with a sender channel for pushing events.
 struct SseSession {
     /// Sender end — used by POST handlers to push responses to the SSE stream.
     tx: mpsc::Sender<Result<SseEvent, Infallible>>,
+    owner: SessionOwner,
     /// When the session was created.
     #[allow(dead_code)]
     created_at: Instant,
@@ -113,7 +181,10 @@ impl SseSessionManager {
     /// the axum SSE response; the session_id is communicated to the client via
     /// the `endpoint` event. Returns `None` when the session cap is reached
     /// even after dropping sessions whose client has disconnected.
-    pub async fn create_session(&self) -> Option<(String, ReceiverStream<Result<SseEvent, Infallible>>)> {
+    pub async fn create_session(
+        &self,
+        owner: SessionOwner,
+    ) -> Option<(String, ReceiverStream<Result<SseEvent, Infallible>>)> {
         let mut sessions = self.sessions.write().await;
         if sessions.len() >= self.max_sessions {
             sessions.retain(|_, session| !session.tx.is_closed());
@@ -131,6 +202,7 @@ impl SseSessionManager {
             session_id.clone(),
             SseSession {
                 tx,
+                owner,
                 created_at: now,
                 last_active: now,
             },
@@ -142,42 +214,94 @@ impl SseSessionManager {
 
     /// Send a JSON-RPC response to a session's SSE stream as a `message` event.
     ///
-    /// Returns `false` if the session doesn't exist or the client disconnected.
+    /// The send waits for room in the session's buffer without holding the
+    /// sessions lock, and for at most [`SSE_SEND_TIMEOUT`]; a client that has
+    /// stopped reading by then loses its session. Returns `false` if the
+    /// session doesn't exist, the client disconnected or it stopped reading.
     pub async fn send_response(
         &self,
         session_id: &str,
         json_body: &str,
     ) -> bool {
-        let mut sessions = self.sessions.write().await;
-        if let Some(session) = sessions.get_mut(session_id) {
+        let tx = {
+            let mut sessions = self.sessions.write().await;
+            let Some(session) = sessions.get_mut(session_id) else {
+                return false;
+            };
             session.last_active = Instant::now();
-            let event = SseEvent::default()
-                .event("message")
-                .data(json_body);
-            if session
-                .tx
-                .send(Ok(event))
-                .await
-                .is_ok()
-            {
-                return true;
+            session.tx.clone()
+        };
+        let event = SseEvent::default()
+            .event("message")
+            .data(json_body);
+        match tokio::time::timeout(SSE_SEND_TIMEOUT, tx.send(Ok(event))).await {
+            Ok(Ok(())) => return true,
+            Ok(Err(_)) => {
+                debug!(session_id = %loggable::secret(session_id), "Client disconnected, removing session");
             }
-            // Client disconnected — remove session
-            debug!(session_id = %loggable::secret(session_id), "Client disconnected, removing session");
-            sessions.remove(session_id);
+            Err(_) => {
+                warn!(session_id = %loggable::secret(session_id), "SSE client stopped reading, closing its session");
+            }
         }
+        self.remove_channel(session_id, &tx)
+            .await;
         false
     }
 
-    /// Check whether a session exists and is still alive.
-    pub async fn session_exists(
+    /// Remove the session `session_id` while it still holds `tx`, so a session
+    /// is removed only for its own failed send.
+    async fn remove_channel(
         &self,
         session_id: &str,
+        tx: &mpsc::Sender<Result<SseEvent, Infallible>>,
+    ) {
+        let mut sessions = self.sessions.write().await;
+        if sessions
+            .get(session_id)
+            .is_some_and(|session| session.tx.same_channel(tx))
+        {
+            sessions.remove(session_id);
+        }
+    }
+
+    /// Whether a session exists, is still alive and takes messages from
+    /// `owner`: its own scope and caller, or any caller of its scope when it
+    /// was opened without one. A session of another owner reads the same as
+    /// one that does not exist.
+    pub async fn session_owned_by(
+        &self,
+        session_id: &str,
+        owner: &SessionOwner,
     ) -> bool {
         let sessions = self.sessions.read().await;
         sessions
             .get(session_id)
-            .is_some_and(|s| !s.tx.is_closed())
+            .is_some_and(|s| !s.tx.is_closed() && s.owner.admits(owner))
+    }
+
+    /// Whether `session_id` names a session that does not take messages from
+    /// `owner`, so no other record of the same id stands for `owner` either.
+    pub async fn session_held_by_another(
+        &self,
+        session_id: &str,
+        owner: &SessionOwner,
+    ) -> bool {
+        self.sessions
+            .read()
+            .await
+            .get(session_id)
+            .is_some_and(|s| !s.owner.admits(owner))
+    }
+
+    /// Whether the gateway holds a session `session_id`, whoever owns it.
+    pub async fn holds_session(
+        &self,
+        session_id: &str,
+    ) -> bool {
+        self.sessions
+            .read()
+            .await
+            .contains_key(session_id)
     }
 
     /// Remove a session (called when the SSE stream closes).
@@ -437,16 +561,16 @@ mod tests {
         };
 
         let (_, first) = manager
-            .create_session()
+            .create_session(owner())
             .await
             .unwrap();
         let (_, _second) = manager
-            .create_session()
+            .create_session(owner())
             .await
             .unwrap();
         assert!(
             manager
-                .create_session()
+                .create_session(owner())
                 .await
                 .is_none()
         );
@@ -454,18 +578,18 @@ mod tests {
 
         drop(first);
         let (third, _third_rx) = manager
-            .create_session()
+            .create_session(owner())
             .await
             .unwrap();
         assert!(
             manager
-                .session_exists(&third)
+                .session_owned_by(&third, &owner())
                 .await
         );
         assert_eq!(manager.session_count().await, 2);
         assert!(
             manager
-                .create_session()
+                .create_session(owner())
                 .await
                 .is_none()
         );
@@ -481,12 +605,12 @@ mod tests {
 
         // Create session
         let (session_id, _rx) = manager
-            .create_session()
+            .create_session(owner())
             .await
             .unwrap();
         assert!(
             manager
-                .session_exists(&session_id)
+                .session_owned_by(&session_id, &owner())
                 .await
         );
         assert_eq!(manager.session_count().await, 1);
@@ -503,7 +627,7 @@ mod tests {
             .await;
         assert!(
             !manager
-                .session_exists(&session_id)
+                .session_owned_by(&session_id, &owner())
                 .await
         );
         assert_eq!(manager.session_count().await, 0);
@@ -519,7 +643,7 @@ mod tests {
         let logs = crate::component_tests::helpers::formatted_logs::FormattedLogs::capture();
 
         let (session_id, receiver) = manager
-            .create_session()
+            .create_session(owner())
             .await
             .unwrap();
         drop(receiver);
@@ -533,6 +657,223 @@ mod tests {
         assert!(text.contains(&format!("Created new SSE session {prefix}")), "{text}");
         assert!(text.contains(&format!("Client disconnected, removing session {prefix}")), "{text}");
         assert!(!text.contains(&session_id), "a log holds the full session id: {text}");
+    }
+
+    fn owner() -> SessionOwner {
+        SessionOwner::new("surface:alpha", None)
+    }
+
+    #[tokio::test]
+    async fn a_session_belongs_only_to_the_scope_and_caller_that_opened_it() {
+        let alice = crate::source_auth::AuthenticatedIdentity::DidAuth {
+            did: "did:example:alice".to_string(),
+        };
+        let mallory = crate::source_auth::AuthenticatedIdentity::DidAuth {
+            did: "did:example:mallory".to_string(),
+        };
+        let opened_by = SessionOwner::new("surface:alpha", Some(&alice));
+        let manager = manager();
+        let (session, _events) = manager
+            .create_session(opened_by.clone())
+            .await
+            .unwrap();
+
+        assert!(
+            manager
+                .session_owned_by(&session, &opened_by)
+                .await
+        );
+        for other in [
+            SessionOwner::new("surface:bravo", Some(&alice)),
+            SessionOwner::new("surface:alpha", Some(&mallory)),
+            SessionOwner::new("surface:alpha", None),
+        ] {
+            assert!(
+                !manager
+                    .session_owned_by(&session, &other)
+                    .await,
+                "{other:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_opened_without_a_caller_belongs_to_its_scope_alone() {
+        let alice = crate::source_auth::AuthenticatedIdentity::DidAuth {
+            did: "did:example:alice".to_string(),
+        };
+        let manager = manager();
+        let (session, _events) = manager
+            .create_session(SessionOwner::new("surface:alpha", None))
+            .await
+            .unwrap();
+
+        for (poster, owned) in [
+            (SessionOwner::new("surface:alpha", None), true),
+            (SessionOwner::new("surface:alpha", Some(&alice)), true),
+            (SessionOwner::new("surface:bravo", None), false),
+            (SessionOwner::new("surface:bravo", Some(&alice)), false),
+        ] {
+            assert_eq!(
+                manager
+                    .session_owned_by(&session, &poster)
+                    .await,
+                owned,
+                "{poster:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn callers_whose_tokens_name_no_principal_are_told_apart_by_their_claims() {
+        let unnamed = |client: &str| crate::source_auth::AuthenticatedIdentity::JwtBearer {
+            subject: "<none>".to_string(),
+            principal_claim: "sub".to_string(),
+            claims: serde_json::json!({"aud": "https://gateway.example", "client_id": client}),
+            verification: crate::source_auth::JwtVerification::default(),
+            strategy_id: None,
+        };
+        let owner = |client: &str| SessionOwner::new("surface:alpha", Some(&unnamed(client)));
+
+        assert_eq!(owner("alice"), owner("alice"));
+        assert_ne!(owner("alice"), owner("mallory"));
+    }
+
+    #[test]
+    fn callers_that_name_no_principal_never_share_an_owner() {
+        let nameless = || crate::source_auth::AuthenticatedIdentity::ApiKey {
+            key_name: String::new(),
+            provider_agent_id: None,
+        };
+        let first = SessionOwner::new("surface:alpha", Some(&nameless()));
+        let second = SessionOwner::new("surface:alpha", Some(&nameless()));
+
+        assert_ne!(first, second);
+        assert!(!first.admits(&second));
+    }
+
+    fn manager() -> SseSessionManager {
+        SseSessionManager {
+            sessions: Arc::new(RwLock::new(HashMap::new())),
+            idle_timeout: Duration::from_secs(300),
+            max_sessions: MAX_SESSIONS,
+        }
+    }
+
+    /// A session whose client never reads, with its buffer full, and a send to
+    /// it waiting for room.
+    async fn stalled_session(
+        manager: &SseSessionManager
+    ) -> (String, ReceiverStream<Result<SseEvent, Infallible>>, tokio::task::JoinHandle<bool>) {
+        let (stalled, receiver) = manager
+            .create_session(owner())
+            .await
+            .unwrap();
+        for _ in 0..SSE_CHANNEL_BUFFER {
+            assert!(
+                manager
+                    .send_response(&stalled, "{}")
+                    .await
+            );
+        }
+        let waiting = tokio::spawn({
+            let manager = manager.clone();
+            let stalled = stalled.clone();
+            async move {
+                manager
+                    .send_response(&stalled, "{}")
+                    .await
+            }
+        });
+        tokio::task::yield_now().await;
+        (stalled, receiver, waiting)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_stops_reading_does_not_hold_up_other_sessions() {
+        let manager = manager();
+        let (other, mut other_events) = manager
+            .create_session(owner())
+            .await
+            .unwrap();
+        let (_stalled, _stalled_events, _waiting) = stalled_session(&manager).await;
+
+        let delivered = tokio::time::timeout(Duration::from_millis(100), manager.send_response(&other, "{}")).await;
+        let created = tokio::time::timeout(Duration::from_millis(100), manager.create_session(owner())).await;
+
+        assert_eq!(delivered.ok(), Some(true), "the other session's response is delivered at once");
+        assert!(
+            other_events
+                .next()
+                .await
+                .is_some()
+        );
+        assert!(created.is_ok_and(|session| session.is_some()), "a new session is still created at once");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_stops_reading_loses_only_its_own_session_after_the_send_timeout() {
+        let manager = manager();
+        let (other, _other_events) = manager
+            .create_session(owner())
+            .await
+            .unwrap();
+        let (stalled, mut stalled_events, waiting) = stalled_session(&manager).await;
+
+        tokio::time::advance(SSE_SEND_TIMEOUT + Duration::from_millis(1)).await;
+
+        let waited = tokio::time::timeout(Duration::from_millis(100), waiting).await;
+        assert!(waited.is_ok_and(|sent| !sent.unwrap()), "the send that found no room fails");
+        assert!(
+            !manager
+                .session_owned_by(&stalled, &owner())
+                .await
+        );
+        assert!(
+            manager
+                .session_owned_by(&other, &owner())
+                .await
+        );
+        let mut buffered = 0;
+        while stalled_events
+            .next()
+            .await
+            .is_some()
+        {
+            buffered += 1;
+        }
+        assert_eq!(buffered, SSE_CHANNEL_BUFFER, "the stream ends after what it already held");
+    }
+
+    #[tokio::test]
+    async fn a_session_receives_its_responses_in_order() {
+        let manager = manager();
+        let (session, events) = manager
+            .create_session(owner())
+            .await
+            .unwrap();
+        let response = build_legacy_sse_response(session.clone(), events, "/mcp/proxy");
+
+        for id in 1..=3 {
+            assert!(
+                manager
+                    .send_response(&session, &format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{}}}}"#))
+                    .await
+            );
+        }
+        manager
+            .remove_session(&session)
+            .await;
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+
+        let ids: Vec<&str> = body
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: {\"jsonrpc\":\"2.0\",\"id\":"))
+            .collect();
+        assert_eq!(ids, ["1,\"result\":{}}", "2,\"result\":{}}", "3,\"result\":{}}"], "{body}");
     }
 
     #[tokio::test]

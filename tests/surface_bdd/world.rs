@@ -182,6 +182,10 @@ pub struct SurfaceWorld {
     pub captured_mcp_identity_schema: Option<serde_json::Value>,
     pub sse_endpoint_path: Option<String>,
     pub sse_responses: Vec<serde_json::Value>,
+    /// A Legacy SSE session a caller opened and later steps read from.
+    pub legacy_sse_session: Option<crate::bdd_support::sse_client::OpenLegacySseSession>,
+    /// The bearer token the Legacy SSE session was opened with.
+    pub legacy_sse_token: Option<String>,
     /// The JSON-RPC response to an MCP tool call sent without the Target credential, kept for
     /// comparison with the same call sent with it.
     pub mcp_tool_response_without_target_credential: Option<serde_json::Value>,
@@ -345,6 +349,8 @@ impl SurfaceWorld {
             captured_mcp_identity_schema: None,
             sse_endpoint_path: None,
             sse_responses: Vec::new(),
+            legacy_sse_session: None,
+            legacy_sse_token: None,
             mcp_tool_response_without_target_credential: None,
             plain_http_collaborators: Vec::new(),
             mcp_stream: None,

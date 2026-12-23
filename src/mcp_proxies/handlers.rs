@@ -2589,6 +2589,14 @@ fn extract_forwardable_headers(headers: &HeaderMap) -> ReqwestHeaderMap {
     forwarded
 }
 
+/// The owner of a Legacy SSE session opened on `proxy` by `caller`.
+fn legacy_sse_owner(
+    proxy: &McpProxy,
+    caller: Option<&crate::source_auth::AuthenticatedIdentity>,
+) -> crate::mcp::sse_server::SessionOwner {
+    crate::mcp::sse_server::SessionOwner::new(format!("mcp_proxy:{}", proxy.id), caller)
+}
+
 /// GET handler for MCP proxy routes — supports both info and Legacy SSE.
 ///
 /// - `GET .../sse` → Legacy SSE: creates a session, returns SSE stream
@@ -2600,6 +2608,7 @@ pub async fn handle_mcp_get<S: McpProxyStore>(
     auth: Option<Extension<crate::mcp::resource_server::ResourceServerAuthContext>>,
     method: axum::http::Method,
     headers: HeaderMap,
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
     Path(path): Path<String>,
 ) -> Result<axum::response::Response, (StatusCode, String)> {
     let normalized_path = if !path.starts_with('/') {
@@ -2608,7 +2617,10 @@ pub async fn handle_mcp_get<S: McpProxyStore>(
         path.clone()
     };
 
-    if let Ok((proxy, _)) = find_proxy_for_path(store.as_ref(), &normalized_path).await {
+    let sse_base_path = normalized_path.strip_suffix("/sse");
+    let found = find_proxy_for_path(store.as_ref(), sse_base_path.unwrap_or(&normalized_path)).await;
+    let mut caller = None;
+    if let Ok((proxy, _)) = &found {
         if let Some(authorization) = proxy
             .mcp_http
             .as_ref()
@@ -2619,11 +2631,12 @@ pub async fn handle_mcp_get<S: McpProxyStore>(
                     authorization.challenge(crate::protocols::protected_resource::ResourceTokenError::Unavailable)
                 );
             };
-            if let Err(error) = auth
-                .authenticate_proxy(&proxy, &network, &headers)
+            match auth
+                .authenticate_proxy(proxy, &network, &headers)
                 .await
             {
-                return Ok(authorization.challenge(error));
+                Ok(identity) => caller = identity,
+                Err(error) => return Ok(authorization.challenge(error)),
             }
         }
         let policy = crate::mcp::modern_http::EndpointHttpPolicy::new(
@@ -2650,28 +2663,21 @@ pub async fn handle_mcp_get<S: McpProxyStore>(
     }
 
     // Check if this is an SSE connect request
-    if normalized_path.ends_with("/sse") {
-        let base_path = &normalized_path[..normalized_path.len() - 4]; // strip "/sse"
-
-        // Validate that a proxy exists for this path
-        let proxy_exists = match store.list_all().await {
-            Ok(proxies) => proxies
-                .iter()
-                .any(|p| p.direct_access && endpoint_path_matches(base_path, &p.endpoint_path)),
-            Err(_) => false,
-        };
-        if !proxy_exists {
-            return Err((StatusCode::NOT_FOUND, format!("No MCP proxy configured for path: {}", base_path)));
-        }
+    if let Some(base_path) = sse_base_path {
+        let (proxy, _) = found?;
 
         info!("🔌 SSE connect for MCP proxy at {}", base_path);
         let Some((session_id, rx_stream)) = session_mgr
-            .create_session()
+            .create_session(legacy_sse_owner(&proxy, caller.as_ref()))
             .await
         else {
             return Err((StatusCode::TOO_MANY_REQUESTS, "Too many active SSE sessions".to_string()));
         };
-        let response = crate::mcp::sse_server::build_legacy_sse_response(session_id, rx_stream, base_path);
+        let served_base = uri
+            .path()
+            .strip_suffix("/sse")
+            .unwrap_or(base_path);
+        let response = crate::mcp::sse_server::build_legacy_sse_response(session_id, rx_stream, served_base);
         return Ok(response);
     }
 
@@ -2735,6 +2741,7 @@ pub async fn handle_mcp_post<S: McpProxyStore>(
         .map_or(normalized_path.as_str(), |index| &normalized_path[..index]);
     let (proxy, _suffix) = find_proxy_for_path(store.as_ref(), base_path).await?;
     subscription_access.record_proxy_owner(&proxy);
+    let mut caller = None;
     if let Some(authorization) = proxy
         .mcp_http
         .as_ref()
@@ -2747,7 +2754,10 @@ pub async fn handle_mcp_post<S: McpProxyStore>(
             .authenticate_proxy(&proxy, &network, &headers)
             .await
         {
-            Ok(identity) => subscription_access.restrict_to_identity(identity.as_ref()),
+            Ok(identity) => {
+                subscription_access.restrict_to_identity(identity.as_ref());
+                caller = identity;
+            }
             Err(error) => return Ok(authorization.challenge(error)),
         }
         headers.remove(axum::http::header::AUTHORIZATION);
@@ -2781,6 +2791,30 @@ pub async fn handle_mcp_post<S: McpProxyStore>(
         warn!(proxy = %proxy.name, reason = refusal.reason(), "Rejecting MCP request body at admission");
         return Ok(refusal.into_response_for(&classification, &body));
     }
+    let legacy_session_id = if normalized_path.contains("/mcp/messages") {
+        let session_id = crate::mcp::sse_server::extract_session_id(uri.query())
+            .ok_or_else(|| (StatusCode::BAD_REQUEST, "Missing session_id query parameter".to_string()))?;
+        let owner = legacy_sse_owner(&proxy, caller.as_ref());
+        if !session_mgr
+            .session_owned_by(&session_id, &owner)
+            .await
+        {
+            if session_mgr
+                .session_held_by_another(&session_id, &owner)
+                .await
+            {
+                warn!(
+                    proxy = %proxy.name,
+                    session = %loggable::secret(&session_id),
+                    "Legacy SSE session belongs to another caller or proxy; refusing"
+                );
+            }
+            return Err((StatusCode::NOT_FOUND, format!("SSE session '{}' not found or expired", session_id)));
+        }
+        Some(session_id)
+    } else {
+        None
+    };
     if let crate::mcp::request_validation::McpRequestClassification::Modern(request) = classification {
         let response = owned_modern_http_response(
             &proxy,
@@ -2814,19 +2848,7 @@ pub async fn handle_mcp_post<S: McpProxyStore>(
         Err(error) => return Ok(error.into_response()),
     };
 
-    // ── Legacy SSE session message ──────────────────────────────────────────
-    // Path looks like .../mcp/messages/ with ?session_id=X
-    if normalized_path.contains("/mcp/messages") {
-        let session_id = crate::mcp::sse_server::extract_session_id(uri.query())
-            .ok_or_else(|| (StatusCode::BAD_REQUEST, "Missing session_id query parameter".to_string()))?;
-
-        if !session_mgr
-            .session_exists(&session_id)
-            .await
-        {
-            return Err((StatusCode::NOT_FOUND, format!("SSE session '{}' not found or expired", session_id)));
-        }
-
+    if let Some(session_id) = legacy_session_id {
         info!("📨 SSE session message for proxy '{}' session={}", proxy.name, loggable::secret(&session_id));
 
         // Check if this is a notification (no id → no response expected)
@@ -6547,7 +6569,7 @@ mod tests {
         assert_eq!(error.code, crate::mcp::error_codes::UNSUPPORTED_PROTOCOL_VERSION);
     }
 
-    async fn standalone_mcp_router() -> (axum::Router, super::SseSessionManager, tempfile::TempDir) {
+    async fn standalone_mcp_router() -> (axum::Router, tempfile::TempDir) {
         use crate::mcp_proxies::McpProxyStore;
 
         let directory = tempfile::tempdir().unwrap();
@@ -6557,7 +6579,6 @@ mod tests {
                 .unwrap(),
         );
         let manager = Arc::new(super::McpServerManager::new());
-        let sessions = super::SseSessionManager::new(None);
         let mut proxy = McpProxy::new(
             "Owned MCP".into(),
             String::new(),
@@ -6593,16 +6614,16 @@ mod tests {
             )
             .layer(axum::Extension(store))
             .layer(axum::Extension(manager))
-            .layer(axum::Extension(sessions.clone()))
+            .layer(axum::Extension(super::SseSessionManager::new(None)))
             .layer(axum::Extension(Arc::new(network)));
-        (router, sessions, directory)
+        (router, directory)
     }
 
     #[tokio::test]
     async fn standalone_mcp_http_non_post_ownership_preserves_legacy_sse() {
         use tower::ServiceExt;
 
-        let (router, _sessions, _directory) = standalone_mcp_router().await;
+        let (router, _directory) = standalone_mcp_router().await;
         for method in [axum::http::Method::GET, axum::http::Method::DELETE] {
             let response = router
                 .clone()
@@ -6650,11 +6671,13 @@ mod tests {
     async fn standalone_mcp_http_validates_raw_posts_before_legacy_sessions() {
         use tower::ServiceExt;
 
-        let (router, sessions, _directory) = standalone_mcp_router().await;
-        let (session_id, _stream) = sessions
-            .create_session()
-            .await
-            .unwrap();
+        let (router, _directory) = standalone_mcp_router().await;
+        let (messages, _stream) = open_legacy_sse_session(&router, "/owned", None).await;
+        let session_id = messages
+            .rsplit("session_id=")
+            .next()
+            .unwrap()
+            .to_string();
         let body = serde_json::json!({"jsonrpc": "2.0", "id": "standalone", "method": "server/discover", "params": {"_meta": {
             "io.modelcontextprotocol/protocolVersion": "2099-01-01", "io.modelcontextprotocol/clientCapabilities": {}
         }}}).to_string();
@@ -6711,7 +6734,7 @@ mod tests {
         use crate::mcp::admission_cases::{admission_cases, assert_rejected, body_refusal_cases};
         use tower::ServiceExt;
 
-        let (router, _sessions, _directory) = standalone_mcp_router().await;
+        let (router, _directory) = standalone_mcp_router().await;
         for case in admission_cases()
             .into_iter()
             .chain(body_refusal_cases())
@@ -6786,11 +6809,13 @@ mod tests {
     async fn standalone_mcp_http_keeps_legacy_initialization_notifications_and_sse() {
         use tower::ServiceExt;
 
-        let (router, sessions, _directory) = standalone_mcp_router().await;
-        let (session_id, _stream) = sessions
-            .create_session()
-            .await
-            .unwrap();
+        let (router, _directory) = standalone_mcp_router().await;
+        let (messages, _stream) = open_legacy_sse_session(&router, "/owned", None).await;
+        let session_id = messages
+            .rsplit("session_id=")
+            .next()
+            .unwrap()
+            .to_string();
         for (path, method, expected_status) in [
             ("/mcp/owned".to_string(), "initialize", StatusCode::OK),
             ("/mcp/owned".to_string(), "notifications/initialized", StatusCode::NO_CONTENT),
@@ -6862,7 +6887,7 @@ mod tests {
     async fn standalone_mcp_http_discovery_offers_only_the_revisions_initialize_negotiates() {
         use tower::ServiceExt;
 
-        let (router, _sessions, _directory) = standalone_mcp_router().await;
+        let (router, _directory) = standalone_mcp_router().await;
         let post = |headers: &[(&str, &str)], body: serde_json::Value| {
             let mut request = axum::http::Request::builder()
                 .method("POST")
@@ -7080,6 +7105,378 @@ mod tests {
         );
     }
 
+    /// A router serving two MCP proxies, at `/owned` and `/other`, on one
+    /// shared Legacy SSE session manager, as the gateway serves its MCP proxies.
+    async fn two_proxy_router() -> (axum::Router, tempfile::TempDir) {
+        use crate::mcp_proxies::McpProxyStore;
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            crate::mcp_proxies::FileSystemMcpProxyStore::new(directory.path().to_path_buf())
+                .await
+                .unwrap(),
+        );
+        let manager = Arc::new(super::McpServerManager::new());
+        for (name, endpoint_path) in [("Owned MCP", "/owned"), ("Other MCP", "/other")] {
+            let proxy = McpProxy::new(
+                name.into(),
+                String::new(),
+                "https://example.com".into(),
+                "openapi: 3.0.0\ninfo:\n  title: Test\n  version: 1.0.0\npaths: {}\n".into(),
+                "/mcp".into(),
+                endpoint_path.into(),
+            );
+            manager
+                .create_server(&proxy)
+                .await
+                .unwrap();
+            store
+                .create(&proxy)
+                .await
+                .unwrap();
+        }
+        let network: crate::config::NetworkConfig = serde_json::from_value(serde_json::json!({
+            "did": {"domain": "gateway.example"}, "webauthn": {"rp_id": "test", "external_origin": "https://gateway.example"},
+            "integration": {"types": [], "categories": []}, "listeners": [], "routes": {}
+        }))
+        .unwrap();
+        let router = axum::Router::new()
+            .route(
+                "/mcp/{*path}",
+                axum::routing::post(super::handle_mcp_post::<crate::mcp_proxies::FileSystemMcpProxyStore>)
+                    .get(super::handle_mcp_get::<crate::mcp_proxies::FileSystemMcpProxyStore>),
+            )
+            .layer(axum::Extension(store))
+            .layer(axum::Extension(manager))
+            .layer(axum::Extension(super::SseSessionManager::new(None)))
+            .layer(axum::Extension(Arc::new(network)));
+        (router, directory)
+    }
+
+    /// The next event on a Legacy SSE stream, or `None` when none arrives
+    /// within half a second. A stream that ends or fails fails the test.
+    async fn next_sse_event(events: &mut axum::body::BodyDataStream) -> Option<String> {
+        use futures::StreamExt;
+
+        match tokio::time::timeout(std::time::Duration::from_millis(500), events.next()).await {
+            Err(_) => None,
+            Ok(None) => panic!("the Legacy SSE stream ended"),
+            Ok(Some(Err(error))) => panic!("the Legacy SSE stream failed: {error}"),
+            Ok(Some(Ok(chunk))) => Some(String::from_utf8_lossy(&chunk).into_owned()),
+        }
+    }
+
+    /// Opens a Legacy SSE session on the proxy at `proxy_path`, with `bearer`
+    /// when given, and returns the session message URL its `endpoint` event
+    /// names, as a client would post to it, with the open stream.
+    async fn open_legacy_sse_session(
+        router: &axum::Router,
+        proxy_path: &str,
+        bearer: Option<&str>,
+    ) -> (String, axum::body::BodyDataStream) {
+        use tower::ServiceExt;
+
+        let mut request = axum::http::Request::builder().uri(format!("/mcp{proxy_path}/sse"));
+        if let Some(bearer) = bearer {
+            request = request.header("authorization", format!("Bearer {bearer}"));
+        }
+        let response = router
+            .clone()
+            .oneshot(
+                request
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut events = response
+            .into_body()
+            .into_data_stream();
+        let endpoint = next_sse_event(&mut events)
+            .await
+            .expect("the stream opens with its endpoint event");
+        let messages = endpoint
+            .lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .expect("the endpoint event names the session message URL");
+        assert!(
+            messages.starts_with(&format!("/mcp{proxy_path}/mcp/messages/?session_id=")),
+            "the endpoint event names the URL the proxy is served at: {messages}"
+        );
+        (messages.to_string(), events)
+    }
+
+    #[tokio::test]
+    async fn a_legacy_sse_session_takes_messages_only_through_the_proxy_that_opened_it() {
+        use tower::ServiceExt;
+
+        let (router, _directory) = two_proxy_router().await;
+        let (messages, mut events) = open_legacy_sse_session(&router, "/owned", None).await;
+        let post = |uri: String| {
+            router.clone().oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#))
+                    .unwrap(),
+            )
+        };
+
+        let through_other = post(messages.replacen("/mcp/owned/", "/mcp/other/", 1))
+            .await
+            .unwrap();
+        assert_eq!(through_other.status(), StatusCode::NOT_FOUND);
+        assert_eq!(next_sse_event(&mut events).await, None, "the session's stream receives nothing");
+
+        let through_owner = post(messages).await.unwrap();
+        assert_eq!(through_owner.status(), StatusCode::ACCEPTED);
+        let answer = next_sse_event(&mut events)
+            .await
+            .expect("the answer reaches the session's stream");
+        assert!(answer.starts_with("event: message"), "{answer}");
+    }
+
+    #[tokio::test]
+    async fn a_post_to_another_proxys_legacy_sse_session_is_logged_while_an_unknown_one_is_not() {
+        use tower::ServiceExt;
+
+        let (router, _directory) = two_proxy_router().await;
+        let (messages, _events) = open_legacy_sse_session(&router, "/owned", None).await;
+        let session_id = messages
+            .rsplit("session_id=")
+            .next()
+            .unwrap()
+            .to_string();
+        let post = |uri: String| {
+            router.clone().oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#))
+                    .unwrap(),
+            )
+        };
+        let logs = crate::component_tests::helpers::formatted_logs::FormattedLogs::capture();
+
+        let held = post(messages.replacen("/mcp/owned/", "/mcp/other/", 1))
+            .await
+            .unwrap();
+        let missing = post(format!("/mcp/other/mcp/messages/?session_id={}", "0".repeat(32)))
+            .await
+            .unwrap();
+
+        assert_eq!(held.status(), StatusCode::NOT_FOUND);
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        let text = logs.text();
+        let warnings: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("Legacy SSE session belongs to another"))
+            .collect();
+        assert_eq!(warnings.len(), 1, "only the other owner's session is logged: {text}");
+        assert!(warnings[0].contains("WARN"), "{}", warnings[0]);
+        assert!(warnings[0].contains("proxy=Other MCP"), "{}", warnings[0]);
+        assert!(warnings[0].contains(&crate::observability::loggable::secret(&session_id)), "{}", warnings[0]);
+        assert!(!warnings[0].contains(&session_id), "the full session id is logged: {}", warnings[0]);
+    }
+
+    /// A router serving one MCP proxy at `/owned` that takes only the
+    /// gateway's own resource tokens, and one open MCP proxy at each of
+    /// `open_paths`, with the issuer that signs such tokens.
+    async fn authorized_proxy_router(
+        open_paths: &[&str]
+    ) -> (axum::Router, Arc<crate::identity::VCIssuer>, Vec<tempfile::TempDir>) {
+        use crate::mcp_proxies::McpProxyStore;
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            crate::mcp_proxies::FileSystemMcpProxyStore::new(directory.path().to_path_buf())
+                .await
+                .unwrap(),
+        );
+        let manager = Arc::new(super::McpServerManager::new());
+        let mut proxy = McpProxy::new(
+            "Owned MCP".into(),
+            String::new(),
+            "https://example.com".into(),
+            "openapi: 3.0.0\ninfo:\n  title: Test\n  version: 1.0.0\npaths: {}\n".into(),
+            "/mcp".into(),
+            "/owned".into(),
+        );
+        proxy.mcp_http = Some(
+            serde_json::from_value(
+                serde_json::json!({"authorization": {"resource": "https://gateway.example/mcp/owned", "scopes": []}}),
+            )
+            .unwrap(),
+        );
+        manager
+            .create_server(&proxy)
+            .await
+            .unwrap();
+        store
+            .create(&proxy)
+            .await
+            .unwrap();
+        for open_path in open_paths {
+            let open = McpProxy::new(
+                format!("Open MCP {open_path}"),
+                String::new(),
+                "https://example.com".into(),
+                "openapi: 3.0.0\ninfo:\n  title: Test\n  version: 1.0.0\npaths: {}\n".into(),
+                "/mcp".into(),
+                (*open_path).into(),
+            );
+            manager
+                .create_server(&open)
+                .await
+                .unwrap();
+            store
+                .create(&open)
+                .await
+                .unwrap();
+        }
+        let network: crate::config::NetworkConfig = serde_json::from_value(serde_json::json!({
+            "did": {"domain": "gateway.example"},
+            "webauthn": {"rp_id": "gateway.example", "external_origin": "https://gateway.example"},
+            "integration": {"types": [], "categories": []},
+            "listeners": [{"id": "in", "name": "in", "bind_address": "127.0.0.1", "port": 8080,
+                "protocol": "http", "external_urls": ["https://gateway.example"]}],
+            "routes": {"identity": {"type": "identity_api", "prefix": "/api"}},
+            "sts": {"mcp_issuer": {"issuer": "https://gateway.example/api/oauth2/mcp"}}
+        }))
+        .unwrap();
+        let (issuer, issuer_directory) = crate::identity::test_helpers::test_vc_issuer().await;
+        let issuer = Arc::new(issuer);
+        let router = axum::Router::new()
+            .route(
+                "/mcp/{*path}",
+                axum::routing::post(super::handle_mcp_post::<crate::mcp_proxies::FileSystemMcpProxyStore>)
+                    .get(super::handle_mcp_get::<crate::mcp_proxies::FileSystemMcpProxyStore>),
+            )
+            .layer(axum::Extension(store))
+            .layer(axum::Extension(manager))
+            .layer(axum::Extension(super::SseSessionManager::new(None)))
+            .layer(axum::Extension(crate::mcp::resource_server::ResourceServerAuthContext {
+                issuer: issuer.clone(),
+                keys: Arc::new(crate::jwt_bearer::JwksClient::new()),
+                sts_token_origins: None,
+            }))
+            .layer(axum::Extension(Arc::new(network)));
+        (router, issuer, vec![directory, issuer_directory])
+    }
+
+    async fn resource_token_for(
+        issuer: &crate::identity::VCIssuer,
+        subject: &str,
+    ) -> String {
+        issuer
+            .sign_jwt_with_gateway_key_typ(
+                &serde_json::json!({
+                    "iss": "https://gateway.example/api/oauth2/mcp", "sub": subject,
+                    "aud": "https://gateway.example/mcp/owned", "exp": chrono::Utc::now().timestamp() + 300
+                }),
+                "at+jwt",
+            )
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_legacy_sse_session_takes_messages_only_from_the_caller_that_opened_it() {
+        use tower::ServiceExt;
+
+        let (router, issuer, _directories) = authorized_proxy_router(&[]).await;
+        let alice = resource_token_for(&issuer, "alice").await;
+        let mallory = resource_token_for(&issuer, "mallory").await;
+        let (messages, mut events) = open_legacy_sse_session(&router, "/owned", Some(&alice)).await;
+        let post = |bearer: &str| {
+            router.clone().oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(&messages)
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("Bearer {bearer}"))
+                    .body(axum::body::Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#))
+                    .unwrap(),
+            )
+        };
+
+        let from_mallory = post(&mallory).await.unwrap();
+        assert_eq!(from_mallory.status(), StatusCode::NOT_FOUND);
+        assert_eq!(next_sse_event(&mut events).await, None, "the session's stream receives nothing");
+
+        let from_alice = post(&alice).await.unwrap();
+        assert_eq!(from_alice.status(), StatusCode::ACCEPTED);
+        let answer = next_sse_event(&mut events)
+            .await
+            .expect("the answer reaches the session's stream");
+        assert!(answer.starts_with("event: message"), "{answer}");
+    }
+
+    #[tokio::test]
+    async fn a_modern_request_on_a_legacy_sse_message_url_it_does_not_own_is_refused_as_unknown() {
+        use tower::ServiceExt;
+
+        let (router, issuer, _directories) = authorized_proxy_router(&[]).await;
+        let alice = resource_token_for(&issuer, "alice").await;
+        let mallory = resource_token_for(&issuer, "mallory").await;
+        let (messages, mut events) = open_legacy_sse_session(&router, "/owned", Some(&alice)).await;
+        let body = serde_json::json!({"jsonrpc": "2.0", "id": "modern", "method": "tools/list", "params": {"_meta": {
+            "io.modelcontextprotocol/protocolVersion": crate::mcp::MCP_MODERN_VERSION,
+            "io.modelcontextprotocol/clientCapabilities": {}
+        }}})
+        .to_string();
+
+        for uri in [messages.clone(), "/mcp/owned/mcp/messages/?session_id=unknown".to_string()] {
+            let response = router
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri(&uri)
+                        .header("content-type", "application/json")
+                        .header("accept", "application/json, text/event-stream")
+                        .header("authorization", format!("Bearer {mallory}"))
+                        .header("mcp-protocol-version", crate::mcp::MCP_MODERN_VERSION)
+                        .header("mcp-method", "tools/list")
+                        .body(axum::body::Body::from(body.clone()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{uri}");
+        }
+        assert_eq!(next_sse_event(&mut events).await, None, "the session's stream receives nothing");
+    }
+
+    #[tokio::test]
+    async fn opening_a_legacy_sse_session_authenticates_the_proxy_the_session_belongs_to() {
+        use tower::ServiceExt;
+
+        let (router, issuer, _directories) = authorized_proxy_router(&["/owned/sse"]).await;
+        let open = |bearer: Option<String>| {
+            let mut request = axum::http::Request::builder().uri("/mcp/owned/sse");
+            if let Some(bearer) = bearer {
+                request = request.header("authorization", format!("Bearer {bearer}"));
+            }
+            router.clone().oneshot(
+                request
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+        };
+
+        let anonymous = open(None).await.unwrap();
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+
+        let alice = open(Some(resource_token_for(&issuer, "alice").await))
+            .await
+            .unwrap();
+        assert_eq!(alice.status(), StatusCode::OK);
+    }
+
     struct ListStore(Vec<McpProxy>);
 
     #[async_trait::async_trait]
@@ -7205,6 +7602,11 @@ mod tests {
             None,
             axum::http::Method::GET,
             axum::http::HeaderMap::new(),
+            axum::extract::OriginalUri(
+                format!("/mcp{path}")
+                    .parse()
+                    .unwrap(),
+            ),
             Path(path.to_string()),
         )
         .await
