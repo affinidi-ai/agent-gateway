@@ -1089,7 +1089,7 @@ dependencies = [
  "uuid",
  "vta-signing",
  "webauthn-rs",
- "webauthn-rs-proto",
+ "webauthn-rs-proto 0.6.3",
  "x25519-dalek 2.0.1",
  "x509-parser 0.18.1",
  "zeroize",
@@ -12281,7 +12281,7 @@ dependencies = [
  "url",
  "uuid",
  "webauthn-attestation-ca",
- "webauthn-rs-proto",
+ "webauthn-rs-proto 0.5.5",
  "x509-parser 0.16.0",
 ]
 
@@ -12295,6 +12295,19 @@ dependencies = [
  "base64urlsafedata",
  "serde",
  "serde_json",
+ "url",
+]
+
+[[package]]
+name = "webauthn-rs-proto"
+version = "0.6.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ded2cec68c9a9f8125c02b2fd5d258d765eb75bba6832db2146bf99f2894c67e"
+dependencies = [
+ "base64 0.21.7",
+ "serde",
+ "serde_json",
+ "serde_with 3.25.0",
  "url",
 ]
 
