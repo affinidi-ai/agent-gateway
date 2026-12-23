@@ -2964,6 +2964,15 @@ async fn request_with_valid_api_key(world: &mut SurfaceWorld) {
     send_request_and_record(world, vec![header]).await;
 }
 
+#[when(expr = "the caller sends a request to the surface with a valid API key in the {string} scheme")]
+async fn request_with_valid_api_key_in_scheme(
+    world: &mut SurfaceWorld,
+    scheme: String,
+) {
+    let (header, key) = build_valid_api_key_source_auth_header(world);
+    send_request_and_record(world, vec![(header, format!("{scheme} {key}"))]).await;
+}
+
 const AGENT_IDENTITY_BINDING_URI: &str = "https://fabric.affinidi.io/extensions/agent-identity-binding/v1";
 const TRUST_REGISTRY_EXTENSION_URI: &str = "https://fabric.affinidi.io/extensions/trust-registry";
 
