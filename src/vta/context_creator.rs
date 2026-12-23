@@ -1234,40 +1234,23 @@ mod live_tests {
     }
 
     /// The trust agent signs a token of whatever `typ` the gateway names: an
-    /// Ed25519 token key signs a Workload Authorization Grant, and the token
-    /// passes the check every token the gateway publishes passes.
+    /// Ed25519 token key signs a Workload Authorization Grant through the
+    /// authority that signs the gateway's tokens, which checks what it returns.
     #[tokio::test]
     #[ignore = "requires a running vta-service with the gateway's grant; run manually"]
     async fn live_an_ed25519_token_key_signs_a_workload_authorization_grant() {
-        use crate::vta::authority::{ReturnedToken, verify_returned_token};
+        use crate::identity::authority::CredentialAuthority;
+        use crate::vta::authority::VtaCredentialAuthority;
 
         let (client, _parent) = live_client();
         let (key_id, public_key) = mint_token_key(&client, "ed25519").await;
-        let claims = workload_grant_claims();
+        let authority =
+            VtaCredentialAuthority::new(client, key_id.clone(), None).with_signing_key_public(Some(public_key));
 
-        let signed = sign_token(&client, &key_id, json!({ "typ": WORKLOAD_GRANT_TYP, "kid": key_id }), &claims)
+        authority
+            .sign_token_typ(&workload_grant_claims(), WORKLOAD_GRANT_TYP)
             .await
-            .unwrap_or_else(|e| panic!("sign the grant: {}", e.log_detail()));
-
-        verify_returned_token(
-            &ReturnedToken {
-                jws: signed["jws"]
-                    .as_str()
-                    .expect("jws"),
-                key_id: signed["keyId"]
-                    .as_str()
-                    .expect("keyId"),
-                alg: signed["alg"]
-                    .as_str()
-                    .expect("alg"),
-            },
-            &key_id,
-            &key_id,
-            WORKLOAD_GRANT_TYP,
-            &claims,
-            &public_key,
-        )
-        .expect("the grant is the token asked for, signed by the minted key");
+            .expect("the grant is the token asked for, signed by the minted key");
         eprintln!("LIVE_GRANT_OK alg=EdDSA key={key_id}");
     }
 

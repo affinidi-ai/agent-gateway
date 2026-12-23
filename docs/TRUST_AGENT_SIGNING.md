@@ -659,8 +659,8 @@ fails before 0.84.0, the first release that refuses that signature.
 Three of these tests cover token signing with the gateway's grant alone: an internal Ed25519 key
 signs a token whose `typ` is `oauth-wag+jwt` (a Workload Authorization Grant), an internal P-256
 key signs the same token as ES256, and a header that names its own `alg` is refused. The gateway
-creates only Ed25519 keys and accepts only EdDSA tokens from a trust agent, so the two P-256 tests
-check the trust agent, not a path the gateway takes.
+does not issue this grant. It never creates a P-256 key or accepts an ES256 token from a trust
+agent, so the two P-256 tests check the trust agent, not a path the gateway takes.
 
 The ignored `live_*` tests under `src/vta/` run against a real trust agent, with
 `VTA_LIVE_URL`, `VTA_LIVE_DID` and, for some, `VTA_LIVE_PARENT_CONTEXT` or
