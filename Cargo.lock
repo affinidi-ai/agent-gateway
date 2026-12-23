@@ -957,7 +957,7 @@ dependencies = [
 
 [[package]]
 name = "agent-gateway"
-version = "1.0.12"
+version = "1.0.13"
 dependencies = [
  "affinidi-crypto",
  "affinidi-data-integrity",
