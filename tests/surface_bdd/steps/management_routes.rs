@@ -61,11 +61,15 @@ async fn send_with_personal_access_token(
         .as_ref()
         .expect("the gateway must be running")
         .gateway_port;
+    let is_patch = method == Method::PATCH;
     let mut request = world
         .personal_access_token_client
         .as_ref()
         .expect("an operator must hold a personal access token")
         .request(method, format!("http://127.0.0.1:{port}/api{path}"));
+    if is_patch {
+        request = request.header(header::CONTENT_TYPE, "application/merge-patch+json");
+    }
     if let Some(body) = body {
         request = request.json(body);
     }
@@ -368,6 +372,67 @@ async fn personal_access_token_changes_surface_description(
     assert_eq!(read.status, 200, "read surface {id} with the token: {read:?}");
     let mut surface = read.body;
     surface["description"] = json!("Edited without moving its route");
+    record(world, Caller::PersonalAccessToken, Method::PUT, &path, Some(&surface)).await;
+}
+
+/// The personal access token sends the surface a merge patch of `patch`.
+async fn patch_surface_with_token(
+    world: &mut SurfaceWorld,
+    patch: Value,
+) {
+    let path = format!("/v1/surfaces/{SURFACE_ID}");
+    record(world, Caller::PersonalAccessToken, Method::PATCH, &path, Some(&patch)).await;
+}
+
+#[when(expr = "the personal access token patches the surface with tenant {string}")]
+async fn personal_access_token_patches_surface_tenant(
+    world: &mut SurfaceWorld,
+    tenant: String,
+) {
+    patch_surface_with_token(world, json!({"tenant_id": tenant})).await;
+}
+
+#[when("the personal access token patches the surface with no tenant")]
+async fn personal_access_token_patches_surface_without_tenant(world: &mut SurfaceWorld) {
+    patch_surface_with_token(world, json!({"tenant_id": null})).await;
+}
+
+#[when(expr = "the personal access token patches the surface with tenant {string} and the description {string}")]
+async fn personal_access_token_patches_surface_tenant_and_description(
+    world: &mut SurfaceWorld,
+    tenant: String,
+    description: String,
+) {
+    patch_surface_with_token(world, json!({"tenant_id": tenant, "description": description})).await;
+}
+
+#[when(expr = "operator {string} patches the surface with tenant {string}")]
+async fn operator_patches_surface_tenant(
+    world: &mut SurfaceWorld,
+    operator: String,
+    tenant: String,
+) {
+    let response = operator_client(world, &operator, "/v1/surfaces")
+        .patch_surface_recorded(SURFACE_ID, &json!({"tenant_id": tenant}))
+        .await
+        .unwrap_or_else(|error| panic!("patching the surface as operator '{operator}': {error}"));
+    world.admin_response = Some(response);
+}
+
+/// The personal access token reads the surface and saves the whole record back
+/// with another tenant and description.
+#[when(expr = "the personal access token saves the surface with tenant {string} and the description {string}")]
+async fn personal_access_token_saves_surface_tenant_and_description(
+    world: &mut SurfaceWorld,
+    tenant: String,
+    description: String,
+) {
+    let path = format!("/v1/surfaces/{SURFACE_ID}");
+    let read = send(world, Caller::PersonalAccessToken, Method::GET, &path, None).await;
+    assert_eq!(read.status, 200, "reading the surface with the token: {}", read.body);
+    let mut surface = read.body;
+    surface["tenant_id"] = json!(tenant);
+    surface["description"] = json!(description);
     record(world, Caller::PersonalAccessToken, Method::PUT, &path, Some(&surface)).await;
 }
 

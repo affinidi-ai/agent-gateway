@@ -1,0 +1,15 @@
+branch: fix/pin-patch-tenant
+changes:
+  added: []
+  changed: []
+  fixed: []
+  removed: []
+  security:
+    - timestamp: '2026-12-23T11:45:31Z'
+      title: Refuse a tenant change in a surface PATCH
+      description: >-
+        PATCH /v1/surfaces/{id} now keeps the surface's stored tenant, as PUT does, and answers 400
+        when the body carries a different tenant_id, null included. This applies to every caller,
+        administrators too. To move a surface to another tenant, use
+        PUT /v1/tenant-ownership/surfaces/{id}, which also checks the surface's references.
+  breaking: []
