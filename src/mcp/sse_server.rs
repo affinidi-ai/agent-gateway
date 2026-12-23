@@ -293,6 +293,17 @@ impl SseSessionManager {
             .is_some_and(|s| !s.owner.admits(owner))
     }
 
+    /// Whether the gateway holds a session `session_id`, whoever owns it.
+    pub async fn holds_session(
+        &self,
+        session_id: &str,
+    ) -> bool {
+        self.sessions
+            .read()
+            .await
+            .contains_key(session_id)
+    }
+
     /// Remove a session (called when the SSE stream closes).
     #[allow(dead_code)]
     pub async fn remove_session(

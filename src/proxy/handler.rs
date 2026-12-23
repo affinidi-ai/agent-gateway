@@ -49,39 +49,57 @@ use response_policy::{
 static CHANNEL_SSE_SESSION_MGR: std::sync::LazyLock<crate::mcp::sse_server::SseSessionManager> =
     std::sync::LazyLock::new(|| crate::mcp::sse_server::SseSessionManager::new(None));
 
-/// The owner of a Legacy SSE session opened on the surface variant `state`
-/// serves by `caller`.
+/// The owner of a Legacy SSE session opened by `caller` on the surface variant
+/// `state` serves: the one the URL's alias names, or on the base route the
+/// default variant serving it, so a change of default leaves the session behind.
 fn legacy_sse_owner(
     state: &ProxyState,
     caller: Option<&crate::source_auth::AuthenticatedIdentity>,
 ) -> crate::mcp::sse_server::SessionOwner {
     let surface = listen_surface_key(&state.surface);
-    let scope = match state
-        .active_variant_alias
-        .as_deref()
-    {
-        Some(alias) => format!("{surface}${alias}"),
-        None => surface,
+    let scope = match (
+        state
+            .active_variant_alias
+            .as_deref(),
+        state
+            .active_variant_id
+            .as_deref(),
+    ) {
+        (Some(alias), _) => format!("{surface}${alias}"),
+        (None, Some(variant_id)) => format!("{surface}#{variant_id}"),
+        (None, None) => surface,
     };
     crate::mcp::sse_server::SessionOwner::new(scope, caller)
+}
+
+/// The Legacy SSE session a POST names on a message path, whoever holds it.
+fn legacy_sse_message_session_id(uri: &axum::http::Uri) -> Option<String> {
+    if !uri
+        .path()
+        .contains("/mcp/messages")
+    {
+        return None;
+    }
+    crate::mcp::sse_server::extract_session_id(uri.query())
+}
+
+/// Whether the gateway answers Legacy SSE itself for `surface`'s Target, a
+/// `proxy://` or `fabric://` one, rather than its MCP server.
+fn gateway_holds_legacy_sse_sessions(surface: &crate::config::agent_surface::AgentSurface) -> bool {
+    let endpoint = &surface.target.endpoint;
+    endpoint.starts_with("proxy://") || endpoint.starts_with("fabric://")
 }
 
 /// The Legacy SSE session a POST names on the gateway's own message path, on
 /// an MCP surface whose `proxy://` or `fabric://` Target the gateway answers
 /// Legacy SSE for.
 fn gateway_legacy_sse_session_id(
-    state: &ProxyState,
+    surface: &crate::config::agent_surface::AgentSurface,
     uri: &axum::http::Uri,
 ) -> Option<String> {
-    let endpoint = &state.surface.target.endpoint;
-    if !(endpoint.starts_with("proxy://") || endpoint.starts_with("fabric://"))
-        || !uri
-            .path()
-            .contains("/mcp/messages")
-    {
-        return None;
-    }
-    crate::mcp::sse_server::extract_session_id(uri.query())
+    gateway_holds_legacy_sse_sessions(surface)
+        .then(|| legacy_sse_message_session_id(uri))
+        .flatten()
 }
 
 /// The answer to a Legacy SSE message POST: `202` once its answer, if any,
@@ -2345,12 +2363,36 @@ fn legacy_sse_refusal_message(
     if forwardable {
         return body.to_string();
     }
+    legacy_sse_error_message(request, fallback_message())
+}
+
+fn legacy_sse_error_message(
+    request: &serde_json::Value,
+    message: String,
+) -> String {
     serde_json::to_string(&serde_json::json!({
         "jsonrpc": "2.0",
         "id": request.get("id"),
-        "error": { "code": -32603, "message": fallback_message() }
+        "error": { "code": -32603, "message": message }
     }))
     .unwrap_or_default()
+}
+
+/// The message a Legacy SSE stream receives for a Target's answer: the answer
+/// itself when it can be forwarded, otherwise a JSON-RPC error for `request`.
+async fn legacy_sse_answer_message(
+    answer: Response,
+    request: &serde_json::Value,
+) -> String {
+    let (parts, body) = answer.into_parts();
+    let Ok(body) = axum::body::to_bytes(body, 10 * 1024 * 1024).await else {
+        return legacy_sse_error_message(request, "Answer too large to forward".to_string());
+    };
+    let body = String::from_utf8_lossy(&body);
+    if (parts.status.is_success() && !body.is_empty()) || is_jsonrpc_message(&body) {
+        return body.into_owned();
+    }
+    legacy_sse_error_message(request, format!("Upstream returned status {}", parts.status))
 }
 
 fn sse_session_limit_response(
@@ -3269,15 +3311,43 @@ async fn proxy_charged_request(
                     .await;
                 return Ok(refusal.into_response_for(&classification, &body_bytes));
             }
-            if let Some(session_id) = gateway_legacy_sse_session_id(&state, &uri)
-                && !CHANNEL_SSE_SESSION_MGR
-                    .session_owned_by(&session_id, &legacy_sse_owner(&state, authenticated_identity.as_ref()))
-                    .await
-            {
-                connection_guard
-                    .decrement()
-                    .await;
-                return Err(create_error_response(StatusCode::NOT_FOUND, "SSE session not found or expired"));
+            if let Some(session_id) = legacy_sse_message_session_id(&uri) {
+                let owner = legacy_sse_owner(&state, authenticated_identity.as_ref());
+                let (refused, held_elsewhere) = if gateway_holds_legacy_sse_sessions(&state.surface) {
+                    (
+                        !CHANNEL_SSE_SESSION_MGR
+                            .session_owned_by(&session_id, &owner)
+                            .await,
+                        CHANNEL_SSE_SESSION_MGR
+                            .session_held_by_another(&session_id, &owner)
+                            .await,
+                    )
+                } else {
+                    let held = CHANNEL_SSE_SESSION_MGR
+                        .holds_session(&session_id)
+                        .await;
+                    (held, held)
+                };
+                if refused {
+                    if held_elsewhere {
+                        channel_warn!(
+                            config_id,
+                            "Legacy SSE session belongs to another caller, surface or variant; refusing session={}",
+                            loggable::secret(&session_id)
+                        );
+                        crate::audit::request_events::request_rejected(
+                            &audit_facts,
+                            crate::audit::request_events::RejectionStage::Admission,
+                            crate::audit::request_events::RejectionReason::LegacySseSessionNotOwned,
+                            StatusCode::NOT_FOUND.as_u16(),
+                            None,
+                        );
+                    }
+                    connection_guard
+                        .decrement()
+                        .await;
+                    return Err(create_error_response(StatusCode::NOT_FOUND, "SSE session not found or expired"));
+                }
             }
             if let Some(drop) = caller_proof_drop {
                 body_bytes = match strip_caller_identity_proofs(
@@ -4441,38 +4511,17 @@ async fn proxy_charged_request(
 
             let delivered = match fabric_result {
                 Ok(resp) if !is_notification => {
-                    let (parts, body) = resp.into_parts();
-                    let body_bytes_resp = axum::body::to_bytes(body, 10 * 1024 * 1024)
-                        .await
-                        .unwrap_or_default();
-                    let json_str = String::from_utf8_lossy(&body_bytes_resp);
-
+                    let status = resp.status();
+                    let message = legacy_sse_answer_message(resp, &json_request).await;
                     channel_info!(
                         config_id,
-                        "📨 Fabric SSE: response status={}, body_len={}",
-                        parts.status,
-                        json_str.len()
+                        "📨 Fabric SSE: response status={}, message_len={}",
+                        status,
+                        message.len()
                     );
-
-                    if (parts.status.is_success() && !json_str.is_empty()) || is_jsonrpc_message(&json_str) {
-                        CHANNEL_SSE_SESSION_MGR
-                            .send_response(&session_id, &json_str)
-                            .await
-                    } else {
-                        // Non-success from Fabric path — send error via SSE
-                        let error_json = serde_json::json!({
-                            "jsonrpc": "2.0",
-                            "id": json_request.get("id"),
-                            "error": {
-                                "code": -32603,
-                                "message": format!("Upstream returned status {}", parts.status)
-                            }
-                        });
-                        let error_str = serde_json::to_string(&error_json).unwrap_or_default();
-                        CHANNEL_SSE_SESSION_MGR
-                            .send_response(&session_id, &error_str)
-                            .await
-                    }
+                    CHANNEL_SSE_SESSION_MGR
+                        .send_response(&session_id, &message)
+                        .await
                 }
                 Err(err_resp) if !is_notification => {
                     let err_status = err_resp.status();
@@ -5099,19 +5148,10 @@ async fn proxy_charged_request(
 
             let delivered = match response {
                 Ok(resp) if !is_notification => {
-                    let (parts, body) = resp.into_parts();
-                    let body_bytes_resp = axum::body::to_bytes(body, 10 * 1024 * 1024)
+                    let message = legacy_sse_answer_message(resp, &json_request).await;
+                    CHANNEL_SSE_SESSION_MGR
+                        .send_response(&session_id, &message)
                         .await
-                        .unwrap_or_default();
-                    let json_str = String::from_utf8_lossy(&body_bytes_resp);
-
-                    if (parts.status.is_success() && !json_str.is_empty()) || is_jsonrpc_message(&json_str) {
-                        CHANNEL_SSE_SESSION_MGR
-                            .send_response(&session_id, &json_str)
-                            .await
-                    } else {
-                        true
-                    }
                 }
                 Err(resp) if !is_notification => {
                     let (parts, body) = resp.into_parts();
@@ -28070,6 +28110,123 @@ allow if {
             ..bare_proxy_state(surface.clone(), None)
         };
         send_to_surface(&state, surface, legacy_mcp_request("/proxy-surface", body)).await
+    }
+
+    #[test]
+    fn a_legacy_sse_answer_on_a_proxy_target_too_large_to_forward_becomes_a_json_rpc_error_with_the_request_id() {
+        super::fabric_send_tests::run_on_large_stack(async {
+            use crate::mcp_proxies::filesystem::McpProxyStore;
+            use http_body_util::BodyExt;
+
+            let directory = tempfile::tempdir().unwrap();
+            let store = std::sync::Arc::new(
+                crate::mcp_proxies::FileSystemMcpProxyStore::new(directory.path().to_path_buf())
+                    .await
+                    .unwrap(),
+            );
+            let spec = serde_json::json!({
+                "openapi": "3.0.0", "info": {"title": "Tools", "version": "1.0"},
+                "paths": {"/big": {"get": {"operationId": "big", "description": "x".repeat(11 * 1024 * 1024),
+                    "responses": {"200": {"description": "ok"}}}}}
+            });
+            let proxy = crate::mcp_proxies::types::McpProxy::new(
+                "Owned tools".into(),
+                String::new(),
+                "https://example.com".into(),
+                spec.to_string(),
+                "/mcp".into(),
+                "/owned-tools".into(),
+            );
+            store
+                .create(&proxy)
+                .await
+                .unwrap();
+            let surface: crate::config::agent_surface::AgentSurface = serde_json::from_value(serde_json::json!({
+                "surface_id": "proxy-surface", "name": "Proxy surface",
+                "access_point": {"listen_address": "https://gateway.example", "route": "/proxy-surface", "protocol": "mcp"},
+                "target": {"endpoint": format!("proxy://{}", proxy.id)}
+            }))
+            .unwrap();
+            let state = crate::state::ProxyState {
+                mcp_proxy_store: Some(store),
+                ..bare_proxy_state(surface.clone(), None)
+            };
+            let request = |method: &str, uri: &str, body: String| {
+                axum::http::Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .header("mcp-protocol-version", crate::mcp::MCP_LEGACY_VERSION)
+                    .body(axum::body::Body::from(body))
+                    .unwrap()
+            };
+            async fn next_event(events: &mut axum::body::Body) -> String {
+                let frame = tokio::time::timeout(std::time::Duration::from_secs(5), events.frame())
+                    .await
+                    .expect("an event arrives")
+                    .expect("the stream is open")
+                    .unwrap();
+                String::from_utf8(
+                    frame
+                        .into_data()
+                        .unwrap()
+                        .to_vec(),
+                )
+                .unwrap()
+            }
+            let data = |event: &str| {
+                event
+                    .lines()
+                    .find_map(|line| line.strip_prefix("data:"))
+                    .map(str::trim)
+                    .expect("the event carries data")
+                    .to_string()
+            };
+            let opened =
+                send_to_surface(&state, surface.clone(), request("GET", "/proxy-surface/sse", String::new())).await;
+            assert_eq!(opened.status(), axum::http::StatusCode::OK);
+            let mut events = opened.into_body();
+            let messages = data(&next_event(&mut events).await);
+            let call = serde_json::json!({"jsonrpc": "2.0", "id": 7, "method": "tools/list"}).to_string();
+
+            let posted = send_to_surface(&state, surface, request("POST", &messages, call)).await;
+
+            assert_eq!(posted.status(), axum::http::StatusCode::ACCEPTED);
+            let answer: serde_json::Value = serde_json::from_str(&data(&next_event(&mut events).await)).unwrap();
+            assert_eq!(answer["id"], 7, "{answer}");
+            assert_eq!(answer["error"]["code"], -32603, "{answer}");
+            assert_eq!(answer["error"]["message"], "Answer too large to forward", "{answer}");
+        });
+    }
+
+    #[tokio::test]
+    async fn a_legacy_sse_answer_is_forwarded_when_it_can_be_and_otherwise_becomes_a_json_rpc_error() {
+        use axum::http::StatusCode;
+
+        let request = serde_json::json!({"jsonrpc": "2.0", "id": 7, "method": "tools/list"});
+        let answer =
+            |status: StatusCode, body: &str| axum::response::IntoResponse::into_response((status, body.to_string()));
+        let result = r#"{"jsonrpc":"2.0","id":7,"result":{}}"#;
+        let refusal = r#"{"jsonrpc":"2.0","id":7,"error":{"code":-32001,"message":"no"}}"#;
+        let error = |message: &str| serde_json::json!({"jsonrpc": "2.0", "id": 7, "error": {"code": -32603, "message": message}});
+
+        for (case, status, body) in
+            [("a result", StatusCode::OK, result), ("a JSON-RPC refusal", StatusCode::FORBIDDEN, refusal)]
+        {
+            assert_eq!(super::legacy_sse_answer_message(answer(status, body), &request).await, body, "{case}");
+        }
+        for (case, status, body, message) in [
+            ("an empty answer", StatusCode::OK, "", "Upstream returned status 200 OK"),
+            (
+                "a plain-text failure",
+                StatusCode::BAD_GATEWAY,
+                "bad gateway",
+                "Upstream returned status 502 Bad Gateway",
+            ),
+        ] {
+            let sent = super::legacy_sse_answer_message(answer(status, body), &request).await;
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&sent).unwrap(), error(message), "{case}");
+        }
     }
 
     async fn problem_json(response: axum::response::Response) -> (axum::http::StatusCode, serde_json::Value) {

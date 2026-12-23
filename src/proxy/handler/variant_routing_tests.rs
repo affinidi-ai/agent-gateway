@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering;
 
 use serde_json::{Value, json};
 
+use super::fabric_send_tests::run_on_large_stack;
 use crate::audit::request_events::{RejectionReason, RejectionStage};
 use crate::component_tests::helpers::MockServer;
 use crate::config::agent_surface::AgentSurface;
@@ -977,29 +978,15 @@ async fn legacy_sse_request(
     .await
 }
 
-#[test]
-fn a_legacy_sse_session_opened_on_a_variant_takes_messages_only_on_that_variant() {
-    std::thread::Builder::new()
-        .stack_size(8 * 1024 * 1024)
-        .spawn(|| {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(a_legacy_sse_session_opened_on_a_variant_takes_messages_only_on_that_variant_flow());
-        })
-        .unwrap()
-        .join()
-        .unwrap();
-}
-
-async fn a_legacy_sse_session_opened_on_a_variant_takes_messages_only_on_that_variant_flow() {
+/// Opens a Legacy SSE session on `path` and returns its stream, which keeps the
+/// session open while held, and the message URL its endpoint event names.
+async fn open_legacy_sse_session(
+    router: crate::state::MultiSurfaceProxyState,
+    path: &str,
+) -> (axum::body::Body, String) {
     use http_body_util::BodyExt;
 
-    let mut surface = mcp_surface(Some("v-prod"));
-    surface.target.endpoint = "fabric://not-connected/remote-surface".into();
-    let router = router(surface);
-    let opened = legacy_sse_request(router.clone(), "GET", "/mcp$beta/sse", "").await;
+    let opened = legacy_sse_request(router, "GET", path, "").await;
     assert_eq!(opened.status(), axum::http::StatusCode::OK);
     let mut events = opened.into_body();
     let frame = tokio::time::timeout(std::time::Duration::from_secs(5), events.frame())
@@ -1020,112 +1007,184 @@ async fn a_legacy_sse_session_opened_on_a_variant_takes_messages_only_on_that_va
         .map(str::trim)
         .expect("the endpoint event names the message URL")
         .to_string();
-    assert!(messages.starts_with("/mcp$beta/mcp/messages/?session_id="), "{messages}");
-    let call = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/list"}).to_string();
+    (events, messages)
+}
 
-    for other in [messages.replacen("/mcp$beta/", "/mcp/", 1), messages.replacen("/mcp$beta/", "/mcp$prod/", 1)] {
-        let refused = legacy_sse_request(router.clone(), "POST", &other, &call).await;
-        assert_eq!(refused.status(), axum::http::StatusCode::NOT_FOUND, "{other}");
-    }
-    let accepted = legacy_sse_request(router.clone(), "POST", &messages, &call).await;
-    assert_eq!(accepted.status(), axum::http::StatusCode::ACCEPTED);
+#[test]
+fn a_legacy_sse_session_opened_on_a_variant_takes_messages_only_on_that_variant() {
+    run_on_large_stack(async {
+        let mut surface = mcp_surface(Some("v-prod"));
+        surface.target.endpoint = "fabric://not-connected/remote-surface".into();
+        let router = router(surface);
+        let (_events, messages) = open_legacy_sse_session(router.clone(), "/mcp$beta/sse").await;
+        assert!(messages.starts_with("/mcp$beta/mcp/messages/?session_id="), "{messages}");
+        let call = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/list"}).to_string();
+
+        for other in [messages.replacen("/mcp$beta/", "/mcp/", 1), messages.replacen("/mcp$beta/", "/mcp$prod/", 1)] {
+            let refused = legacy_sse_request(router.clone(), "POST", &other, &call).await;
+            assert_eq!(refused.status(), axum::http::StatusCode::NOT_FOUND, "{other}");
+        }
+        let accepted = legacy_sse_request(router.clone(), "POST", &messages, &call).await;
+        assert_eq!(accepted.status(), axum::http::StatusCode::ACCEPTED);
+    });
 }
 
 #[test]
 fn a_modern_request_on_a_legacy_sse_message_url_it_does_not_own_is_refused_as_unknown() {
-    std::thread::Builder::new()
-        .stack_size(8 * 1024 * 1024)
-        .spawn(|| {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(a_modern_request_on_a_legacy_sse_message_url_it_does_not_own_is_refused_as_unknown_flow());
-        })
-        .unwrap()
-        .join()
-        .unwrap();
-}
+    run_on_large_stack(async {
+        let body = json!({"jsonrpc": "2.0", "id": "modern", "method": "tools/list", "params": {"_meta": {
+            "io.modelcontextprotocol/protocolVersion": crate::mcp::MCP_MODERN_VERSION,
+            "io.modelcontextprotocol/clientCapabilities": {}
+        }}})
+        .to_string();
+        for endpoint in ["proxy://missing-proxy", "fabric://not-connected/remote-surface"] {
+            let mut surface = mcp_surface(None);
+            surface.target.endpoint = endpoint.into();
+            let router = router(surface);
 
-async fn a_modern_request_on_a_legacy_sse_message_url_it_does_not_own_is_refused_as_unknown_flow() {
-    let body = json!({"jsonrpc": "2.0", "id": "modern", "method": "tools/list", "params": {"_meta": {
-        "io.modelcontextprotocol/protocolVersion": crate::mcp::MCP_MODERN_VERSION,
-        "io.modelcontextprotocol/clientCapabilities": {}
-    }}})
-    .to_string();
-    for endpoint in ["proxy://missing-proxy", "fabric://not-connected/remote-surface"] {
-        let mut surface = mcp_surface(None);
-        surface.target.endpoint = endpoint.into();
-        let router = router(surface);
-
-        for path in ["/mcp/mcp/messages/?session_id=unknown", "/mcp$beta/mcp/messages/?session_id=unknown"] {
-            let (status, _, _, _) =
-                send_mcp_body(router.clone(), "POST", path, true, axum::body::Body::from(body.clone())).await;
-            assert_eq!(status, axum::http::StatusCode::NOT_FOUND, "{endpoint} {path}");
+            for path in ["/mcp/mcp/messages/?session_id=unknown", "/mcp$beta/mcp/messages/?session_id=unknown"] {
+                let (status, _, _, _) =
+                    send_mcp_body(router.clone(), "POST", path, true, axum::body::Body::from(body.clone())).await;
+                assert_eq!(status, axum::http::StatusCode::NOT_FOUND, "{endpoint} {path}");
+            }
         }
-    }
+    });
 }
 
 #[test]
 fn a_legacy_sse_answer_on_a_proxy_target_that_cannot_be_delivered_is_answered_gone() {
-    std::thread::Builder::new()
-        .stack_size(8 * 1024 * 1024)
-        .spawn(|| {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(a_legacy_sse_answer_on_a_proxy_target_that_cannot_be_delivered_is_answered_gone_flow());
-        })
-        .unwrap()
-        .join()
-        .unwrap();
+    run_on_large_stack(async {
+        let mut surface = mcp_surface(None);
+        surface.target.endpoint = "proxy://missing-proxy".into();
+        let router = router(surface);
+        let (_events, messages) = open_legacy_sse_session(router.clone(), "/mcp/sse").await;
+        let session_id = messages
+            .rsplit("session_id=")
+            .next()
+            .unwrap()
+            .to_string();
+        for _ in 0..64 {
+            assert!(
+                super::CHANNEL_SSE_SESSION_MGR
+                    .send_response(&session_id, "{}")
+                    .await
+            );
+        }
+        let call = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/list"}).to_string();
+
+        let gone = legacy_sse_request(router.clone(), "POST", &messages, &call).await;
+
+        assert_eq!(gone.status(), axum::http::StatusCode::GONE);
+        let after = legacy_sse_request(router, "POST", &messages, &call).await;
+        assert_eq!(after.status(), axum::http::StatusCode::NOT_FOUND, "the session is gone");
+    });
 }
 
-async fn a_legacy_sse_answer_on_a_proxy_target_that_cannot_be_delivered_is_answered_gone_flow() {
-    use http_body_util::BodyExt;
-
-    let mut surface = mcp_surface(None);
-    surface.target.endpoint = "proxy://missing-proxy".into();
-    let router = router(surface);
-    let opened = legacy_sse_request(router.clone(), "GET", "/mcp/sse", "").await;
-    assert_eq!(opened.status(), axum::http::StatusCode::OK);
-    let mut events = opened.into_body();
-    let frame = tokio::time::timeout(std::time::Duration::from_secs(5), events.frame())
-        .await
-        .expect("the endpoint event arrives")
-        .expect("the stream is open")
-        .unwrap();
-    let endpoint = String::from_utf8(
-        frame
-            .into_data()
+#[test]
+fn a_post_to_another_owners_legacy_sse_session_is_recorded_and_logged_while_an_unknown_one_is_not() {
+    run_on_large_stack(async {
+        let mut surface = mcp_surface(Some("v-prod"));
+        surface.target.endpoint = "fabric://not-connected/remote-surface".into();
+        let router = router(surface);
+        let (_events, messages) = open_legacy_sse_session(router.clone(), "/mcp$beta/sse").await;
+        let session_id = messages
+            .rsplit("session_id=")
+            .next()
             .unwrap()
-            .to_vec(),
-    )
-    .unwrap();
-    let messages = endpoint
-        .lines()
-        .find_map(|line| line.strip_prefix("data:"))
-        .map(str::trim)
-        .expect("the endpoint event names the message URL")
-        .to_string();
-    let session_id = messages
-        .rsplit("session_id=")
-        .next()
-        .unwrap()
-        .to_string();
-    for _ in 0..64 {
-        assert!(
-            super::CHANNEL_SSE_SESSION_MGR
-                .send_response(&session_id, "{}")
-                .await
+            .to_string();
+        let unknown = "0".repeat(32);
+        let call = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/list"}).to_string();
+        let post = |path: String| {
+            axum::http::Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("content-type", "application/json")
+                .header("mcp-protocol-version", crate::mcp::MCP_LEGACY_VERSION)
+                .body(axum::body::Body::from(call.clone()))
+                .unwrap()
+        };
+        let logs = crate::component_tests::helpers::formatted_logs::FormattedLogs::capture();
+
+        let (held, held_events) = dispatch(router.clone(), post(messages.replacen("/mcp$beta/", "/mcp/", 1))).await;
+        let (missing, missing_events) =
+            dispatch(router, post(format!("/mcp/mcp/messages/?session_id={unknown}"))).await;
+
+        assert_eq!(held, axum::http::StatusCode::NOT_FOUND);
+        assert_eq!(
+            refusals(&held_events),
+            vec![(RejectionStage::Admission, RejectionReason::LegacySseSessionNotOwned, Some(404), None)]
         );
-    }
-    let call = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/list"}).to_string();
+        assert_eq!(missing, axum::http::StatusCode::NOT_FOUND, "answered as the other owner's session is");
+        assert_eq!(refusals(&missing_events), vec![], "an unknown or expired session is not recorded");
+        let text = logs.text();
+        let warnings: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("Legacy SSE session belongs to another"))
+            .collect();
+        assert_eq!(warnings.len(), 1, "{text}");
+        assert!(warnings[0].contains("WARN"), "{}", warnings[0]);
+        assert!(warnings[0].contains("[CHANNEL:tools]"), "{}", warnings[0]);
+        assert!(warnings[0].contains(&crate::observability::loggable::secret(&session_id)), "{}", warnings[0]);
+        assert!(!warnings[0].contains(&session_id), "the full session id is logged: {}", warnings[0]);
+    });
+}
 
-    let gone = legacy_sse_request(router.clone(), "POST", &messages, &call).await;
+#[test]
+fn a_legacy_sse_session_opened_on_the_base_route_stops_taking_messages_once_the_default_variant_changes() {
+    run_on_large_stack(async {
+        let mut surface = mcp_surface(Some("v-prod"));
+        surface.target.endpoint = "fabric://not-connected/remote-surface".into();
+        let (_events, messages) = open_legacy_sse_session(router(surface.clone()), "/mcp/sse").await;
+        let call = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/list"}).to_string();
 
-    assert_eq!(gone.status(), axum::http::StatusCode::GONE);
-    let after = legacy_sse_request(router, "POST", &messages, &call).await;
-    assert_eq!(after.status(), axum::http::StatusCode::NOT_FOUND, "the session is gone");
+        let before = legacy_sse_request(router(surface.clone()), "POST", &messages, &call).await;
+        surface.default_variant_id = Some("v-beta".into());
+        let after = legacy_sse_request(router(surface), "POST", &messages, &call).await;
+
+        assert_eq!(before.status(), axum::http::StatusCode::ACCEPTED);
+        assert_eq!(after.status(), axum::http::StatusCode::NOT_FOUND, "the session was opened under another default");
+    });
+}
+
+#[test]
+fn a_gateway_held_legacy_sse_session_id_is_refused_on_an_http_target_while_other_ids_pass_through() {
+    run_on_large_stack(async {
+        let target = crate::component_tests::helpers::RecordingTarget::start(axum::http::StatusCode::OK, &[]).await;
+        let mut held = mcp_surface(None);
+        held.target.endpoint = "fabric://not-connected/remote-surface".into();
+        let (_events, messages) = open_legacy_sse_session(router(held), "/mcp/sse").await;
+        let session_id = messages
+            .rsplit("session_id=")
+            .next()
+            .unwrap()
+            .to_string();
+        let mut http = mcp_surface(None);
+        http.surface_id = "http-tools".into();
+        http.access_point.route = "/http".into();
+        http.target.endpoint = target.url.clone();
+        let post = |session_id: &str| {
+            axum::http::Request::builder()
+                .method("POST")
+                .uri(format!("/http/mcp/messages/?session_id={session_id}"))
+                .header("content-type", "application/json")
+                .header("mcp-protocol-version", crate::mcp::MCP_LEGACY_VERSION)
+                .body(axum::body::Body::from(json!({"jsonrpc": "2.0", "id": 7, "method": "tools/list"}).to_string()))
+                .unwrap()
+        };
+
+        let (refused, refused_events) = dispatch(router(http.clone()), post(&session_id)).await;
+
+        assert_eq!(refused, axum::http::StatusCode::NOT_FOUND);
+        assert_eq!(
+            refusals(&refused_events),
+            vec![(RejectionStage::Admission, RejectionReason::LegacySseSessionNotOwned, Some(404), None)]
+        );
+        assert!(target.received().is_empty(), "the gateway's session id reached the Target");
+
+        let (passed, passed_events) = dispatch(router(http), post(&"0".repeat(32))).await;
+
+        assert_ne!(passed, axum::http::StatusCode::NOT_FOUND, "an id the gateway does not hold is the Target's");
+        assert_eq!(refusals(&passed_events), vec![]);
+        assert_eq!(target.received().len(), 1, "the Target's own session message is passed through");
+    });
 }

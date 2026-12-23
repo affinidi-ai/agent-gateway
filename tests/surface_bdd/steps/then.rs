@@ -994,6 +994,7 @@ fn audited_refusal_reason(refusal: &str) -> &'static str {
         "a Target response that is not authenticated" => "target_response_auth_failed",
         "a caller whose identity could not be resolved" => "caller_identity_unresolved",
         "a request whose identity presentation could not be signed" => "identity_presentation_unavailable",
+        "a message on another caller's Legacy SSE session" => "legacy_sse_session_not_owned",
         other => panic!("no audited reason for the request refusal '{other}'"),
     }
 }

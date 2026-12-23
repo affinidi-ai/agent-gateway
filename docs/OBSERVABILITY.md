@@ -1055,6 +1055,10 @@ Reasons are fixed codes; no record carries a credential, token or validator mess
     call's trace id, for a call whose Fabric-issued transit token names a caller with no grant,
     and answers the agent `403` with that reason (see
     [`CREDENTIAL_DELEGATION.md`](CREDENTIAL_DELEGATION.md#the-caller-on-a-transit-point)).
+    `legacy_sse_session_not_owned` (`404`, as for an unknown session): a Legacy SSE message POST
+    for a session the gateway holds for another caller, surface or surface variant, on any MCP
+    surface; a session that does not exist or has ended is not recorded (see
+    [`PROTOCOLS.md`](PROTOCOLS.md#upstream-response-bounds)).
   - `forward`: `ssrf_blocked` (egress policy refuses the target address),
     `identity_presentation_unavailable` (the identity presentation the Target or the peer
     gateway should get could not be signed by its trust agent, `503`, or could not be signed for

@@ -2794,10 +2794,21 @@ pub async fn handle_mcp_post<S: McpProxyStore>(
     let legacy_session_id = if normalized_path.contains("/mcp/messages") {
         let session_id = crate::mcp::sse_server::extract_session_id(uri.query())
             .ok_or_else(|| (StatusCode::BAD_REQUEST, "Missing session_id query parameter".to_string()))?;
+        let owner = legacy_sse_owner(&proxy, caller.as_ref());
         if !session_mgr
-            .session_owned_by(&session_id, &legacy_sse_owner(&proxy, caller.as_ref()))
+            .session_owned_by(&session_id, &owner)
             .await
         {
+            if session_mgr
+                .session_held_by_another(&session_id, &owner)
+                .await
+            {
+                warn!(
+                    proxy = %proxy.name,
+                    session = %loggable::secret(&session_id),
+                    "Legacy SSE session belongs to another caller or proxy; refusing"
+                );
+            }
             return Err((StatusCode::NOT_FOUND, format!("SSE session '{}' not found or expired", session_id)));
         }
         Some(session_id)
@@ -7225,6 +7236,50 @@ mod tests {
             .await
             .expect("the answer reaches the session's stream");
         assert!(answer.starts_with("event: message"), "{answer}");
+    }
+
+    #[tokio::test]
+    async fn a_post_to_another_proxys_legacy_sse_session_is_logged_while_an_unknown_one_is_not() {
+        use tower::ServiceExt;
+
+        let (router, _directory) = two_proxy_router().await;
+        let (messages, _events) = open_legacy_sse_session(&router, "/owned", None).await;
+        let session_id = messages
+            .rsplit("session_id=")
+            .next()
+            .unwrap()
+            .to_string();
+        let post = |uri: String| {
+            router.clone().oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#))
+                    .unwrap(),
+            )
+        };
+        let logs = crate::component_tests::helpers::formatted_logs::FormattedLogs::capture();
+
+        let held = post(messages.replacen("/mcp/owned/", "/mcp/other/", 1))
+            .await
+            .unwrap();
+        let missing = post(format!("/mcp/other/mcp/messages/?session_id={}", "0".repeat(32)))
+            .await
+            .unwrap();
+
+        assert_eq!(held.status(), StatusCode::NOT_FOUND);
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        let text = logs.text();
+        let warnings: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("Legacy SSE session belongs to another"))
+            .collect();
+        assert_eq!(warnings.len(), 1, "only the other owner's session is logged: {text}");
+        assert!(warnings[0].contains("WARN"), "{}", warnings[0]);
+        assert!(warnings[0].contains("proxy=Other MCP"), "{}", warnings[0]);
+        assert!(warnings[0].contains(&crate::observability::loggable::secret(&session_id)), "{}", warnings[0]);
+        assert!(!warnings[0].contains(&session_id), "the full session id is logged: {}", warnings[0]);
     }
 
     /// A router serving one MCP proxy at `/owned` that takes only the

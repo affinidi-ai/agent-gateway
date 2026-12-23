@@ -4172,6 +4172,59 @@ async fn caller_has_opened_a_legacy_sse_session_on_route(
     crate::steps::when::open_legacy_sse_session_as(world, &caller, &route).await;
 }
 
+/// Creates a second MCP surface on `route` over the scenario's MCP proxy, with
+/// its caller authentication. The route is registered before the gateway
+/// starts, since it serves only the routes it started with.
+#[given(expr = "MCP surface {string} also exists for route {string} over the same MCP proxy")]
+async fn second_mcp_surface_over_the_same_mcp_proxy(
+    world: &mut SurfaceWorld,
+    surface_name: String,
+    route: String,
+) {
+    let proxy_id = world
+        .surface_config
+        .mcp_proxy_target
+        .as_ref()
+        .expect("an MCP surface over an MCP proxy exists")
+        .proxy_id
+        .clone();
+    world
+        .surface_config
+        .registered_routes
+        .push(route.clone());
+    world
+        .actors
+        .register_surface_with_target(&surface_name, "mcp", Some(&route), None);
+    let mut payload = crate::steps::when::build_primary_target_surface_payload(world, &route).await;
+    payload["name"] = serde_json::json!(surface_name);
+    payload["target"]["endpoint"] = serde_json::json!(format!("proxy://{proxy_id}"));
+    let access_point = payload["access_point"]
+        .as_object_mut()
+        .expect("surface payload must have an access_point object");
+    access_point.remove("public");
+    crate::steps::when::insert_caller_authentication(world, access_point);
+    crate::steps::when::create_surface(world, payload).await;
+    let response = world
+        .admin_response
+        .as_ref()
+        .expect("admin_response must be set after surface setup");
+    assert_eq!(
+        response.status, 201,
+        "surface setup should create surface {surface_name:?}, got status {} body {}",
+        response.status, response.body
+    );
+    remember_named_surface_under_test_id(world, &surface_name);
+}
+
+#[given("a caller whose token names no principal has opened a Legacy SSE session")]
+async fn caller_naming_no_principal_has_opened_a_legacy_sse_session(world: &mut SurfaceWorld) {
+    let route = world
+        .surface_config
+        .route
+        .clone();
+    crate::steps::when::open_legacy_sse_session_naming_no_principal(world, &route).await;
+}
+
 #[given(expr = "the surface has a surface variant {string} that keeps every base setting")]
 fn surface_has_inheriting_variant(
     world: &mut SurfaceWorld,

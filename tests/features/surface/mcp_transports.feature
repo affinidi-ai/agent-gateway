@@ -26,6 +26,7 @@ Feature: MCP transport contracts
     When caller "alice" sends an MCP tool call on that Legacy SSE session
     Then the response status is 202
     And the Legacy SSE session received the answer
+    And REST API "bravo" received exactly 1 requests
 
   Scenario: A Legacy SSE session refuses a message from another caller
     Given REST API "bravo" exposes a Weather OpenAPI
@@ -33,6 +34,47 @@ Feature: MCP transport contracts
     And the surface requires "JWT Bearer" source authentication
     And caller "alice" has opened a Legacy SSE session
     When caller "mallory" sends an MCP tool call on that Legacy SSE session
+    Then the response status is 404
+    And the Legacy SSE session received no message
+    And REST API "bravo" was not called
+
+  Scenario: A message from another caller on a Legacy SSE session is audited as a refusal
+    Given REST API "bravo" exposes a Weather OpenAPI
+    And MCP surface "alpha" exists for route "/example" targeting an MCP proxy endpoint backed by REST API "bravo"
+    And the surface requires "JWT Bearer" source authentication
+    And the VP Audit Log keeps every audit event
+    And caller "alice" has opened a Legacy SSE session
+    When caller "mallory" sends an MCP tool call on that Legacy SSE session
+    Then the VP Audit Log records a request refusal for "a message on another caller's Legacy SSE session"
+
+  Scenario: A Legacy SSE session refuses a message through another surface
+    Given REST API "bravo" exposes a Weather OpenAPI
+    And MCP surface "alpha" exists for route "/example" targeting an MCP proxy endpoint backed by REST API "bravo"
+    And the surface requires "JWT Bearer" source authentication
+    And the surface accepts JWT audience "https://gateway.example/mcp"
+    And MCP surface "gamma" also exists for route "/other" over the same MCP proxy
+    And caller "alice" has opened a Legacy SSE session on route "/example"
+    When caller "alice" sends an MCP tool call on that Legacy SSE session through route "/other"
+    Then the response status is 404
+    And the Legacy SSE session received no message
+    And REST API "bravo" was not called
+
+  Scenario: A Legacy SSE session opened with a token that names no principal answers that token
+    Given REST API "bravo" exposes a Weather OpenAPI
+    And MCP surface "alpha" exists for route "/example" targeting an MCP proxy endpoint backed by REST API "bravo"
+    And the surface requires "JWT Bearer" source authentication
+    And a caller whose token names no principal has opened a Legacy SSE session
+    When that caller sends an MCP tool call on that Legacy SSE session with the token it opened it with
+    Then the response status is 202
+    And the Legacy SSE session received the answer
+    And REST API "bravo" received exactly 1 requests
+
+  Scenario: A Legacy SSE session opened with a token that names no principal refuses a refreshed token
+    Given REST API "bravo" exposes a Weather OpenAPI
+    And MCP surface "alpha" exists for route "/example" targeting an MCP proxy endpoint backed by REST API "bravo"
+    And the surface requires "JWT Bearer" source authentication
+    And a caller whose token names no principal has opened a Legacy SSE session
+    When that caller sends an MCP tool call on that Legacy SSE session with a refreshed token
     Then the response status is 404
     And the Legacy SSE session received no message
     And REST API "bravo" was not called
@@ -47,6 +89,7 @@ Feature: MCP transport contracts
     Then the Legacy SSE session names a message URL under route "/example$beta"
     And the response status is 202
     And the Legacy SSE session received the answer
+    And REST API "bravo" received exactly 1 requests
 
   Scenario: A Legacy SSE session opened on a surface variant refuses a message through the base route
     Given REST API "bravo" exposes a Weather OpenAPI

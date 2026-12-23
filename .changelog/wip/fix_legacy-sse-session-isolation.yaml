@@ -1,6 +1,14 @@
 branch: fix/legacy-sse-session-isolation
 changes:
-  added: []
+  added:
+    - timestamp: '2026-12-23T13:00:00Z'
+      title: Log and audit a Legacy SSE message sent on another caller's session
+      description: >-
+        A Legacy SSE message POST for a session another caller, surface, surface variant or MCP
+        proxy opened is still answered `404` as an unknown session is, but the gateway now logs
+        it as a warning with the start of the session id, and on a surface records a
+        `request_rejected` with reason `legacy_sse_session_not_owned`, so operators can tell it
+        from an expired session. A session that does not exist or has ended is neither logged nor recorded.
   changed: []
   fixed:
     - timestamp: '2026-12-22T12:00:00Z'
@@ -10,6 +18,14 @@ changes:
         URL without the proxy's route prefix (`/owned/mcp/messages/...` for a proxy served at
         `/mcp/owned`), so a client that posted to it got `404` and could not use its session. It
         now names the path the proxy is served at.
+    - timestamp: '2026-12-23T12:00:00Z'
+      title: Answer a Legacy SSE call on an MCP proxy surface whose answer can't be forwarded
+      description: >-
+        A Legacy SSE message POST on a `proxy://` surface whose answer was empty, a failure that
+        is not JSON-RPC, or over 10 MiB was answered `202` and nothing reached the stream, so the
+        client waited for an answer that never came. Such an answer now reaches the stream as a
+        JSON-RPC error with the request's `id`, as on a `fabric://` surface, where an answer over
+        10 MiB now says it was too large to forward.
   removed: []
   security:
     - timestamp: '2026-12-21T12:00:00Z'
@@ -37,7 +53,8 @@ changes:
         proxy that knew the session id, and its answer went to that session's stream. A session
         now belongs to the surface or MCP proxy it was opened on. A POST through another surface
         or proxy is answered `404` as an unknown session is, in either MCP revision, and nothing
-        reaches the Target or the stream.
+        reaches the Target or the stream. A surface whose Target is an MCP server still passes
+        that server's own session messages on, but answers `404` to an id the gateway holds.
     - timestamp: '2026-12-21T12:00:00Z'
       title: Accept Legacy SSE messages only from the caller that opened the session
       description: >-
@@ -45,9 +62,10 @@ changes:
         authenticated caller now takes messages only from that caller, and is answered `404` to
         any other, so a client must post with the identity it opened its stream with. Callers
         whose JWT names no principal are told apart by their verified claims instead of sharing
-        one owner. A session opened without a caller takes messages from any caller of its
-        surface variant or proxy. Another caller sending the session's id as `Mcp-Session-Id` has
-        it treated as unknown, even when it was also registered for a Streamable HTTP stream.
+        one owner, so after a token refresh such a client must open a new stream. A session opened
+        without a caller takes messages from any caller of its surface variant or proxy. Another
+        caller sending the session's id as `Mcp-Session-Id` on a `POST` has it treated as unknown,
+        even when it was also registered for a Streamable HTTP stream.
     - timestamp: '2026-12-21T12:00:00Z'
       title: Bind a Legacy SSE session opened on a surface variant to that variant
       description: >-
@@ -55,7 +73,9 @@ changes:
         route in its `endpoint` event, so its messages ran under the base variant. The event now
         names the variant's route, and a POST through the base route or another variant is
         answered `404`. A client that built its message URL from the bare route must use the
-        URL the `endpoint` event names.
+        URL the `endpoint` event names. A session opened on the base route belongs to the default
+        variant serving it then, so once the surface's default changes its messages are answered
+        `404` and the client must open a new stream.
     - timestamp: '2026-12-21T12:00:00Z'
       title: Answer 410 when a Legacy SSE answer cannot reach the session's stream
       description: >-
