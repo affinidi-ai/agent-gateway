@@ -510,6 +510,11 @@ token can list, matching a PAT's resource pattern against `TENANT:{tenant}:surfa
 surface, so a group never includes another tenant's or an out-of-scope surface, and an id no
 listed surface produces returns `404`.
 
+A surface save never changes its tenant, whoever sends it. `PATCH /v1/surfaces/{id}` answers `400`
+when its body carries a `tenant_id` (`null` included) other than the stored one, and saves nothing;
+`PUT /v1/surfaces/{id}` keeps the stored tenant whatever the body says. Use the ownership route
+below to move a surface.
+
 Ownership changes are administrator-only: `GET
 /v1/tenant-ownership/{kind}/{id}/impact` reports incoming/outgoing references and
 `PUT /v1/tenant-ownership/{kind}/{id}` changes `tenant_id`, returning `409` if any
