@@ -406,6 +406,19 @@ async fn personal_access_token_patches_surface_tenant_and_description(
     patch_surface_with_token(world, json!({"tenant_id": tenant, "description": description})).await;
 }
 
+#[when(expr = "operator {string} patches the surface with tenant {string}")]
+async fn operator_patches_surface_tenant(
+    world: &mut SurfaceWorld,
+    operator: String,
+    tenant: String,
+) {
+    let response = operator_client(world, &operator, "/v1/surfaces")
+        .patch_surface_recorded(SURFACE_ID, &json!({"tenant_id": tenant}))
+        .await
+        .unwrap_or_else(|error| panic!("patching the surface as operator '{operator}': {error}"));
+    world.admin_response = Some(response);
+}
+
 /// The personal access token reads the surface and saves the whole record back
 /// with another tenant and description.
 #[when(expr = "the personal access token saves the surface with tenant {string} and the description {string}")]

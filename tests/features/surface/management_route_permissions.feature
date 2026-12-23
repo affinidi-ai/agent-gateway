@@ -11,7 +11,8 @@ Feature: Management route permissions
   route only when one of its scopes covers it, including a route a signed-in operator reaches
   without any permission: reading the gateway settings needs settings.view. Whatever its scopes,
   such a token reads its own token info and never reads the operator profile. A tenant's token
-  edits its own surfaces but never changes which tenant owns them.
+  edits its own surfaces but never changes which tenant owns them, and an administrator changes
+  that only through the ownership route.
 
   Scenario: An administrator downloads the server logs
     Given a log file "agent-gateway.log"
@@ -301,6 +302,14 @@ Feature: Management route permissions
     Then the admin API response status is 400
     And the admin API error response mentions "/v1/tenant-ownership/surfaces/"
     And the stored surface belongs to tenant "tenant-a"
+
+  Scenario: An administrator cannot patch an appliance-wide surface into a tenant
+    Given an A2A surface targeting managed agent "bravo"
+    And operator "ada" has the "administrator" role
+    When operator "ada" patches the surface with tenant "tenant-a"
+    Then the admin API response status is 400
+    And the admin API error response mentions "/v1/tenant-ownership/surfaces/"
+    And the stored surface belongs to no tenant
 
   Scenario: A tenant token patches its surface naming the tenant it already has
     Given an A2A surface targeting managed agent "bravo"
