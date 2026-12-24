@@ -65,14 +65,17 @@ code path; ML-DSA-87 signatures (below) are made in the gateway process too.
   ML-DSA-87 key) and Ed25519 gateways send and log in unsigned. Key agreement is set separately
   by `did.key_agreement_algorithm`. A peer gateway before this release cannot verify these
   messages, and the mediator must be 0.62.0 or later to admit an ML-DSA-87 connection point;
-  messages from peers that do not sign are still accepted.
+  messages from peers that publish no ML-DSA-87 key are still accepted.
   Signing grows an envelope: the signed message is base64url-encoded inside the encrypted one, so
   a 48 KiB Fabric stream frame goes from 66,823 to 97,522 (99,726 with the hybrid ML-KEM envelope) bytes
   (see [`MCP_METADATA.md`](MCP_METADATA.md#framed-fabric-limits)).
-  Accepted risk: receivers do not require or use the inner signature, since authcrypt already
-  authenticates the sender, so ML-DSA-87 adds non-repudiation only and sender authentication
-  stays the key agreement. Any future use of the signers a receiver reads must check that the
-  signer is the message's `from`.
+  Authcrypt authenticates the sender with classical keys only. So on a connection point, a sender
+  whose DID document lists an ML-DSA-87 Multikey under `authentication` must sign each request and
+  reply with that key and address it (`to`) to the connection point, and a reply must come from the
+  gateway that was asked; the messaging library checks that the signer is the message's `from`. A
+  message that fails is logged and, with `did.require_didcomm_signature`, dropped, as is one whose
+  sender's DID document does not resolve. Senders without such a key are accepted unsigned. The
+  connection point's mediator and trust registry connections are not checked.
 - Not covered: DIDComm, signing and key agreement alike (the messaging library signs with the
   connection point's own keys, which the gateway holds even when Gateway signing is a trust
   agent), the HMAC transit token, third-party client assertion keys, x402 chain keys, and the
