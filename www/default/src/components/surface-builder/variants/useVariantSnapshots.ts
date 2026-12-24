@@ -203,6 +203,57 @@ export function syncAccessPointIdentifiers(
   return out;
 }
 
+const BASE_ONLY_NODE_TYPE = 'gateway-tokens';
+
+/** `variant`'s canvas holding the base canvas's Gateway Tokens node, or none when base has none. */
+function withBaseAuthorizationNode(variant: unknown, base: unknown): unknown[] | undefined {
+  const nodes = canvasNodesOf(variant) as any[] | undefined;
+  const baseNodes = (canvasNodesOf(base) ?? []) as any[];
+  if (!nodes) return undefined;
+  const own = nodes.find(n => n?.type === BASE_ONLY_NODE_TYPE);
+  const fromBase = baseNodes.find(n => n?.type === BASE_ONLY_NODE_TYPE);
+  if (!own && !fromBase) return nodes;
+  if (!fromBase) {
+    return nodes
+      .filter(n => n !== own)
+      .map(n => (n?.parentId === own.id ? { ...n, parentId: own.parentId } : n));
+  }
+  if (own) return nodes.map(n => (n === own ? fromBase : n));
+  const children = new Set(baseNodes.filter(n => n?.parentId === fromBase.id).map(n => n.id));
+  return [
+    ...nodes.map(n =>
+      children.has(n?.id) && n.parentId === fromBase.parentId ? { ...n, parentId: fromBase.id } : n
+    ),
+    fromBase,
+  ];
+}
+
+/**
+ * The resource authorization protects the whole surface and only the base view
+ * edits it, so every variant snapshot takes base's setting and canvas node.
+ */
+export function syncResourceAuthorization(snapshots: Record<string, any>): Record<string, any> {
+  const base = snapshots[BASE_VARIANT_ID];
+  if (!base) return snapshots;
+  const authorization = base.mcp_http?.authorization;
+  const out: Record<string, any> = {};
+  for (const [id, snap] of Object.entries(snapshots)) {
+    out[id] = snap;
+    if (id === BASE_VARIANT_ID || !snap) continue;
+    let next = snap;
+    if (JSON.stringify(snap.mcp_http?.authorization) !== JSON.stringify(authorization)) {
+      const { authorization: _own, ...http } = snap.mcp_http ?? {};
+      next = { ...next, mcp_http: authorization ? { ...http, authorization } : http };
+    }
+    const nodes = withBaseAuthorizationNode(snap, base);
+    if (nodes && JSON.stringify(nodes) !== JSON.stringify(canvasNodesOf(snap))) {
+      next = { ...next, canvas: { ...next.canvas, nodes } };
+    }
+    out[id] = next;
+  }
+  return out;
+}
+
 const LISTEN_PATH_CANVAS_FIELDS = ['listen_path', 'route_prefix', 'route_suffix'] as const;
 
 /** `value` as a plain object whose fields may be read, or `undefined`. */
@@ -587,7 +638,9 @@ export function useVariantSnapshots(): UseVariantSnapshotsResult {
       // prefix/suffix, would render the stale Custom Path / Channel
       // Prefix on load. Re-sync every snapshot from the base snapshot's
       // identifiers so the loaded canvas matches base from the start.
-      const synced = syncAccessPointIdentifiers(snapshots, snapshots[BASE_VARIANT_ID]);
+      const synced = syncResourceAuthorization(
+        syncAccessPointIdentifiers(snapshots, snapshots[BASE_VARIANT_ID])
+      );
       snapshotsRef.current = synced;
       setVariants(meta);
       setDefaultVariantId(namedDefault);
@@ -622,7 +675,9 @@ export function useVariantSnapshots(): UseVariantSnapshotsResult {
       // canvas's identifier fields into every snapshot so the variant we
       // switch to (and base) reflect the change instead of showing a
       // stale URL.
-      snapshotsRef.current = syncAccessPointIdentifiers(stored, currentPayload);
+      snapshotsRef.current = syncResourceAuthorization(
+        syncAccessPointIdentifiers(stored, currentPayload)
+      );
       setActiveVariantId(newId);
       // A variant the user just added has no snapshot yet. Show the
       // BASE snapshot for it, never `currentPayload` — that would be
@@ -722,7 +777,9 @@ export function useVariantSnapshots(): UseVariantSnapshotsResult {
       // overrides strip identifiers, so base is the only place the URL
       // survives. Mirror the active payload's identifiers across every
       // snapshot (base included) before projecting.
-      const snapshots = syncAccessPointIdentifiers(spliced, activePayload);
+      const snapshots = syncResourceAuthorization(
+        syncAccessPointIdentifiers(spliced, activePayload)
+      );
       // Base payload for the wire surface = the always-present base
       // snapshot. The named default variant (if any) is resolved on
       // top of this base by the backend at request time. Falls back

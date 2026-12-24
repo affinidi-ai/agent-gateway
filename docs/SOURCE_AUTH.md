@@ -202,7 +202,8 @@ Creating or saving a surface, and each of its enabled variants as resolved, refu
 - a `from_jwt_claim` identity on the protected or external slot unless `jwt_bearer` is the only
   method; a Transit Point's own `from_jwt_claim` is held to that Transit Point's `source_auth`
   instead (see [Transit Point identity from its caller](#transit-point-identity-from-its-caller));
-- an inbound `from_jwt_claim` identity with no `jwt_bearer` method, and an inbound
+- an inbound `from_jwt_claim` identity with neither a `jwt_bearer` method nor
+  `mcp_http.authorization`, and an inbound
   `from_api_key` identity with no `api_key` or `api_key_provider` method;
 - on an Access Point that publishes protected resource metadata, a JWT bearer method other
   than the primary: the discovery audience and challenge belong to the primary method.
@@ -253,7 +254,7 @@ these callers apart by
 request body sets the caller there.
 
 A stored surface whose inbound `from_jwt_claim` or `from_api_key` identity has no method of its
-kind, which a save refuses, refuses its verified callers as earlier releases did (`500`) rather
+kind (nor, for `from_jwt_claim`, `mcp_http.authorization`), which a save refuses, refuses its verified callers as earlier releases did (`500`) rather
 than serving them without an identity. Earlier releases made one exception, a request whose body
 carried an identity presentation or `x-identity` fields, which they served under that identity;
 it is refused too now. A caller whose credential failed is handled as before:
@@ -293,8 +294,8 @@ certificates), so it can be rebuilt. An active node's load persists the correcti
 storage ([`fall_back_to_first_source_auth_methods`](../src/surfaces/store.rs)); a standby
 node, a storage event and a DynamoDB-sourced surface are corrected in memory only. A stored
 `from_jwt_claim` identity on the protected or external slot without `jwt_bearer` as its only
-method, and an inbound `from_jwt_claim` or `from_api_key` identity with no method of its kind to
-read, are logged as a warning at startup, which says their verified callers are refused until the
+method, and an inbound `from_jwt_claim` or `from_api_key` identity with no method of its kind (nor,
+for `from_jwt_claim`, `mcp_http.authorization`) to read, are logged as a warning at startup, which says their verified callers are refused until the
 surface is fixed, and refused on the next save, and so is a Transit Point `from_jwt_claim` whose
 `source_auth` is not `jwt_bearer`.
 

@@ -8,6 +8,7 @@ import {
   propagateBaseListenPaths,
   syncAccessPointIdentifiers,
   useVariantSnapshots,
+  syncResourceAuthorization,
 } from '../useVariantSnapshots';
 
 const samplePayload = {
@@ -1108,5 +1109,52 @@ describe('propagateBaseListenPaths', () => {
       wire.variants[0].overrides.transit?.points?.[0]?.listen_path ??
       wire.basePayload.transit.points[0].listen_path;
     expect(variantPath).toBe('/outbound/example/new');
+  });
+});
+
+describe('syncResourceAuthorization', () => {
+  const authorization = { resource: 'https://gw.example/mcp/a', scopes: [] };
+  const protectedSnapshot = {
+    mcp_http: { authorization },
+    canvas: {
+      nodes: [
+        { id: 'access-point', type: 'access-point' },
+        { id: 'gt', type: 'gateway-tokens', parentId: 'access-point' },
+        { id: 'rl', type: 'rate-limit', parentId: 'gt' },
+      ],
+    },
+  };
+  const openSnapshot = {
+    mcp_http: {},
+    canvas: {
+      nodes: [
+        { id: 'access-point', type: 'access-point' },
+        { id: 'rl', type: 'rate-limit', parentId: 'access-point' },
+      ],
+    },
+  };
+
+  it('gives a variant the Gateway Tokens added on base', () => {
+    const synced = syncResourceAuthorization({
+      [BASE_VARIANT_ID]: protectedSnapshot,
+      v1: openSnapshot,
+    });
+    expect(synced.v1.mcp_http.authorization).toEqual(authorization);
+    expect(synced.v1.canvas.nodes).toEqual(expect.arrayContaining(protectedSnapshot.canvas.nodes));
+    expect(synced.v1.canvas.nodes).toHaveLength(3);
+  });
+
+  it('removes from a variant the Gateway Tokens removed on base', () => {
+    const synced = syncResourceAuthorization({
+      [BASE_VARIANT_ID]: openSnapshot,
+      v1: protectedSnapshot,
+    });
+    expect(synced.v1.mcp_http).toEqual({});
+    expect(synced.v1.canvas.nodes).toEqual(openSnapshot.canvas.nodes);
+  });
+
+  it('leaves a variant that already matches base untouched', () => {
+    const snapshots = { [BASE_VARIANT_ID]: protectedSnapshot, v1: protectedSnapshot };
+    expect(syncResourceAuthorization(snapshots).v1).toBe(protectedSnapshot);
   });
 });

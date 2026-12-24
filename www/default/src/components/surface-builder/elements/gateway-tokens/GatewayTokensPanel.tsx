@@ -149,7 +149,7 @@ const GatewayTokensPanel: React.FC<ConfigPanelProps> = ({
   const tokenResource = alias && resource ? variantResource(resource, alias) : resource;
   const ownSources = useTokenSources(!meta?.tokenSources);
   const sources = meta?.tokenSources ?? ownSources;
-  const { mcpIssuer, stsClients, workloadIssuers } = sources;
+  const { mcpIssuer, mcpIssuerLoading, stsClients, workloadIssuers } = sources;
 
   useEffect(() => {
     if (resource || !suggested || locked) return;
@@ -224,18 +224,22 @@ const GatewayTokensPanel: React.FC<ConfigPanelProps> = ({
               mcpIssuer === undefined ? 'off' : typeof mcpIssuer === 'string' ? 'ready' : 'warning'
             }
             statusLabel={
-              mcpIssuer === undefined
-                ? 'Not known'
-                : typeof mcpIssuer === 'string'
-                  ? 'Ready'
-                  : 'Not set on this gateway'
+              mcpIssuerLoading
+                ? 'Loading'
+                : mcpIssuer === undefined
+                  ? 'Not known'
+                  : typeof mcpIssuer === 'string'
+                    ? 'Ready'
+                    : 'Not set on this gateway'
             }
             message={
-              mcpIssuer === undefined
-                ? "The gateway's settings could not be read"
-                : typeof mcpIssuer === 'string'
-                  ? mcpIssuer
-                  : 'Not set on this gateway: add sts.mcp_issuer to gateway.json and restart. Until then callers get 503.'
+              mcpIssuerLoading
+                ? "Reading the gateway's settings"
+                : mcpIssuer === undefined
+                  ? "The gateway's settings could not be read"
+                  : typeof mcpIssuer === 'string'
+                    ? mcpIssuer
+                    : 'Not set on this gateway: add sts.mcp_issuer to gateway.json and restart. Until then callers get 503.'
             }
           />
           <SourceRow

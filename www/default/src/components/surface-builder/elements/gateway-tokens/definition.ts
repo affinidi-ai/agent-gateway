@@ -88,6 +88,8 @@ export const gatewayTokensDefinition: NodeDefinition = {
     },
   ],
   ConfigPanel: GatewayTokensPanel,
+  baseViewOnly:
+    'Gateway Tokens apply to the whole surface: switch to the base view to add or remove them',
   payloadPath: 'mcp_http.authorization',
   defaultConfig: () => ({ resource: '', scopes: [] }),
   summary: c => readGatewayTokens(c).resource || null,

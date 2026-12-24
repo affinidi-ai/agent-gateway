@@ -33,6 +33,8 @@ const EditWorkloadIssuerPage: React.FC = () => {
   const [loading, setLoading] = useState(!isNew);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [loadAttempt, setLoadAttempt] = useState(0);
   const [options, setOptions] = useState<ResourceOption[]>([]);
   const [optionsUnavailable, setOptionsUnavailable] = useState(false);
   const jwksUriCheck = useJwksUriCheck();
@@ -53,8 +55,10 @@ const EditWorkloadIssuerPage: React.FC = () => {
         const issuer = await response.json();
         if (!cancelled) setForm(formFromIssuer(issuer));
       } catch (e: unknown) {
-        if (!cancelled)
+        if (!cancelled) {
+          setLoadFailed(true);
           setError(e instanceof Error ? e.message : 'Failed to load the workload issuer');
+        }
       } finally {
         if (!cancelled) setLoading(false);
       }
@@ -62,7 +66,14 @@ const EditWorkloadIssuerPage: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [id, isNew]);
+  }, [id, isNew, loadAttempt]);
+
+  const retryLoad = () => {
+    setLoadFailed(false);
+    setError(null);
+    setLoading(true);
+    setLoadAttempt(attempt => attempt + 1);
+  };
 
   useEffect(() => {
     if (!canListSurfaces) return;
@@ -120,6 +131,27 @@ const EditWorkloadIssuerPage: React.FC = () => {
     return (
       <div className="container-fluid text-center py-5">
         <div className="spinner-border text-primary" role="status" />
+      </div>
+    );
+  }
+
+  if (loadFailed) {
+    return (
+      <div className="container-fluid" data-testid="page-workload-issuer-editor">
+        <div className="alert alert-danger" role="alert" data-testid="workload-issuer-editor-error">
+          <i className="fas fa-exclamation-triangle me-2"></i>
+          {error}
+        </div>
+        <button type="button" className="btn btn-primary btn-sm me-2" onClick={retryLoad}>
+          Retry
+        </button>
+        <button
+          type="button"
+          className="btn btn-secondary btn-sm"
+          onClick={() => navigate(LIST_PATH)}
+        >
+          Back to workload issuers
+        </button>
       </div>
     );
   }

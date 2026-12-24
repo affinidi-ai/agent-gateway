@@ -13,6 +13,7 @@ const WORKLOAD_GRANT_TYP: &str = "oauth-wag+jwt";
 const WORKLOAD_GRANT_PROFILE: &str = "urn:ietf:params:oauth:grant-profile:wag";
 const MCP_TOKEN_ENDPOINT: &str = "/api/oauth2/mcp/token";
 const MCP_ISSUER_METADATA: &str = "/.well-known/oauth-authorization-server/api/oauth2/mcp";
+const WORKLOAD_ISSUERS: &str = "/v1/sts/workload-issuers";
 const GRANTS_FLAG: &str = "workload_authorization_grants";
 
 /// Turns the grants feature flag on or off: at once on a running gateway, or as soon as the
@@ -59,11 +60,35 @@ async fn register_workload_issuer(
     scopes: &[&str],
     accept_untyped_grants: bool,
 ) {
+    let body = workload_issuer_body(world, platform, required_claim, scopes, accept_untyped_grants);
+    let response = send_as_administrator(world, reqwest::Method::POST, WORKLOAD_ISSUERS, Some(&body)).await;
+    assert_eq!(response.status, 201, "workload issuer registration: {}", response.body);
+}
+
+async fn send_as_administrator(
+    world: &mut SurfaceWorld,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<&Value>,
+) -> RecordedResponse {
     crate::steps::when::ensure_admin_session(world).await;
     let admin = world
         .admin_client
         .clone()
         .expect("admin client must exist");
+    admin
+        .send_recorded_json(method, path, body)
+        .await
+        .unwrap_or_else(|error| panic!("{path}: {error}"))
+}
+
+fn workload_issuer_body(
+    world: &SurfaceWorld,
+    platform: &str,
+    required_claim: Option<(&str, &str)>,
+    scopes: &[&str],
+    accept_untyped_grants: bool,
+) -> Value {
     let mut body = json!({
         "name": format!("BDD platform {platform}"),
         "issuer": platform_issuer(platform),
@@ -75,11 +100,7 @@ async fn register_workload_issuer(
     if let Some((name, value)) = required_claim {
         body["required_claim"] = json!({ "name": name, "value": value });
     }
-    let response = admin
-        .send_recorded_json(reqwest::Method::POST, "/v1/sts/workload-issuers", Some(&body))
-        .await
-        .unwrap_or_else(|error| panic!("register workload issuer: {error}"));
-    assert_eq!(response.status, 201, "workload issuer registration: {}", response.body);
+    body
 }
 
 fn hold_grant(
@@ -114,6 +135,7 @@ async fn present_grant(
     agent: &str,
     resource: &str,
     client_credentials: bool,
+    scope: Option<&str>,
 ) -> RecordedResponse {
     // Opens the admin session too, which applies feature flags chosen before the gateway started.
     crate::steps::when::ensure_admin_session(world).await;
@@ -127,11 +149,14 @@ async fn present_grant(
         .get(agent)
         .cloned()
         .expect("the agent must hold a workload authorization grant");
-    let form = vec![
+    let mut form = vec![
         ("grant_type".to_string(), GRANT_JWT_BEARER.to_string()),
         ("assertion".to_string(), grant),
         ("resource".to_string(), resource.to_string()),
     ];
+    if let Some(scope) = scope {
+        form.push(("scope".to_string(), scope.to_string()));
+    }
     let response = crate::bdd_support::caller::post_form(
         &reqwest::Client::new(),
         &format!("http://127.0.0.1:{port}{MCP_TOKEN_ENDPOINT}"),
@@ -242,7 +267,7 @@ async fn agent_has_presented_grant(
     agent: String,
 ) {
     let resource = access_point_resource(world);
-    let response = present_grant(world, &agent, &resource, false).await;
+    let response = present_grant(world, &agent, &resource, false, None).await;
     assert_eq!(response.status, 200, "the first presentation of the grant: {}", response.body);
 }
 
@@ -252,7 +277,7 @@ async fn agent_presents_grant(
     agent: String,
 ) {
     let resource = access_point_resource(world);
-    world.caller_response = Some(present_grant(world, &agent, &resource, false).await);
+    world.caller_response = Some(present_grant(world, &agent, &resource, false, None).await);
 }
 
 #[when(expr = "agent {string} presents its workload authorization grant for resource {string}")]
@@ -261,7 +286,7 @@ async fn agent_presents_grant_for_resource(
     agent: String,
     resource: String,
 ) {
-    world.caller_response = Some(present_grant(world, &agent, &resource, false).await);
+    world.caller_response = Some(present_grant(world, &agent, &resource, false, None).await);
 }
 
 #[when(expr = "agent {string} presents its workload authorization grant and authenticates with a secret")]
@@ -270,7 +295,7 @@ async fn agent_presents_grant_with_client_credentials(
     agent: String,
 ) {
     let resource = access_point_resource(world);
-    world.caller_response = Some(present_grant(world, &agent, &resource, true).await);
+    world.caller_response = Some(present_grant(world, &agent, &resource, true, None).await);
 }
 
 #[when(expr = "agent {string} asks the MCP Access Point for available tools with the token it was issued")]
@@ -477,5 +502,109 @@ fn mcp_server_received_a_vp_for_the_agents_token_subject(
         &crate::steps::then::get_mcp_binding_extension(request, &context),
         &context,
         &[("credential_type", "jwt_claim"), ("claim", "sub"), ("value", &subject)],
+    );
+}
+
+#[given(
+    expr = "the operator registers workload issuer {string} for the MCP Access Point with a token lifetime of {int} seconds"
+)]
+async fn operator_registers_workload_issuer_with_a_lifetime_cap(
+    world: &mut SurfaceWorld,
+    platform: String,
+    seconds: u64,
+) {
+    let mut body = workload_issuer_body(world, &platform, None, &["read"], false);
+    body["max_ttl_secs"] = json!(seconds);
+    let response = send_as_administrator(world, reqwest::Method::POST, WORKLOAD_ISSUERS, Some(&body)).await;
+    assert_eq!(response.status, 201, "workload issuer registration: {}", response.body);
+}
+
+#[when(expr = "the operator registers a second workload issuer for the grants of {string}")]
+async fn operator_registers_an_overlapping_workload_issuer(
+    world: &mut SurfaceWorld,
+    platform: String,
+) {
+    let mut body = workload_issuer_body(world, &platform, None, &["read"], false);
+    body["name"] = json!("BDD second registration");
+    let response = send_as_administrator(world, reqwest::Method::POST, WORKLOAD_ISSUERS, Some(&body)).await;
+    world.admin_response = Some(response);
+}
+
+#[when(expr = "operator {string} registers workload issuer {string}")]
+async fn operator_with_a_role_registers_a_workload_issuer(
+    world: &mut SurfaceWorld,
+    operator: String,
+    platform: String,
+) {
+    let body = workload_issuer_body(world, &platform, None, &["read"], false);
+    let response = crate::steps::management_routes::send(
+        world,
+        crate::steps::management_routes::Caller::Operator(&operator),
+        reqwest::Method::POST,
+        WORKLOAD_ISSUERS,
+        Some(&body),
+    )
+    .await;
+    world.admin_response = Some(response);
+}
+
+#[given(expr = "the operator has deleted workload issuer {string}")]
+async fn operator_has_deleted_workload_issuer(
+    world: &mut SurfaceWorld,
+    platform: String,
+) {
+    let listed = send_as_administrator(world, reqwest::Method::GET, WORKLOAD_ISSUERS, None).await;
+    let issuer = platform_issuer(&platform);
+    let id = listed
+        .body
+        .as_array()
+        .and_then(|issuers| {
+            issuers
+                .iter()
+                .find(|registered| registered["issuer"] == json!(issuer))
+        })
+        .and_then(|registered| registered["id"].as_str())
+        .unwrap_or_else(|| panic!("workload issuer '{platform}' must be registered: {}", listed.body))
+        .to_string();
+    let deleted =
+        send_as_administrator(world, reqwest::Method::DELETE, &format!("{WORKLOAD_ISSUERS}/{id}"), None).await;
+    assert_eq!(deleted.status, 204, "deleting the workload issuer: {}", deleted.body);
+}
+
+#[when(expr = "agent {string} presents its workload authorization grant for scope {string}")]
+async fn agent_presents_grant_for_scope(
+    world: &mut SurfaceWorld,
+    agent: String,
+    scope: String,
+) {
+    let resource = access_point_resource(world);
+    world.caller_response = Some(present_grant(world, &agent, &resource, false, Some(&scope)).await);
+}
+
+#[then(expr = "the issued token lasts {int} seconds")]
+fn issued_token_lasts(
+    world: &mut SurfaceWorld,
+    seconds: u64,
+) {
+    let response = world
+        .caller_response
+        .as_ref()
+        .expect("a token was issued");
+    assert_eq!(response.body["expires_in"], json!(seconds), "{}", response.body);
+}
+
+#[then("the issued token names a workload subject, which no user has")]
+fn issued_token_names_a_workload_subject(world: &mut SurfaceWorld) {
+    let token = world
+        .caller_response
+        .as_ref()
+        .and_then(|response| response.body["access_token"].as_str())
+        .expect("a token was issued");
+    let claims = crate::steps::sts::token_claims(token);
+    assert!(
+        claims["sub"]
+            .as_str()
+            .is_some_and(|subject| subject.starts_with("urn:affinidi:mcp:workload:")),
+        "{claims}"
     );
 }

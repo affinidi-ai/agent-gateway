@@ -854,7 +854,10 @@ login. `App.tsx` renders it in place of `AuthenticatedApp`, so it has no sidebar
   URL** when the two differ, checks the resource and scopes with the same rules as discovery
   (`resourceProblem`, `scopeListProblem`, `resourceMissesRoute`) and edits the scopes in the
   shared `_shared/ValueListField.tsx`, the discovery section's list editor. The setting is
-  surface-wide: a variant view shows it read-only with the resource that variant accepts. The
+  surface-wide: a variant view shows it read-only with the resource that variant accepts, and
+  refuses adding or removing the element (the definition's `baseViewOnly` message, as a toast);
+  `syncResourceAuthorization` (`variants/useVariantSnapshots.ts`) gives every variant snapshot
+  base's setting and canvas node. The
   element writes only `mcp_http.authorization`, so on the edit page
   `withResourceAuthorizationSettled` (`gateway-tokens/settle.ts`) sends the surface's other stored
   `mcp_http` settings with it, and sends `authorization: null` when the element was removed,

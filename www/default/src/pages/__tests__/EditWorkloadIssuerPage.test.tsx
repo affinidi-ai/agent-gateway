@@ -195,3 +195,28 @@ describe('EditWorkloadIssuerPage', () => {
     );
   });
 });
+
+describe('a workload issuer that fails to load', () => {
+  it('offers a retry and no form to save', async () => {
+    mockGranted = new Set(['workload_issuers.edit']);
+    (apiClient.fetch as jest.Mock).mockReset();
+    (apiClient.fetch as jest.Mock)
+      .mockImplementationOnce(() => refused(500, 'the store is down'))
+      .mockImplementation(() => ok(storedIssuer));
+    renderPage('/workload-issuers/wi-1');
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Retry' }));
+
+    expect(await screen.findByDisplayValue('Claude Tag')).toBeInTheDocument();
+  });
+
+  it('does not show the form while it is failed', async () => {
+    mockGranted = new Set(['workload_issuers.edit']);
+    (apiClient.fetch as jest.Mock).mockReset();
+    (apiClient.fetch as jest.Mock).mockImplementation(() => refused(500, 'the store is down'));
+    renderPage('/workload-issuers/wi-1');
+
+    await screen.findByRole('button', { name: 'Retry' });
+    expect(screen.queryByTestId('workload-issuer-editor-name-input')).not.toBeInTheDocument();
+  });
+});

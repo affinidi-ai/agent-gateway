@@ -16,6 +16,7 @@ Feature: Workload Authorization Grants at the MCP issuer
     Then the response status is 200
     And the issued token is scoped to the MCP Access Point
     And the issued token grants only scope "read"
+    And the issued token names a workload subject, which no user has
 
   Scenario: The MCP Access Point accepts the token a workload authorization grant was exchanged for
     Given the operator registers workload issuer "platform" for the MCP Access Point with scope "read"
@@ -138,3 +139,55 @@ Feature: Workload Authorization Grants at the MCP issuer
     Given the surface derives the inbound identity from a JWT claim
     When the operator saves the surface with the description "WAG agents get a DID each"
     Then the admin API response status is 200
+
+  Scenario: A second registration that would accept the same grants is refused
+    Given the operator registers workload issuer "platform" for the MCP Access Point with scope "read"
+    When the operator registers a second workload issuer for the grants of "platform"
+    Then the admin API response status is 409
+
+  Scenario: An operator who is not an administrator cannot register a workload issuer
+    Given operator "vera" has the "user" role
+    When operator "vera" registers workload issuer "platform"
+    Then the admin API response status is 403
+
+  Scenario: Deleting a workload issuer refuses its agents' grants
+    Given the operator registers workload issuer "platform" for the MCP Access Point with scope "read"
+    And agent "triage" of workload issuer "platform" holds a workload authorization grant
+    And the operator has deleted workload issuer "platform"
+    When agent "triage" presents its workload authorization grant for the MCP Access Point
+    Then the response status is 400
+    And the response is an "invalid_grant" error
+    And no token is issued
+
+  Scenario: Deleting a workload issuer stops the MCP Access Point accepting a token already issued for it
+    Given the operator registers workload issuer "platform" for the MCP Access Point with scope "read"
+    And agent "triage" of workload issuer "platform" holds a workload authorization grant
+    And agent "triage" has presented its workload authorization grant for the MCP Access Point
+    And the operator has deleted workload issuer "platform"
+    When agent "triage" asks the MCP Access Point for available tools with the token it was issued
+    Then the response status is 401
+
+  Scenario: Gateway policy can refuse a workload authorization grant
+    Given the gateway has a Gateway-level policy that rejects every request with reason "agents not admitted"
+    And the operator registers workload issuer "platform" for the MCP Access Point with scope "read"
+    And agent "triage" of workload issuer "platform" holds a workload authorization grant
+    When agent "triage" presents its workload authorization grant for the MCP Access Point
+    Then the response status is 400
+    And the response is an "invalid_grant" error
+    And no token is issued
+
+  Scenario: A grant cannot be exchanged for a scope its issuer's agents are not allowed
+    Given the operator registers workload issuer "platform" for the MCP Access Point with scope "read"
+    And agent "triage" of workload issuer "platform" holds a workload authorization grant
+    When agent "triage" presents its workload authorization grant for scope "write"
+    Then the response status is 400
+    And the response is an "invalid_scope" error
+    And no token is issued
+
+  Scenario: A workload issuer's lifetime cap limits the token its agents get
+    Given the operator registers workload issuer "platform" for the MCP Access Point with a token lifetime of 60 seconds
+    And agent "triage" of workload issuer "platform" holds a workload authorization grant
+    When agent "triage" presents its workload authorization grant for the MCP Access Point
+    Then the response status is 200
+    And the issued token lasts 60 seconds
+

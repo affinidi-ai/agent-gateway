@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { apiClient } from '../../../../api';
 import { useOptionalPermissions } from '../../../../context/PermissionsContext';
 import { useWorkloadGrantsFlag } from '../../../../utils/featureFlags';
@@ -21,6 +21,8 @@ export type SourceLoad =
 export interface TokenSources {
   /** The gateway's MCP issuer, `null` when it has none, `undefined` until known. */
   mcpIssuer: string | null | undefined;
+  /** True while the gateway's settings are still being read. */
+  mcpIssuerLoading?: boolean;
   stsClients: SourceLoad;
   workloadIssuers: SourceLoad;
 }
@@ -78,6 +80,7 @@ export function useTokenSources(enabled = true): TokenSources {
   const canViewIssuers = !!permissions?.hasPermission('workload_issuers.view');
 
   const [mcpIssuer, setMcpIssuer] = useState<string | null | undefined>(undefined);
+  const [mcpIssuerLoading, setMcpIssuerLoading] = useState(true);
   const [stsClients, setStsClients] = useState<SourceLoad>({ state: 'loading' });
   const [workloadIssuers, setWorkloadIssuers] = useState<SourceLoad>({ state: 'loading' });
 
@@ -85,7 +88,9 @@ export function useTokenSources(enabled = true): TokenSources {
     if (!enabled) return undefined;
     let alive = true;
     void fetchRoutingConfig().then(routing => {
-      if (alive) setMcpIssuer(routing ? routing.mcp_issuer : undefined);
+      if (!alive) return;
+      setMcpIssuer(routing ? routing.mcp_issuer : undefined);
+      setMcpIssuerLoading(false);
     });
     return () => {
       alive = false;
@@ -122,5 +127,8 @@ export function useTokenSources(enabled = true): TokenSources {
     };
   }, [enabled, refresh]);
 
-  return { mcpIssuer, stsClients, workloadIssuers };
+  return useMemo(
+    () => ({ mcpIssuer, mcpIssuerLoading, stsClients, workloadIssuers }),
+    [mcpIssuer, mcpIssuerLoading, stsClients, workloadIssuers]
+  );
 }

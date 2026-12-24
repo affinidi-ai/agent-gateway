@@ -1430,7 +1430,7 @@ const SurfaceDetailPage: React.FC = () => {
       // A PUT that leaves out a stored discovery setting keeps it, so one the
       // operator removed is sent as null, removed only if the save succeeds.
       payload = withDroppedProtectedResourcesRemoved(surface, payload);
-      // The same for WAG Access, whose element writes only `mcp_http.authorization`.
+      // The same for Gateway Tokens, whose element writes only `mcp_http.authorization`.
       payload = withResourceAuthorizationSettled(surface, payload);
       payload = withCallerAccessSettled(payload);
       let headerWarnings: string[] = [];

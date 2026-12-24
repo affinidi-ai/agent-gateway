@@ -380,7 +380,8 @@ The checks run in this order:
    signed, so a replay costs no signature. That read only saves a signature: a store that cannot
    be read (a DynamoDB table without `dynamodb:GetItem`, for example) logs a warning and leaves
    the decision to the record below. The token is then signed, and only once it is the
-   grant recorded as redeemed under its `iss` and `jti` in the MCP replay store
+   grant recorded as redeemed under its `iss` and `jti`, with the workload issuer's required claim
+   when it has one, in the MCP replay store
    (`sts.mcp_replay`), in its own namespace (`workload-grant`, or the `StsWorkloadGrant` item
    type on DynamoDB), until 60 seconds after its `exp`. That record is atomic: of two
    redemptions at once, one gets the token and the other `invalid_grant`, its signed token
@@ -389,9 +390,14 @@ The checks run in this order:
    fails is `server_error`, and no token is returned.
 
 The issued `at+jwt` names the MCP issuer as `iss` and the resource as `aud`. Its `sub` is
-`urn:affinidi:mcp:subject:` and the SHA-256 of the JCS array `[iss, sub]`, or `[iss, sub, claim,
-value]` for a workload issuer with a required claim, so agents of two platforms sharing one
-issuer never share a subject. It carries the grant's own `iss` and `sub` in `workload`, and
+`urn:affinidi:mcp:workload:` and the SHA-256 of the JCS array `[tenant, iss, sub, claim]`, where
+`tenant` is the workload issuer's owning tenant and `claim` is `[name, value]` of its required
+claim, each `null` when it has none. No user subject has that prefix (a user's is
+`urn:affinidi:mcp:subject:`), so whoever registers a workload issuer cannot sign a grant that
+reaches a user's consents or delegated credentials, even for the issuer and `sub` of that user's
+identity provider. Agents of two tenants, or of two platforms sharing one issuer, never share a
+subject, and an issuer deleted and registered again by the same tenant names its agents as before.
+It carries the grant's own `iss` and `sub` in `workload`, and
 `workload_issuer_id` in place of `connection_id`: an MCP Access Point accepts the token only
 while that workload issuer exists and its tenant may reach the Access Point, as for an STS
 client's token (see [Tenant check of STS tokens](SOURCE_AUTH.md#tenant-check-of-sts-tokens)).
@@ -400,6 +406,11 @@ with `claim: "sub"` gives each agent a DID of its own from that subject (see
 [`from_jwt_claim`](SOURCE_AUTH.md#from_jwt_claim)). Its lifetime is the STS default (300 seconds), capped by the
 workload issuer's `max_ttl_secs` and the STS maximum, and is not cut to the grant's `exp`: a
 grant may live 45 seconds and its agent still needs a usable token. No refresh token is issued.
+
+Each refusal's `error_description` says who must act, except a gateway policy deny, which carries
+the policy's own reason; no `error_uri` is sent. The gateway logs
+each refusal at `info` (`sts_audit`) with the error and the grant's unverified `iss`, `sub` and
+`jti`, never the grant.
 
 A grant names no client, so the token endpoint throttle counts it by source alone, and only
 while `failed_attempts_only` is `false`. A refused grant is not a failed client authentication: a
