@@ -1527,6 +1527,30 @@ pub async fn managed_agent_response_contains_presentation_addressed_elsewhere(
 }
 
 /// The managed agent answers with a presentation of a credential it issued
+/// itself, carrying `count` blank nodes that cannot be told apart, added after
+/// it was signed. The surface in front of the agent must not have managed
+/// identity, which would replace it.
+#[given(
+    expr = "managed agent {string} response contains an identity presentation carrying {int} unsigned blank nodes that cannot be told apart"
+)]
+pub async fn managed_agent_response_contains_presentation_with_unsigned_blank_nodes(
+    world: &mut G2gWorld,
+    agent_name: String,
+    count: usize,
+) {
+    let signer =
+        crate::bdd_support::presentation_signer::PresentationSigner::publish(&["authentication", "assertionMethod"])
+            .await;
+    let mut presentation = signer
+        .present_own_credential()
+        .await;
+    presentation["https://vocab.example/nodes"] =
+        crate::bdd_support::presentation_signer::indistinguishable_blank_nodes(count);
+    let credential = identity_credential_of(&signer, &presentation);
+    set_managed_agent_credential_response(world, agent_name, signer, credential);
+}
+
+/// The managed agent answers with a presentation of a credential it issued
 /// itself whose proof names no receiver. The surface in front of the agent
 /// must not have managed identity, which would replace it.
 #[given(expr = "managed agent {string} response contains an identity presentation that names no receiver")]

@@ -50,6 +50,16 @@ impl SigningKey {
         &self,
         subject: &str,
     ) -> Value {
+        self.sign_credential_with_proof_expiry(subject, None)
+            .await
+    }
+
+    /// A [`Self::sign_credential`] whose proof expires at `proof_expires`, when given.
+    async fn sign_credential_with_proof_expiry(
+        &self,
+        subject: &str,
+        proof_expires: Option<chrono::DateTime<Utc>>,
+    ) -> Value {
         let now = Utc::now();
         let credential = json!({
             "@context": [CREDENTIALS_V2],
@@ -62,12 +72,45 @@ impl SigningKey {
         });
         let credential: vc::v2::SpecializedJsonCredential =
             serde_json::from_value(credential).expect("the credential is a v2 credential");
-        let (methods, signer, options) = self.signing_parts(ProofPurpose::Assertion);
+        let (methods, signer, mut options) = self.signing_parts(ProofPurpose::Assertion);
+        options.expires = proof_expires.map(|time| {
+            time.to_rfc3339()
+                .parse()
+                .expect("an RFC 3339 time")
+        });
         let signed = AnySuite::EdDsaRdfc2022
             .sign_with(SignatureEnvironment::default(), credential, &methods, signer, options, Default::default())
             .await
             .expect("sign the credential");
         serde_json::to_value(&signed).expect("serialize the signed credential")
+    }
+
+    /// `document` with an `eddsa-jcs-2022` proof for `purpose`, created now, expiring in five
+    /// minutes and naming `domain` as its audience when given, the way a trust agent signs.
+    async fn sign_in_jcs(
+        &self,
+        mut document: Value,
+        purpose: &str,
+        domain: Option<&str>,
+    ) -> Value {
+        use affinidi_data_integrity::crypto_suites::CryptoSuite;
+        use affinidi_data_integrity::{DataIntegrityProof, SignOptions};
+        let jwk = serde_json::to_value(&self.key).expect("serialize the signing key");
+        let secret = Secret::from_jwk_value(&self.verification_method(), &jwk).expect("a signing secret");
+        let now = std::time::SystemTime::now();
+        let mut options = SignOptions::new()
+            .with_cryptosuite(CryptoSuite::EddsaJcs2022)
+            .with_proof_purpose(purpose)
+            .with_created(now)
+            .with_expires(now + std::time::Duration::from_secs(300));
+        if let Some(domain) = domain {
+            options = options.with_domain(domain.to_string());
+        }
+        let proof = DataIntegrityProof::sign(&document, &secret, options)
+            .await
+            .expect("sign in eddsa-jcs-2022");
+        document["proof"] = serde_json::to_value(&proof).expect("serialize the proof");
+        document
     }
 
     async fn sign_presentation(
@@ -106,13 +149,29 @@ impl SigningKey {
         times: ProofTimes,
         domain: Option<&str>,
     ) -> Value {
-        let presentation = json!({
+        self.sign_presentation_carrying(suite, credentials, times, domain, None)
+            .await
+    }
+
+    /// A [`Self::sign_presentation_in`] that carries `property`, a name and its value, when given.
+    async fn sign_presentation_carrying(
+        &self,
+        suite: AnySuite,
+        credentials: Vec<Value>,
+        times: ProofTimes,
+        domain: Option<&str>,
+        property: Option<(&str, Value)>,
+    ) -> Value {
+        let mut presentation = json!({
             "@context": [CREDENTIALS_V2],
             "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
             "type": ["VerifiablePresentation"],
             "holder": self.did,
             "verifiableCredential": credentials,
         });
+        if let Some((name, value)) = property {
+            presentation[name] = value;
+        }
         let presentation: vc::v2::syntax::JsonPresentation =
             serde_json::from_value(presentation).expect("the presentation is a v2 presentation");
         let (methods, signer, mut options) = self.signing_parts(ProofPurpose::Authentication);
@@ -390,6 +449,104 @@ impl PresentationSigner {
             .await
     }
 
+    /// A [`Self::present_own_credential_addressed_to`] whose credential's proof expired a minute ago.
+    pub async fn present_own_credential_with_expired_proof_addressed_to(
+        &self,
+        domain: &str,
+    ) -> Value {
+        let credential = self
+            .signer
+            .sign_credential_with_proof_expiry(&self.signer.did, Some(Utc::now() - Duration::minutes(1)))
+            .await;
+        self.signer
+            .sign_presentation_for(vec![credential], ProofTimes::ExpiresIn(Duration::minutes(5)), Some(domain))
+            .await
+    }
+
+    /// A [`Self::present_own_credential_addressed_to`] carrying `count` credentials the caller
+    /// issued itself.
+    pub async fn present_own_credentials_addressed_to(
+        &self,
+        count: usize,
+        domain: &str,
+    ) -> Value {
+        let mut credentials = Vec::with_capacity(count);
+        for _ in 0..count {
+            credentials.push(
+                self.signer
+                    .sign_credential(&self.signer.did)
+                    .await,
+            );
+        }
+        self.signer
+            .sign_presentation_for(credentials, ProofTimes::ExpiresIn(Duration::minutes(5)), Some(domain))
+            .await
+    }
+
+    /// A presentation addressed to `domain` of a credential the caller issued itself whose subject
+    /// also carries `property`, a name and its value, with the credential and the presentation both
+    /// signed in `eddsa-jcs-2022`, as an agent whose keys a trust agent holds signs them.
+    pub async fn present_own_credential_in_jcs_whose_subject_carries_addressed_to(
+        &self,
+        domain: &str,
+        property: (&str, Value),
+    ) -> Value {
+        let now = Utc::now();
+        let mut subject = json!({ "id": self.signer.did });
+        subject[property.0] = property.1;
+        let credential = self
+            .signer
+            .sign_in_jcs(
+                json!({
+                    "@context": [CREDENTIALS_V2],
+                    "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+                    "type": ["VerifiableCredential"],
+                    "issuer": self.signer.did,
+                    "validFrom": (now - Duration::minutes(1)).to_rfc3339(),
+                    "validUntil": (now + Duration::days(1)).to_rfc3339(),
+                    "credentialSubject": subject,
+                }),
+                "assertionMethod",
+                None,
+            )
+            .await;
+        self.signer
+            .sign_in_jcs(
+                json!({
+                    "@context": [CREDENTIALS_V2],
+                    "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+                    "type": ["VerifiablePresentation"],
+                    "holder": self.signer.did,
+                    "verifiableCredential": [credential],
+                }),
+                "authentication",
+                Some(domain),
+            )
+            .await
+    }
+
+    /// A [`Self::present_own_credential_addressed_to`] that also carries `property`, a name and its
+    /// value, under the presentation's signature.
+    pub async fn present_own_credential_with_property_addressed_to(
+        &self,
+        domain: &str,
+        property: (&str, Value),
+    ) -> Value {
+        let credential = self
+            .signer
+            .sign_credential(&self.signer.did)
+            .await;
+        self.signer
+            .sign_presentation_carrying(
+                AnySuite::EdDsaRdfc2022,
+                vec![credential],
+                ProofTimes::ExpiresIn(Duration::minutes(5)),
+                Some(domain),
+                Some(property),
+            )
+            .await
+    }
+
     /// A [`Self::present_own_credential_addressed_to`] whose proof is in `eddsa-2022`, a format
     /// outside the list the gateway keys.
     pub async fn present_own_credential_in_eddsa_2022_addressed_to(
@@ -448,4 +605,46 @@ impl PresentationSigner {
             .sign_presentation_for(vec![credential], ProofTimes::ExpiresIn(Duration::minutes(5)), Some(receiver))
             .await
     }
+}
+
+/// `count` blank nodes, `_:b0` onwards, each linked to every other, so none can be told apart by
+/// the statements that mention it.
+pub fn indistinguishable_blank_nodes(count: usize) -> Value {
+    Value::Array(
+        (0..count)
+            .map(|i| {
+                json!({
+                    "@id": format!("_:b{i}"),
+                    "https://vocab.example/link": (0..count)
+                        .filter(|j| *j != i)
+                        .map(|j| json!({ "@id": format!("_:b{j}") }))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect(),
+    )
+}
+
+/// A statement of its own for each of the blank nodes `_:b0` to `_:b{count-1}`, which tells them
+/// apart.
+fn blank_node_tags(count: usize) -> Value {
+    Value::Array(
+        (0..count)
+            .map(|i| json!({ "@id": format!("_:b{i}"), "https://vocab.example/tag": i.to_string() }))
+            .collect(),
+    )
+}
+
+/// Adds `count` unsigned blank nodes that cannot be told apart to `presentation`, and a statement for
+/// each in its first proof that tells them apart there.
+pub fn add_blank_nodes_only_its_proof_tells_apart(
+    presentation: &mut Value,
+    count: usize,
+) {
+    presentation["https://vocab.example/nodes"] = indistinguishable_blank_nodes(count);
+    let proof = match &mut presentation["proof"] {
+        Value::Array(proofs) => &mut proofs[0],
+        proof => proof,
+    };
+    proof["https://vocab.example/tags"] = blank_node_tags(count);
 }

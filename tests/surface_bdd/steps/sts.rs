@@ -814,6 +814,28 @@ async fn exchange_presentation_naming_another_gateway(
     exchange_presentation(world, &agent, &presentation, &audience).await;
 }
 
+#[when(
+    expr = "agent {string} exchanges a presentation carrying {int} unsigned blank nodes that only its proof tells apart for a token scoped to audience {string}"
+)]
+async fn exchange_presentation_with_blank_nodes_told_apart_by_its_proof(
+    world: &mut SurfaceWorld,
+    agent: String,
+    count: usize,
+    audience: String,
+) {
+    let receiver = published_gateway_did(world).await;
+    let mut presentation = world
+        .presentation_signer
+        .as_ref()
+        .expect("the caller must have published its DID")
+        .present_own_credential_addressed_to(&receiver)
+        .await;
+    crate::bdd_support::presentation_signer::add_blank_nodes_only_its_proof_tells_apart(&mut presentation, count);
+    let sent = std::time::Instant::now();
+    exchange_presentation(world, &agent, &presentation, &audience).await;
+    world.presentation_answer_time = Some(sent.elapsed());
+}
+
 #[when(expr = "agent {string} exchanges the identity assertion for a token scoped to audience {string}")]
 async fn exchange_scoped(
     world: &mut SurfaceWorld,

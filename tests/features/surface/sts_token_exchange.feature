@@ -134,6 +134,15 @@ Feature: Security Token Service token exchange
     And the token endpoint says the presentation does not name this gateway
     And no token is issued
 
+  Scenario: A presentation with blank nodes that only its proof tells apart is refused at once
+    Given the operator has a managed connection for agent "alpha" allowing audience "/reports"
+    And the caller's DID document lists its key for assertions
+    When agent "alpha" exchanges a presentation carrying 8 unsigned blank nodes that only its proof tells apart for a token scoped to audience "/reports"
+    Then the response status is 400
+    And the response is an "invalid_grant" error
+    And no token is issued
+    And the gateway answered the presentation within 2 seconds
+
   Scenario: A presentation already exchanged for a token cannot be exchanged a second time
     Given the operator has a managed connection for agent "alpha" allowing audience "/reports"
     And the caller's DID document lists its key for assertions
