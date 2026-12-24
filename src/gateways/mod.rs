@@ -13,6 +13,7 @@ pub mod payment_logos;
 pub mod payment_manifest;
 pub mod peer_document;
 pub mod peer_envelope;
+pub mod peer_signature;
 pub mod pending_connections;
 pub mod role_scope;
 pub mod store;

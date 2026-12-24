@@ -60,6 +60,10 @@ pub struct DidcommPlan {
     pub key_agreement_algorithm: Option<&'static str>,
     /// `did.refuse_didcomm_downgrade`.
     pub refuse_downgrade: bool,
+    /// `did.signing_key_algorithm`, e.g. `mldsa87`; the harness default when `None`.
+    pub signing_key_algorithm: Option<&'static str>,
+    /// `did.require_didcomm_signature`.
+    pub require_signature: bool,
 }
 
 /// Apply `plan` to the `gateway.json` that [`write_fabric_gateway_config`] wrote. Its
@@ -75,6 +79,12 @@ pub fn write_didcomm_settings(
     }
     if plan.refuse_downgrade {
         gateway["did"]["refuse_didcomm_downgrade"] = serde_json::json!(true);
+    }
+    if let Some(algorithm) = plan.signing_key_algorithm {
+        gateway["did"]["signing_key_algorithm"] = serde_json::json!(algorithm);
+    }
+    if plan.require_signature {
+        gateway["did"]["require_didcomm_signature"] = serde_json::json!(true);
     }
     gateway["routes"]["connection-points"] =
         serde_json::json!({ "type": "connection_point", "prefix": "/connection-points" });

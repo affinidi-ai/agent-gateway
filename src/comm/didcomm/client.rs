@@ -358,7 +358,7 @@ impl DIDCommClient {
     /// The resolved DID document as JSON, or `None` when it cannot be
     /// resolved. Documents already used for packing come from the resolver
     /// cache.
-    async fn resolved_document(
+    pub(crate) async fn resolved_document(
         &self,
         did: &str,
     ) -> Option<serde_json::Value> {
@@ -370,7 +370,7 @@ impl DIDCommClient {
         {
             Ok(resolved) => serde_json::to_value(&resolved.doc).ok(),
             Err(e) => {
-                debug!("Could not resolve {} to choose a route: {:?}", did, e);
+                debug!("Could not resolve {}: {:?}", did, e);
                 None
             }
         }
@@ -718,7 +718,7 @@ pub(crate) mod test_send_hook {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     /// The listener trusts `message.from` only because the SDK refuses every
     /// envelope that is not authcrypt and every `from` that differs from the
     /// authcrypt sender. Pin that, so an SDK upgrade cannot relax it silently.
@@ -911,7 +911,7 @@ mod tests {
     }
 
     /// Two offline clients that resolve each other's documents.
-    async fn paired(
+    pub(crate) async fn paired(
         sender: crate::identity::didcomm_signing::ControlKeyAlgorithm,
         receiver: crate::identity::didcomm_signing::ControlKeyAlgorithm,
     ) -> (DIDCommClient, DIDCommClient, tempfile::TempDir) {
@@ -1026,7 +1026,7 @@ mod tests {
         assert_eq!(signing.sign_by("did:web:example.com:connection-points:leg"), None);
     }
 
-    fn ml_dsa_87_of(did: &str) -> Secret {
+    pub(crate) fn ml_dsa_87_of(did: &str) -> Secret {
         Secret::generate_ml_dsa_87(
             Some(&format!("{did}#{}", crate::identity::didcomm_signing::ML_DSA_87_FRAGMENT)),
             None,

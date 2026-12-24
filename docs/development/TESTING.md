@@ -181,9 +181,10 @@ Scenarios tagged `@in-process-mediator` pair their gateways through a mediator t
 the test process, built from the published `affinidi-messaging-mediator` crate with an in-memory
 store, instead of the Docker mediator. The Docker mediator's gateways pair through did:peer
 Connection Points, which carry no ML-KEM keys, so the scenarios that need ML-KEM key agreement
-(`didcomm_downgrade.feature`) cannot use it: the in-process one pairs the gateways through
+(`didcomm_downgrade.feature`) or ML-DSA-87 signatures (`didcomm_signature.feature`) cannot use it: the in-process one pairs the gateways through
 did:webvh Connection Points, served by the gateways themselves, and lets a scenario set each
-gateway's `did.key_agreement_algorithm` and `did.refuse_didcomm_downgrade`. The scenario starts
+gateway's `did.key_agreement_algorithm`, `did.refuse_didcomm_downgrade`,
+`did.signing_key_algorithm` and `did.require_didcomm_signature`. The scenario starts
 and owns its mediator, so a run against deployed mediators (`G2G_REMOTE_MEDIATOR_URLS`) still
 runs these scenarios; every other scenario is untouched by the tag. The tag cannot be combined
 with `@managed-mediator`, which drives the Docker mediator and has none to drive here, or with

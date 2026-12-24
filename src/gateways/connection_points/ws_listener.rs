@@ -107,28 +107,38 @@ pub struct ListenerInfo {
 }
 
 impl ListenerInfo {
-    /// `reply` to a message sent to `peer_did`, or no reply when it must be refused as a DIDComm
-    /// downgrade, checked like a request on this connection point.
+    /// `reply` to a message sent to `peer_did`, or no reply when it must be refused as unsigned or
+    /// as a DIDComm downgrade, checked like a request on this connection point.
     pub async fn screen_reply<M, Md, E>(
         &self,
         peer_did: &str,
         reply: Result<Option<(M, Md)>, E>,
     ) -> Result<Option<(M, Md)>, E>
     where
+        M: std::borrow::Borrow<affinidi_messaging_didcomm::Message>,
         Md: std::borrow::Borrow<affinidi_messaging_sdk::messages::compat::UnpackMetadata>,
     {
-        let Ok(Some((_, metadata))) = &reply else {
+        let Ok(Some((message, metadata))) = &reply else {
             return reply;
         };
+        let receiver = format!("Connection point '{}'", self.name);
+        let unsigned = crate::gateways::peer_signature::refuses_reply(
+            &receiver,
+            &self.client,
+            message.borrow(),
+            metadata.borrow(),
+            peer_did,
+        )
+        .await;
         let refused = crate::gateways::peer_envelope::check_reply(
-            &format!("Connection point '{}'", self.name),
+            &receiver,
             metadata.borrow(),
             self.client.ml_kem_identity(),
             peer_did,
             |sender| is_known_peer(&self.inbound_acl, sender),
         )
         .await;
-        if refused {
+        if refused || unsigned {
             Ok(None)
         } else {
             reply
@@ -3205,7 +3215,7 @@ async fn process_messages<CS: super::ConnectionPointStore + 'static>(
     let connection_point_did_arc: Arc<str> = Arc::from(connection_point_did);
     let connection_point_arc: Arc<GatewayConnectionPoint> = Arc::new(connection_point.clone());
 
-    let downgrade_receiver = format!("Connection point '{}'", connection_point.name);
+    let receiver = format!("Connection point '{}'", connection_point.name);
 
     // Main message receiving loop
     let auto_deleted_received_messages = false;
@@ -3229,14 +3239,16 @@ async fn process_messages<CS: super::ConnectionPointStore + 'static>(
                 debug!("Message metadata: from={:?}, encrypted={}", metadata.encrypted_from_kid, metadata.encrypted);
                 debug!("Message.from: {:?}, Message.to: {:?}", message.from, message.to);
                 let message_sha256_hash = metadata.sha256_hash.clone();
-                if crate::gateways::peer_envelope::check_inbound(
-                    &downgrade_receiver,
+                let unsigned = !mediator_reported(message.from.as_deref(), mediator_did)
+                    && crate::gateways::peer_signature::refuses(&receiver, client, &message, &metadata).await;
+                let downgraded = crate::gateways::peer_envelope::check_inbound(
+                    &receiver,
                     &metadata,
                     client.ml_kem_identity(),
                     |sender| is_known_peer(inbound_acl, sender),
                 )
-                .await
-                {
+                .await;
+                if unsigned || downgraded {
                     delete_message_after_processing(client, &message_sha256_hash, &connection_point.name).await;
                     continue;
                 }
