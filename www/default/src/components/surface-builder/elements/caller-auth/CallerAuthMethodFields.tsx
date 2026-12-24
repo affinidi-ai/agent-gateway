@@ -358,7 +358,7 @@ const CallerAuthMethodFields: React.FC<CallerAuthMethodFieldsProps> = ({
                     type="radio"
                     name={`${namePrefix}_apikey_location`}
                     id={`${idPrefix}-apikey-header`}
-                    checked={!isProtocolSource}
+                    checked={false}
                     onChange={() =>
                       updateFields({
                         extraction_source: 'http_header',
@@ -380,13 +380,8 @@ const CallerAuthMethodFields: React.FC<CallerAuthMethodFieldsProps> = ({
                     type="radio"
                     name={`${namePrefix}_apikey_location`}
                     id={`${idPrefix}-apikey-protocol`}
-                    checked={isProtocolSource}
-                    onChange={() =>
-                      updateFields({
-                        extraction_source: protocol === 'mcp' ? 'mcp_meta' : 'a2a_extension',
-                        extraction_field: 'apiKey',
-                      })
-                    }
+                    checked
+                    readOnly
                   />
                   <label className="form-check-label" htmlFor={`${idPrefix}-apikey-protocol`}>
                     Protocol-Specific
@@ -502,7 +497,7 @@ const CallerAuthMethodFields: React.FC<CallerAuthMethodFieldsProps> = ({
                     type="radio"
                     name={`${namePrefix}_didauth_location`}
                     id={`${idPrefix}-didauth-header`}
-                    checked={!isProtocolSource}
+                    checked={false}
                     onChange={() =>
                       updateFields({
                         extraction_source: 'http_header',
@@ -523,13 +518,8 @@ const CallerAuthMethodFields: React.FC<CallerAuthMethodFieldsProps> = ({
                     type="radio"
                     name={`${namePrefix}_didauth_location`}
                     id={`${idPrefix}-didauth-protocol`}
-                    checked={isProtocolSource}
-                    onChange={() =>
-                      updateFields({
-                        extraction_source: protocol === 'mcp' ? 'mcp_meta' : 'a2a_extension',
-                        extraction_field: 'sessionId',
-                      })
-                    }
+                    checked
+                    readOnly
                   />
                   <label className="form-check-label" htmlFor={`${idPrefix}-didauth-protocol`}>
                     Protocol-Specific

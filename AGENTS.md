@@ -602,9 +602,9 @@ _Surface Builder_ in
 
 The Caller Context element lists its caller authentication methods in order, in the sidebar and
 in the fullscreen editor, each row with a Configure button that opens that method's settings.
-An API Key or DID Auth method reads an HTTP header; the location choice is shown only on a
-stored method that reads MCP `_meta` or the A2A message extension, so it can be moved to a
-header. See _Caller Context methods_ in [`www/default/AGENTS.md`](www/default/AGENTS.md).
+An API Key, API Key (provider) or DID Auth method reads an HTTP header, and the gateway refuses
+to save a new one that reads the request body; the location choice is shown only on a stored
+method that reads MCP `_meta` or the A2A message extension, so it can be moved to a header. See _Caller Context methods_ in [`www/default/AGENTS.md`](www/default/AGENTS.md).
 
 A JWT Bearer Caller Context method requires Accepted Audiences, keeps one stored without them
 until it is changed, and has an **Audience Claim** select (`aud`, `client_id`, `azp`) for identity

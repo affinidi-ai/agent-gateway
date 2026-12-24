@@ -25,6 +25,9 @@ pub struct SurfaceConfigBuilder {
     pub source_auth: Option<SurfaceSourceAuthConfig>,
     /// Source authentication methods after `source_auth`, in order.
     pub additional_source_auth: Vec<SurfaceSourceAuthConfig>,
+    /// Where `source_auth` reads its credential when stored, as `extraction.source`, in place of
+    /// its header: `mcp_meta` or `a2a_extension`.
+    pub source_auth_read_from: Option<String>,
     pub alternate_variant_source_auth: Option<SurfaceSourceAuthConfig>,
     pub alternate_variant_target_timeout_secs: Option<u64>,
     pub alternate_variant_complete_mode: bool,
@@ -342,6 +345,7 @@ impl Default for SurfaceConfigBuilder {
             seed_surface: true,
             source_auth: None,
             additional_source_auth: Vec::new(),
+            source_auth_read_from: None,
             alternate_variant_source_auth: None,
             alternate_variant_target_timeout_secs: None,
             alternate_variant_complete_mode: false,

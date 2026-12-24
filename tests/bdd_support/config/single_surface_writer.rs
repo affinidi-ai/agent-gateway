@@ -345,12 +345,25 @@ fn write_single_surface_config_inner(
     if let Some(retry) = &surface_config.target_retry {
         surface_fixture = surface_fixture.with_retry(retry.clone());
     }
-    for auth in surface_config
+    for (position, auth) in surface_config
         .source_auth
         .iter()
         .chain(&surface_config.additional_source_auth)
+        .enumerate()
     {
-        let method = crate::bdd_support::config::source_auth::caller_authentication_method_json(auth);
+        let mut method = crate::bdd_support::config::source_auth::caller_authentication_method_json(auth);
+        if let Some(source) = surface_config
+            .source_auth_read_from
+            .as_ref()
+            .filter(|_| {
+                position == 0
+                    && surface_config
+                        .source_auth
+                        .is_some()
+            })
+        {
+            method["extraction"] = serde_json::json!({ "source": source });
+        }
         surface_fixture = surface_fixture.with_caller_auth_method(method);
     }
     if let Some(protected) = &surface_config.protected_resource {

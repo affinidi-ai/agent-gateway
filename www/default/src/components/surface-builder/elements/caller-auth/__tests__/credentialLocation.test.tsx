@@ -18,10 +18,10 @@ beforeEach(() => {
   (apiClient.fetch as jest.Mock).mockResolvedValue({ ok: true, json: () => Promise.resolve([]) });
 });
 
-const Fields: React.FC<{ initial: Record<string, unknown>; latest: { config?: any } }> = ({
-  initial,
-  latest,
-}) => {
+const Fields: React.FC<{
+  initial: Record<string, unknown>;
+  latest: { config?: Record<string, unknown> };
+}> = ({ initial, latest }) => {
   const [config, setConfig] = useState(initial);
   latest.config = config;
   const updateFields = (fields: Record<string, unknown>) =>
@@ -64,7 +64,7 @@ describe.each(methods)(
     });
 
     it('moves a stored method that reads the request body to an HTTP header', () => {
-      const latest: { config?: any } = {};
+      const latest: { config?: Record<string, unknown> } = {};
       render(
         <Fields
           initial={{ method_type, extraction_source: 'mcp_meta', extraction_field: protocolField }}

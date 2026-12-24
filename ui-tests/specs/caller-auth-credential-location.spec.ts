@@ -57,7 +57,7 @@ test.describe('Caller Context — API key location', () => {
         const settings = page.getByTestId('caller-auth-editor-method-settings');
 
         await expect(settings.getByRole('radio', {name: /Protocol-Specific/})).toBeChecked();
-        await settings.getByRole('radio', {name: /HTTP Header/}).check();
+        await settings.getByRole('radio', {name: /HTTP Header/}).click();
 
         await expect(settings.getByRole('radio')).toHaveCount(0);
         await expect(settings.getByLabel('HTTP Header Name')).toHaveValue('X-API-Key');
