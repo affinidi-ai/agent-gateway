@@ -1,0 +1,16 @@
+branch: rb-canvas-arrow-direction
+changes:
+  added: []
+  changed: []
+  fixed:
+    - timestamp: '2026-12-24T05:07:02Z'
+      title: Draw an Agent or Actor node's arrow the way its Arrow Direction says
+      description: >-
+        The Surface Builder drew the arrow of an Actor, Agent or other external node from the
+        element it is connected to, whatever its Arrow Direction, after the surface was reloaded,
+        and kept the old arrow after the direction was changed until something else redrew the
+        canvas. The canvas now reads the stored direction when the surface loads and redraws the
+        arrow as soon as the direction changes.
+  removed: []
+  security: []
+  breaking: []
