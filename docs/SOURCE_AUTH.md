@@ -1828,11 +1828,21 @@ before any DID is resolved or signature checked. A document `ssi` canonicalises 
 JSON-LD context it uses by its URL; one that defines a context of its own, at any depth, is refused
 before it is expanded, and so is one that names a context the gateway does not carry or more than 64
 contexts in all. The gateway carries its own credential contexts and the W3C credentials, security,
-data integrity, multikey, Ed25519 2020, JWS 2020 and DID contexts, and never fetches one. A value under a term the gateway's own contexts declare a JSON literal
+data integrity, multikey, Ed25519 2020, JWS 2020 and DID contexts, and never fetches one. A value
+under a term the gateway's own contexts declare a JSON literal
 (`"@type": "@json"`, such as `identityFields` or a workload binding's caller `fields`) is data that
 is signed as written, so an `@context` key inside it is not a context and is accepted. That holds
 only for a term every one of the gateway's contexts that defines it declares a JSON literal, and
 not below a context the gateway does not carry, whose terms it cannot know.
+
+Only proof formats verified by this canonicalisation are left to `ssi`, on a presentation and on
+each credential in it: `eddsa-rdfc-2022`, `eddsa-2022`, `ecdsa-rdfc-2019`, `Ed25519Signature2018`,
+`Ed25519Signature2020`, `EcdsaSecp256k1Signature2019`, `EcdsaSecp256r1Signature2019`,
+`JsonWebSignature2020` and `RsaSignature2018`. A document with a proof in any other format that is
+not one of the JCS ones the gateway verifies itself, such as `ecdsa-sd-2023` or EIP-712, fails
+verification before it is parsed or expanded. The formats a presentation is admitted in are fewer
+(see below).
+
 Canonicalisation tells apart blank nodes that look alike by trying the orderings of their relations,
 so its work grows with the factorial of how many there are, and its work also grows with the size
 of what it hashes. A step is one statement or 64 bytes hashed. One presentation,
@@ -1968,7 +1978,7 @@ an unknown type or algorithm, and a proof that carries both `proofValue` and `jw
 the format is counted as `suite`. It is a
 `422` at an Access Point and on a Fabric request, a `502` on a Fabric answer and `invalid_grant`
 at the token exchange. The presentations this gateway signs are in an accepted format. A fetched
-agent card's presentation is not claimed, so its format is not checked.
+agent card's presentation is not claimed, so it may be in any format verification accepts.
 
 A record lives 5 minutes plus 2 x 120 seconds. A request that verifies the same presentation twice
 makes one claim. A request that stops for consent ends before the claim.

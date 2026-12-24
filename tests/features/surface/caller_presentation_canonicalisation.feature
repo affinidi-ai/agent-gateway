@@ -65,3 +65,14 @@ Feature: Caller presentation canonicalisation
     Then the response status is 403
     And managed agent "bravo" was not called
     And the gateway answered the presentation within 2 seconds
+
+  Scenario Outline: A proof in a format whose work the gateway does not measure is refused at once
+    When the caller sends a request with a presentation whose <document> has an EIP-712 proof declaring a type of 60000 nested arrays
+    Then the response status is 403
+    And managed agent "bravo" was not called
+    And the gateway answered the presentation within 2 seconds
+
+    Examples:
+      | document     |
+      | presentation |
+      | credential   |

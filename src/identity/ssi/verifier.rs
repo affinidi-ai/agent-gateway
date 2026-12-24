@@ -681,6 +681,45 @@ fn carries_jcs_proofs(
     Ok(jcs_proofs > 0)
 }
 
+/// Refuses `document` when one of its proofs is in a format whose verification
+/// [`super::canonicalisation_budget`] does not measure. `ssi` verifies the formats listed here by
+/// canonicalising the document's RDF statements, which the budget counts. It also reads
+/// `ecdsa-sd-2023` and EIP-712, which do work the budget does not count, EIP-712 from parsing the
+/// proof on, so this runs before `document` is parsed.
+fn ensure_measured_proof_formats(
+    document: &Value,
+    what: &str,
+) -> Result<()> {
+    let measured = |proof: &Value| {
+        let text = |name: &str| {
+            proof
+                .get(name)
+                .and_then(Value::as_str)
+        };
+        match text("type") {
+            Some("DataIntegrityProof") => {
+                matches!(text("cryptosuite"), Some("eddsa-rdfc-2022" | "eddsa-2022" | "ecdsa-rdfc-2019"))
+            }
+            Some(
+                "Ed25519Signature2018"
+                | "Ed25519Signature2020"
+                | "EcdsaSecp256k1Signature2019"
+                | "EcdsaSecp256r1Signature2019"
+                | "JsonWebSignature2020"
+                | "RsaSignature2018",
+            ) => true,
+            _ => false,
+        }
+    };
+    anyhow::ensure!(
+        proofs_of(document, what)?
+            .iter()
+            .all(measured),
+        "{what} has a proof in a format the gateway does not verify"
+    );
+    Ok(())
+}
+
 /// Refuses, and counts, a JCS proof that declares a purpose outside `allowed`; that
 /// its key is listed under the purpose it declares is checked when the proof is verified.
 fn ensure_jcs_proof_purpose(
@@ -1001,6 +1040,7 @@ async fn documents_for_ssi(
     let vp_for_ssi = if carries_jcs_proofs(presentation, "VP")? {
         None
     } else {
+        ensure_measured_proof_formats(presentation, "VP")?;
         ensure_expandable(presentation, "VP")?;
         // Credentials are parsed as raw values, not as `AnyDataIntegrity`.
         // During the migration a presentation legitimately mixes suites —
@@ -1030,6 +1070,7 @@ async fn documents_for_ssi(
             vcs_for_ssi.push(None);
             continue;
         }
+        ensure_measured_proof_formats(vc_json, &what)?;
         ensure_expandable(vc_json, &what)?;
         let vc: AnyDataIntegrity<JsonCredential> = serde_json::from_value((*vc_json).clone())
             .with_context(|| format!("{} is not a Data Integrity credential", what))?;
@@ -3105,6 +3146,96 @@ mod tests {
             "@context": ["https://w3id.org/security/data-integrity/v2"],
             "credentialSubject": { "@context": identity, "identityFields": inline },
         })));
+    }
+
+    /// `document` with its first proof made an EIP-712 one that declares a member type of `depth`
+    /// nested arrays.
+    fn with_nested_eip712_type(
+        mut document: Value,
+        depth: usize,
+    ) -> Value {
+        let proof = first_proof_mut(&mut document)
+            .as_object_mut()
+            .expect("a proof");
+        proof.remove("cryptosuite");
+        proof.insert("type".to_string(), json!("EthereumEip712Signature2021"));
+        proof.insert("proofValue".to_string(), json!(format!("0x{}", "11".repeat(65))));
+        proof.insert(
+            "eip712".to_string(),
+            json!({
+                "types": {
+                    "EIP712Domain": [{ "name": "name", "type": "string" }],
+                    "Document": [{ "name": "m", "type": format!("bool{}", "[]".repeat(depth)) }],
+                },
+                "primaryType": "Document",
+                "domain": { "name": "EthereumEip712Signature2021" },
+            }),
+        );
+        document
+    }
+
+    #[tokio::test]
+    async fn refuses_a_presentation_proof_in_an_unmeasured_format_before_parsing_it() {
+        let f = fixture().await;
+        let (vp, _) = mint_vp().await;
+
+        let Err(refusal) = verify(&f, &with_nested_eip712_type(vp, 60_000)).await else {
+            panic!("an EIP-712 proof is refused");
+        };
+
+        assert!(refusal.contains("VP has a proof in a format the gateway does not verify"), "{refusal}");
+    }
+
+    #[tokio::test]
+    async fn refuses_a_credential_proof_in_an_unmeasured_format_before_parsing_it() {
+        let f = fixture().await;
+        let (mut vp, _) = mint_vp().await;
+        let credential = with_nested_eip712_type(issue_vc(&f, &f.holder_did).await, 60_000);
+        vp["verifiableCredential"] = json!([credential]);
+        first_proof_mut(&mut vp)["cryptosuite"] = json!("eddsa-jcs-2022");
+
+        let Err(refusal) = verify(&f, &vp).await else {
+            panic!("a credential with an EIP-712 proof is refused");
+        };
+
+        assert!(refusal.contains("VC[0] has a proof in a format the gateway does not verify"), "{refusal}");
+    }
+
+    /// Each format `ssi` verifies by canonicalising RDF statements, which the work budget measures,
+    /// is left to `ssi`; every other one is refused, wherever it stands among the proofs.
+    #[test]
+    fn only_proof_formats_the_budget_measures_are_left_to_ssi() {
+        let named = |kind: &str| json!({ "type": kind });
+        let data_integrity = |suite: &str| json!({ "type": "DataIntegrityProof", "cryptosuite": suite });
+        let left_to_ssi = |proofs: Value| ensure_measured_proof_formats(&json!({ "proof": proofs }), "VC").is_ok();
+        let measured = [
+            data_integrity("eddsa-rdfc-2022"),
+            data_integrity("eddsa-2022"),
+            data_integrity("ecdsa-rdfc-2019"),
+            named("Ed25519Signature2018"),
+            named("Ed25519Signature2020"),
+            named("EcdsaSecp256k1Signature2019"),
+            named("EcdsaSecp256r1Signature2019"),
+            named("JsonWebSignature2020"),
+            named("RsaSignature2018"),
+        ];
+        let unmeasured = [
+            named("EthereumEip712Signature2021"),
+            data_integrity("ecdsa-sd-2023"),
+            data_integrity("unheard-of-2030"),
+            named("DataIntegrityProof"),
+            named("UnheardOfSignature"),
+            json!({ "type": ["Ed25519Signature2020"] }),
+            json!({}),
+        ];
+
+        for proof in &measured {
+            assert!(left_to_ssi(proof.clone()), "{proof}");
+        }
+        for proof in &unmeasured {
+            assert!(!left_to_ssi(proof.clone()), "{proof}");
+            assert!(!left_to_ssi(json!([measured[0], proof])), "{proof} after an accepted proof");
+        }
     }
 
     #[tokio::test]

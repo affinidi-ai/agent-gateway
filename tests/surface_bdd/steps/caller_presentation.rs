@@ -649,6 +649,45 @@ async fn caller_sends_presentation_with_nodes_naming_a_context(
 }
 
 #[when(
+    regex = r"^the caller sends a request with a presentation whose (presentation|credential) has an EIP-712 proof declaring a type of (\d+) nested arrays$"
+)]
+async fn caller_sends_presentation_with_nested_eip712_type(
+    world: &mut SurfaceWorld,
+    document: String,
+    depth: usize,
+) {
+    let receiver = access_point_origin(world).await;
+    let mut presentation = presentation_signer(world)
+        .present_own_credential_in_jcs_whose_subject_carries_addressed_to(
+            &receiver,
+            ("https://vocab.example/name", json!("alpha")),
+        )
+        .await;
+    let signed = match document.as_str() {
+        "presentation" => &mut presentation,
+        _ => &mut presentation["verifiableCredential"][0],
+    };
+    let proof = signed["proof"]
+        .as_object_mut()
+        .expect("a single proof");
+    proof.remove("cryptosuite");
+    proof.insert("type".to_string(), json!("EthereumEip712Signature2021"));
+    proof.insert("proofValue".to_string(), json!(format!("0x{}", "11".repeat(65))));
+    proof.insert(
+        "eip712".to_string(),
+        json!({
+            "types": {
+                "EIP712Domain": [{ "name": "name", "type": "string" }],
+                "Document": [{ "name": "m", "type": format!("bool{}", "[]".repeat(depth)) }],
+            },
+            "primaryType": "Document",
+            "domain": { "name": "EthereumEip712Signature2021" },
+        }),
+    );
+    send_timed_presentation(world, presentation).await;
+}
+
+#[when(
     expr = "the caller sends a request with a presentation carrying an unsigned list of {int} entries, of a credential it issued itself"
 )]
 async fn caller_sends_presentation_with_long_list(

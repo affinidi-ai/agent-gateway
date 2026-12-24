@@ -14,6 +14,17 @@ changes:
   fixed: []
   removed: []
   security:
+    - timestamp: '2026-12-24T12:00:00Z'
+      title: ⭐ Refuse proof formats whose verification work is not bounded
+      description: >-
+        The limits on verifying a presentation count the work of
+        canonicalising RDF statements, but ecdsa-sd-2023 and EIP-712 proofs
+        need other work that they do not count. The gateway now refuses a
+        presentation, or a credential in one, with a proof in such a format
+        before reading the proof. A caller's or peer's presentation in these
+        formats was already never admitted. A credential signed in one,
+        inside a presentation in an accepted format, and a fetched agent
+        card's presentation in one were accepted before and are now refused.
     - timestamp: '2026-12-22T19:00:00Z'
       title: Expand presentations only with the JSON-LD contexts the gateway carries
       description: >-
