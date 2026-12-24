@@ -29,8 +29,8 @@ use crate::tenancy::{PatTenantContext, can_access, can_mutate, tenant_for_create
 /// Axum state for the workload issuer admin handlers.
 pub type WorkloadIssuerAdminState = Arc<dyn WorkloadIssuerStorage>;
 
-/// Saves one workload issuer at a time, so two saves cannot both pass the
-/// overlap check.
+/// Saves and deletes one workload issuer at a time, so two saves cannot both
+/// pass the overlap check and a save cannot restore a deleted issuer.
 static SAVES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Body for create and update.
@@ -343,6 +343,8 @@ pub async fn delete_workload_issuer(
         return refusal(StatusCode::FORBIDDEN, "workload issuer is outside this token's permitted scope")
             .into_response();
     }
+    // Not between an update's read and write, which would store the issuer again.
+    let _save = SAVES.lock().await;
     match store.delete(&id).await {
         Ok(()) => {
             info!(%id, "Workload issuer deleted");
@@ -668,5 +670,30 @@ mod tests {
         assert!(serde_json::from_value::<WorkloadIssuerRequest>(value.clone()).is_ok());
         value["allowed_audiences"] = serde_json::json!([]);
         assert!(serde_json::from_value::<WorkloadIssuerRequest>(value).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_delete_waits_for_a_save_in_progress() {
+        let fixture = fixture().await;
+        let (_, created) = create(&fixture, body(), None).await;
+        let id = created["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let saving = SAVES.lock().await;
+        let delete = tokio::spawn(delete_workload_issuer(
+            Extension("admin".to_string()),
+            Extension(fixture.storage.clone()),
+            Extension(Arc::new(RbacConfig::default())),
+            State(fixture.store.clone()),
+            Path(id),
+            None,
+            None,
+            None,
+        ));
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!delete.is_finished(), "a delete must not run inside a save");
+        drop(saving);
+        assert_eq!(delete.await.unwrap().status(), StatusCode::NO_CONTENT);
     }
 }

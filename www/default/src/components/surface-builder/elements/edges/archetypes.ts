@@ -107,7 +107,7 @@ const apMaArchetype: RuntimeEdgeArchetypeDef = {
     // `request:policy-inbound` is the exception: runtime evaluates it before
     // target policy, but its slot order must stay after `request:policy` so a
     // newly dropped Policy still targets `target.policy` by default.
-    // An MCP Access Point checks callers with Caller Context or with WAG Access
+    // An MCP Access Point checks callers with Caller Context or with Gateway Tokens
     // (tokens from the gateway's MCP issuer), never both: the gateway refuses
     // `mcp_http.authorization` beside caller authentication.
     typedSlot(

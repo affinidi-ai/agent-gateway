@@ -1,7 +1,7 @@
 //! Workload issuers: the agent platforms whose Workload Authorization Grants the
 //! MCP issuer accepts ([`crate::sts::workload_grant`]).
 //!
-//! A workload issuer registers one Workload Identity Provider: the issuer URL
+//! A workload issuer registers one agent platform: the issuer URL
 //! its grants name, the keys that sign them and, for an issuer several
 //! platforms or customers share, the claim and value that pick this one out.
 //! It also bounds what its agents may get: the MCP resources, the scopes and
@@ -40,7 +40,7 @@ pub struct RequiredClaim {
     pub value: String,
 }
 
-/// A registered Workload Identity Provider.
+/// A registered agent platform.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkloadIssuer {
     /// Internal UUID (storage key / filename), minted into every token issued

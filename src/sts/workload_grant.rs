@@ -1,6 +1,6 @@
 //! Workload Authorization Grants (`draft-carleton-workload-authz-grant-02`).
 //!
-//! An agent platform, the Workload Identity Provider, signs a short-lived JWT
+//! An agent platform, the workload issuer, signs a short-lived JWT
 //! typed `oauth-wag+jwt` that names one of its agents. The agent presents it at
 //! the MCP issuer's token endpoint with the `jwt-bearer` grant and no client
 //! authentication, and gets an access token for one MCP resource. A grant is
@@ -49,6 +49,8 @@ pub const WORKLOAD_GRANT_POLICY_LABEL: &str = "workload_authorization_grant";
 const CLOCK_LEEWAY_SECS: u64 = 60;
 const MAX_SUBJECT_LEN: usize = 1024;
 const MAX_JTI_LEN: usize = 1024;
+/// How much of each unverified claim a refusal logs.
+const MAX_LOGGED_CLAIM_LEN: usize = 256;
 
 /// Verifies a grant's signature, `iss`, `exp`, `nbf` and `aud` with a workload
 /// issuer's own keys and returns its claims.
@@ -112,7 +114,11 @@ impl WorkloadGrantVerifier for JwksWorkloadGrantVerifier {
             .await
             .map_err(|error| {
                 tracing::info!(workload_issuer = %issuer.id, %error, "Refused a workload authorization grant that did not verify");
-                StsError::InvalidGrant("the grant could not be verified".into())
+                StsError::InvalidGrant(
+                    "the grant could not be verified; the platform that signed it must sign it with a key registered for \
+                     it here"
+                        .into(),
+                )
             })
     }
 }
@@ -289,19 +295,21 @@ pub fn check_grant_claims(
     let Some(jti) = text("jti", MAX_JTI_LEN) else {
         return refuse("has no jti");
     };
-    let Some(issued_at) = claims
-        .get("iat")
-        .and_then(Value::as_u64)
-    else {
+    // A NumericDate may carry a fraction; each is rounded against the grant.
+    let date = |name: &str, round: fn(f64) -> f64| {
+        claims
+            .get(name)
+            .and_then(Value::as_f64)
+            .filter(|seconds| *seconds >= 0.0)
+            .map(|seconds| round(seconds) as u64)
+    };
+    let Some(issued_at) = date("iat", f64::ceil) else {
         return refuse("has no iat");
     };
     if issued_at > now.saturating_add(CLOCK_LEEWAY_SECS) {
         return refuse("is issued in the future");
     }
-    let Some(expires_at) = claims
-        .get("exp")
-        .and_then(Value::as_u64)
-    else {
+    let Some(expires_at) = date("exp", f64::floor) else {
         return refuse("has no exp");
     };
     if expires_at.saturating_add(CLOCK_LEEWAY_SECS) <= now {
@@ -324,24 +332,37 @@ pub fn check_grant_claims(
     })
 }
 
-/// The subject of the tokens issued for an agent: its issuer and subject,
-/// hashed as the MCP issuer hashes every external subject, and with the
-/// required claim and its value for an issuer others share, so two platforms
-/// of one issuer never share an agent.
+/// The subject of the tokens issued for an agent. Its prefix is one no user
+/// subject has, so whoever registers a workload issuer cannot sign its way to a
+/// user's consents and delegated credentials. The hash covers the registration's
+/// tenant, the grant's issuer and subject, and the required claim of an issuer
+/// others share, so no two tenants or platforms share an agent.
 pub fn bound_subject(
     registration: &WorkloadIssuer,
     agent: &GrantedAgent,
 ) -> Result<String, StsError> {
     use sha2::{Digest, Sha256};
 
-    let identity = match &registration.required_claim {
-        None => serde_json_canonicalizer::to_vec(&(&agent.issuer, &agent.subject)),
-        Some(required) => {
-            serde_json_canonicalizer::to_vec(&(&agent.issuer, &agent.subject, &required.name, &required.value))
-        }
+    let required = registration
+        .required_claim
+        .as_ref()
+        .map(|required| (&required.name, &required.value));
+    let identity =
+        serde_json_canonicalizer::to_vec(&(&registration.tenant_id, &agent.issuer, &agent.subject, required))
+            .map_err(|_| StsError::ServerError("Subject binding failed".into()))?;
+    Ok(format!("urn:affinidi:mcp:workload:{}", hex::encode(Sha256::digest(identity))))
+}
+
+/// The `jti` a redemption is recorded under. Platforms sharing an issuer pick
+/// their own, so the claim that tells them apart is part of it.
+fn redemption_id(
+    registration: &WorkloadIssuer,
+    jti: &str,
+) -> String {
+    match &registration.required_claim {
+        None => jti.to_string(),
+        Some(required) => json!([required.name, required.value, jti]).to_string(),
     }
-    .map_err(|_| StsError::ServerError("Subject binding failed".into()))?;
-    Ok(format!("urn:affinidi:mcp:subject:{}", hex::encode(Sha256::digest(identity))))
 }
 
 /// The scopes an issued token carries: those requested, which must all be in
@@ -368,7 +389,9 @@ pub fn granted_scopes(
             .iter()
             .any(|scope| !grant.contains(scope))
     }) {
-        return Err(StsError::InvalidScope("a requested scope is not in the grant".into()));
+        return Err(StsError::InvalidScope(
+            "a requested scope is not in the grant; the agent must request only the scopes its grant names".into(),
+        ));
     }
     if requested
         .iter()
@@ -393,10 +416,51 @@ pub fn policy_claims(claims: &Value) -> Value {
     claims
 }
 
+/// Logs a refused grant by what it claims, never the grant itself. The claims
+/// are unverified, so they are bounded and written escaped.
+fn log_refusal(
+    grant: &str,
+    error: &StsError,
+) {
+    let claims = unverified_claims(grant);
+    let claim = |name: &str| {
+        claims
+            .as_ref()
+            .and_then(|claims| claims.get(name))
+            .and_then(Value::as_str)
+            .map(|value| {
+                value
+                    .chars()
+                    .take(MAX_LOGGED_CLAIM_LEN)
+                    .collect::<String>()
+            })
+    };
+    tracing::info!(
+        target: "sts_audit",
+        grant_issuer = ?claim("iss"),
+        subject = ?claim("sub"),
+        jti = ?claim("jti"),
+        %error,
+        "Refused a workload authorization grant"
+    );
+}
+
 /// Exchanges a workload authorization grant for an access token to one MCP
 /// resource. Every check runs before the grant is recorded as redeemed, so a
 /// refused grant can be presented again.
 pub(crate) async fn handle_workload_grant(
+    state: &StsState,
+    headers: &HeaderMap,
+    form: &TokenEndpointForm,
+    grant: &str,
+    profile: &McpIssuerProfile,
+) -> Result<TokenExchangeResponse, StsError> {
+    redeem(state, headers, form, grant, profile)
+        .await
+        .inspect_err(|error| log_refusal(grant, error))
+}
+
+async fn redeem(
     state: &StsState,
     headers: &HeaderMap,
     form: &TokenEndpointForm,
@@ -422,8 +486,9 @@ pub(crate) async fn handle_workload_grant(
             tracing::error!(%error, "Failed to read the workload issuers");
             unavailable()
         })?;
-    let unverified =
-        unverified_claims(grant).ok_or_else(|| StsError::InvalidGrant("the grant is not a compact JWT".into()))?;
+    let unverified = unverified_claims(grant).ok_or_else(|| {
+        StsError::InvalidGrant("the grant is not a compact JWT; the agent must present the grant as signed".into())
+    })?;
     let registration = matching_issuer(&issuers, &unverified)?;
     match grant_typing(grant) {
         GrantTyping::Typed => {}
@@ -514,11 +579,14 @@ pub(crate) async fn handle_workload_grant(
     // only once its token is: one whose token could not be signed is still
     // redeemable. The record stays the authoritative check, so of two
     // redemptions at once only one returns its token.
+    let redemption = redemption_id(registration, &agent.jti);
     if replay
-        .workload_grant_redeemed(&profile.issuer, &agent.issuer, &agent.jti, now)
+        .workload_grant_redeemed(&profile.issuer, &agent.issuer, &redemption, now)
         .await?
     {
-        return Err(StsError::InvalidGrant("the grant has already been redeemed".into()));
+        return Err(StsError::InvalidGrant(
+            "the grant has already been redeemed; the agent must present a new one".into(),
+        ));
     }
 
     let jti = uuid::Uuid::new_v4().to_string();
@@ -545,7 +613,7 @@ pub(crate) async fn handle_workload_grant(
         .record_workload_grant(
             &profile.issuer,
             &agent.issuer,
-            &agent.jti,
+            &redemption,
             agent
                 .expires_at
                 .saturating_add(CLOCK_LEEWAY_SECS),
@@ -554,7 +622,9 @@ pub(crate) async fn handle_workload_grant(
         )
         .await?;
     if !unique {
-        return Err(StsError::InvalidGrant("the grant has already been redeemed".into()));
+        return Err(StsError::InvalidGrant(
+            "the grant has already been redeemed; the agent must present a new one".into(),
+        ));
     }
     tracing::info!(
         target: "sts_audit",
@@ -759,27 +829,74 @@ mod tests {
     }
 
     #[test]
-    fn an_agent_is_named_by_its_issuer_and_subject_and_the_claim_that_picks_out_its_issuer() {
+    fn an_agent_is_never_named_as_a_user_of_the_same_issuer_and_subject() {
         let agent = checked(&grant_claims()).unwrap();
         let profile = McpIssuerProfile { issuer: PROFILE_ISSUER.into() };
         let open = bound_subject(&workload_issuer(), &agent).unwrap();
-        assert_eq!(
-            open,
-            profile
-                .bound_subject(&grant_claims(), "sub")
-                .unwrap()
-        );
-        assert!(open.starts_with("urn:affinidi:mcp:subject:"));
+        assert!(open.starts_with("urn:affinidi:mcp:workload:"), "{open}");
+        let user = profile
+            .bound_subject(&grant_claims(), "sub")
+            .unwrap();
+        assert_ne!(open.rsplit(':').next(), user.rsplit(':').next());
+    }
 
-        let shared = GrantedAgent {
-            issuer: "https://identity.anthropic.com/agents".into(),
-            ..agent
+    #[test]
+    fn an_agent_is_named_by_its_tenant_issuer_subject_and_required_claim() {
+        let agent = checked(&grant_claims()).unwrap();
+        let open = bound_subject(&workload_issuer(), &agent).unwrap();
+        let recreated = WorkloadIssuer {
+            id: "wi-recreated".into(),
+            ..workload_issuer()
         };
-        let org_1 = bound_subject(&requiring("org_1"), &shared).unwrap();
-        let org_2 = bound_subject(&requiring("org_2"), &shared).unwrap();
+        assert_eq!(bound_subject(&recreated, &agent).unwrap(), open);
+        let other_tenant = WorkloadIssuer {
+            tenant_id: Some("tenant-b".into()),
+            ..workload_issuer()
+        };
+        assert_ne!(bound_subject(&other_tenant, &agent).unwrap(), open);
+        let org_1 = bound_subject(&requiring("org_1"), &agent).unwrap();
+        let org_2 = bound_subject(&requiring("org_2"), &agent).unwrap();
         assert_ne!(org_1, org_2);
-        assert_ne!(org_1, bound_subject(&workload_issuer(), &shared).unwrap());
-        assert!(org_1.starts_with("urn:affinidi:mcp:subject:"));
+        assert_ne!(org_1, open);
+    }
+
+    #[test]
+    fn a_grant_date_may_carry_a_fraction() {
+        let now = NOW as f64;
+        assert_eq!(
+            checked(&with("exp", json!(now + 45.7)))
+                .unwrap()
+                .expires_at,
+            NOW + 45
+        );
+        assert!(checked(&with("iat", json!(now - 0.5))).is_ok());
+        assert!(is_invalid_grant(checked(&with("iat", json!(now + 60.5)))));
+        assert!(is_invalid_grant(checked(&with("exp", json!(now + 901.5)))));
+        assert!(is_invalid_grant(checked(&with("exp", json!(1e300)))));
+        assert!(is_invalid_grant(checked(&with("exp", json!(-1.0)))));
+        assert!(is_invalid_grant(checked(&with("iat", json!("1800000000")))));
+    }
+
+    #[tokio::test]
+    async fn two_platforms_of_one_issuer_may_use_the_same_jti() {
+        let policy = Arc::new(Recording(std::sync::Mutex::new(None)));
+        let (state, _dir) = state_with(vec![requiring("org_1"), requiring("org_2")], policy).await;
+        for org in ["org_1", "org_2"] {
+            let mut grant = live_grant();
+            grant["iss"] = json!("https://identity.anthropic.com/agents");
+            grant["tenant"] = json!(org);
+            grant["jti"] = json!("same-jti");
+            let form = form(&signed(&grant), Some(RESOURCE), None);
+            exchange(&state, &HeaderMap::new(), &form)
+                .await
+                .unwrap_or_else(|error| panic!("{org}: {error}"));
+            assert!(
+                exchange(&state, &HeaderMap::new(), &form)
+                    .await
+                    .is_err(),
+                "{org} replay"
+            );
+        }
     }
 
     #[test]
@@ -1012,7 +1129,7 @@ mod tests {
             token["sub"]
                 .as_str()
                 .unwrap()
-                .starts_with("urn:affinidi:mcp:subject:")
+                .starts_with("urn:affinidi:mcp:workload:")
         );
         assert!(
             token
