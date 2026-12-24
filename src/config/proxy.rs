@@ -843,8 +843,51 @@ pub fn validate_source_auth_config(
         }
     }
     validate_method_selection(methods, &surface.name)?;
+    validate_body_credential_methods(surface, stored)?;
     validate_jwt_bearer_audiences(surface, stored)?;
     validate_jwt_claim_identity(surface)
+}
+
+/// The gateway reads no caller credential from the request body, so an Access
+/// Point method that reads MCP `_meta` or the A2A message extension can only
+/// fail its callers. A save refuses one unless `stored`, or an enabled variant
+/// `stored` holds, has the same method, so an unrelated edit to such a surface
+/// still saves. Boot does not check it, so a stored surface still loads.
+fn validate_body_credential_methods(
+    surface: &crate::config::agent_surface::AgentSurface,
+    stored: Option<&crate::config::agent_surface::AgentSurface>,
+) -> anyhow::Result<()> {
+    use crate::source_auth::models::CredentialSource;
+
+    let mut stored_views: Option<Vec<crate::config::agent_surface::AgentSurface>> = None;
+    for (position, method) in surface
+        .source_auth_methods()
+        .iter()
+        .enumerate()
+    {
+        let source = method.credential_source();
+        if !matches!(source, CredentialSource::McpMeta | CredentialSource::A2aExtension) {
+            continue;
+        }
+        let kept = stored_views
+            .get_or_insert_with(|| stored.map_or_else(Vec::new, enabled_views))
+            .iter()
+            .any(|view| {
+                view.source_auth_methods()
+                    .contains(method)
+            });
+        if !kept {
+            anyhow::bail!(
+                "Surface '{}': source authentication method {} ({}) reads {}, where the gateway reads no caller \
+                 credential; read it from a header",
+                surface.name,
+                position + 1,
+                method.method_tag(),
+                describe_credential_source(source)
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Each Access Point `jwt_bearer` method must name an audience, so a token
@@ -1579,7 +1622,61 @@ mod tests {
         );
 
         let alone = surface_with_caller_auth(serde_json::json!([body_method]), serde_json::json!({}));
-        validate_source_auth_config(&alone, None).unwrap();
+        validate_source_auth_config(&alone, Some(&alone)).unwrap();
+    }
+
+    fn body_method(
+        method_type: &str,
+        source: &str,
+    ) -> serde_json::Value {
+        let mut method = serde_json::json!({"type": method_type, "extraction": {"source": source}});
+        match method_type {
+            "api_key" => method["secret_id"] = serde_json::json!("keys"),
+            "api_key_provider" => method["agent_id"] = serde_json::json!("agent"),
+            _ => {}
+        }
+        method
+    }
+
+    #[test]
+    fn a_new_method_reading_the_request_body_is_refused_on_save_but_loads_at_boot() {
+        for (method_type, source, location) in [
+            ("api_key", "mcp_meta", "MCP _meta"),
+            ("api_key_provider", "a2a_extension", "the A2A message extension"),
+            ("did_auth", "mcp_meta", "MCP _meta"),
+        ] {
+            let surface =
+                surface_with_caller_auth(serde_json::json!([body_method(method_type, source)]), serde_json::json!({}));
+            let error = validate_source_auth_config(&surface, None)
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                error,
+                format!(
+                    "Surface 'multi': source authentication method 1 ({method_type}) reads {location}, where the \
+                     gateway reads no caller credential; read it from a header"
+                )
+            );
+            validate_source_auth_surface(&surface).unwrap_or_else(|error| panic!("{method_type} loads: {error}"));
+        }
+    }
+
+    #[test]
+    fn a_stored_method_reading_the_request_body_is_kept_only_while_unchanged() {
+        let stored =
+            surface_with_caller_auth(serde_json::json!([body_method("api_key", "mcp_meta")]), serde_json::json!({}));
+        validate_source_auth_config(&stored, Some(&stored)).expect("an unrelated edit keeps the stored method");
+
+        let mut changed_method = body_method("api_key", "mcp_meta");
+        changed_method["secret_id"] = serde_json::json!("other-keys");
+        let changed = surface_with_caller_auth(serde_json::json!([changed_method]), serde_json::json!({}));
+        let error = validate_source_auth_config(&changed, Some(&stored))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("where the gateway reads no caller credential"), "{error}");
+
+        let moved = surface_with_caller_auth(serde_json::json!([api_key_method("X-API-Key")]), serde_json::json!({}));
+        validate_source_auth_config(&moved, Some(&stored)).expect("the method moves to a header");
     }
 
     #[test]

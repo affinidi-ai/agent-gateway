@@ -160,7 +160,8 @@ that method:
    empty (for JWT bearer, `token_header` holding a token in `token_scheme`, so an MPP
    `Authorization: Payment` credential is not a JWT; otherwise `extraction.field`), or, for
    mTLS, a client certificate reached the gateway. No credential is read from the body, so a
-   method that extracts from `mcp_meta` or `a2a_extension` is allowed only as the sole method.
+   method that extracts from `mcp_meta` or `a2a_extension` fails every caller; a save refuses
+   a new one (see the list below), and a stored one still loads.
 2. A request that carries no method's credential is checked against the primary method, so
    it fails as a missing credential of that method.
 3. A request that carries credentials for more than one method fails source authentication
@@ -201,8 +202,10 @@ Creating or saving a surface, and each of its enabled variants as resolved, refu
 
 - two methods that read the same credential location: the same header, compared without
   regard to case, both `mcp_meta`, both `a2a_extension`, or two mTLS methods;
-- a method that reads `mcp_meta` or `a2a_extension` when there is more than one method, since
-  it could never be selected;
+- a method that reads `mcp_meta` or `a2a_extension`, since no credential is read from the
+  request body, unless the surface as stored, or one of its enabled variants, has the same
+  method, so an unrelated edit to such a surface still saves and the method can be moved to a
+  header; with more than one method it is refused even then, since it could never be selected;
 - more than one `did_auth` method, because the `/authenticate` endpoints serve one;
 - a `from_jwt_claim` identity on the protected or external slot unless `jwt_bearer` is the only
   method; a Transit Point's own `from_jwt_claim` is held to that Transit Point's `source_auth`

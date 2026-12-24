@@ -799,7 +799,12 @@ gateway, which judges an avatar by its bytes and refuses anything else with `400
   method reads the request body, at most one DID Auth, and, while authorization server discovery
   is on, JWT Bearer only as the first method), shown on each row and on the canvas. Removing the
   primary method also turns discovery off, since discovery belongs to it. With several methods an incomplete one marks the element
-  unconfigured as `Method <n>: <reason>`.
+  unconfigured as `Method <n>: <reason>`. An API Key, API Key (provider) or DID Auth method
+  shows only its HTTP Header Name: MCP and A2A define no standard place for a caller credential
+  inside the request, and the gateway reads none there. Its location radio group (HTTP Header or
+  Protocol-Specific) is shown only while the method reads `mcp_meta` or `a2a_extension`, which
+  only a stored method can, since the gateway refuses to save a new one, so its owner can move it
+  to a header; once moved, the group is gone.
 - **JWT Bearer audiences**: Accepted Audiences is required; with none listed, discovery off and
   Audience Claim `aud`, the method shows `caller-auth-audiences-missing-warning`. Save is not
   blocked for it, since the gateway keeps a method stored without audiences unchanged and refuses

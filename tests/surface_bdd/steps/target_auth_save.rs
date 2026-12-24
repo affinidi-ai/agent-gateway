@@ -125,6 +125,80 @@ fn draft_access_point_checks_callers(
     }]});
 }
 
+/// The `extraction.source` of a place in the request body, where the gateway reads no caller
+/// credential.
+fn request_body_source(location: &str) -> &'static str {
+    match location {
+        "MCP _meta" => "mcp_meta",
+        "the A2A message extension" => "a2a_extension",
+        other => panic!("no request body location {other}"),
+    }
+}
+
+#[given(
+    expr = "a surface draft for route {string} whose Access Point checks callers by the API key in secret {string} read from {string}"
+)]
+async fn surface_draft_reading_api_key_from_request_body(
+    world: &mut SurfaceWorld,
+    route: String,
+    secret_id: String,
+    location: String,
+) {
+    let mut payload = build_primary_target_surface_payload(world, &route).await;
+    payload["name"] = json!(route.trim_start_matches('/'));
+    payload["status"] = json!("disabled");
+    payload["access_point"]["caller_authentication"] = json!({"methods": [{
+        "type": "api_key", "secret_id": secret_id,
+        "extraction": {"source": request_body_source(&location)}
+    }]});
+    world.surface_draft = Some(payload);
+}
+
+#[given(expr = "the surface requires {string} source authentication read from {string}")]
+fn surface_requires_source_auth_read_from(
+    world: &mut SurfaceWorld,
+    auth_type: String,
+    location: String,
+) {
+    world
+        .surface_config
+        .source_auth = Some(crate::steps::given::source_auth_fixture(&auth_type));
+    world
+        .surface_config
+        .source_auth_read_from = Some(request_body_source(&location).to_string());
+}
+
+fn stored_api_key_method(surface: &mut Value) -> &mut Value {
+    surface["access_point"]["caller_authentication"]["methods"]
+        .as_array_mut()
+        .and_then(|methods| {
+            methods
+                .iter_mut()
+                .find(|method| method["type"] == "api_key")
+        })
+        .expect("the stored surface checks callers with an API key")
+}
+
+#[when(expr = "the operator saves the surface with its API key method checking secret {string}")]
+async fn operator_saves_surface_with_api_key_secret(
+    world: &mut SurfaceWorld,
+    secret_id: String,
+) {
+    let mut surface = stored_surface(world).await;
+    stored_api_key_method(&mut surface)["secret_id"] = json!(secret_id);
+    save_surface(world, &surface).await;
+}
+
+#[when(expr = "the operator saves the surface reading the API key from header {string}")]
+async fn operator_saves_surface_reading_api_key_from_header(
+    world: &mut SurfaceWorld,
+    header: String,
+) {
+    let mut surface = stored_surface(world).await;
+    stored_api_key_method(&mut surface)["extraction"] = json!({"source": "http_header", "field": header});
+    save_surface(world, &surface).await;
+}
+
 #[given("the draft's Access Point is closed")]
 fn draft_access_point_is_closed(world: &mut SurfaceWorld) {
     draft(world)["access_point"]["public"] = json!(false);
