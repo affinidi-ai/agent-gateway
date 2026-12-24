@@ -1086,8 +1086,12 @@ const SurfaceCanvas: React.FC<SurfaceCanvasProps> = ({
   };
 
   // Stable structural fingerprint — only changes when nodes are added/removed/reordered
+  // or an NPC's arrow direction changes
   const structureKey = useMemo(
-    () => nodes.map(n => `${n.id}:${n.type}:${n.parentId || ''}`).join('|'),
+    () =>
+      nodes
+        .map(n => `${n.id}:${n.type}:${n.parentId || ''}:${n.connectionDirection || ''}`)
+        .join('|'),
     [nodes]
   );
 
@@ -2574,6 +2578,12 @@ const SurfaceCanvas: React.FC<SurfaceCanvasProps> = ({
       .enter()
       .append('line')
       .attr('class', 'link')
+      .attr('data-source-id', d =>
+        typeof d.source === 'string' ? d.source : (d.source as D3Node).id
+      )
+      .attr('data-target-id', d =>
+        typeof d.target === 'string' ? d.target : (d.target as D3Node).id
+      )
       .attr('stroke-width', d => (d.type === 'middleware' ? 1.5 : 2))
       .attr('stroke', d => {
         if (d.type === 'middleware') {

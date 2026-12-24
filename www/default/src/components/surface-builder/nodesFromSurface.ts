@@ -36,6 +36,10 @@ function reconstructNodesFromSurface(surface: AgentSurface | null): CanvasNode[]
     ...(typeof n.radius === 'number' ? { radius: n.radius } : {}),
     ...(n.direction ? { direction: n.direction } : {}),
     ...(n.slotId ? { slotId: n.slotId } : {}),
+    ...(n.config?.connection_direction === 'inbound' ||
+    n.config?.connection_direction === 'outbound'
+      ? { connectionDirection: n.config.connection_direction }
+      : {}),
     ...(n.config?.npc_description ? { description: n.config.npc_description } : {}),
     ...(n.config?.description ? { description: n.config.description } : {}),
   })) as CanvasNode[];
