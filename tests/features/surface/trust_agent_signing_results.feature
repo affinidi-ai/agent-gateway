@@ -31,6 +31,17 @@ Feature: What the gateway signs through a trust agent verifies against the trust
     Then the response status is 500
     And no token is issued
 
+  Scenario: An ID-JAG whose token the trust agent could not sign can be redeemed again
+    Given the operator has connected a trust agent that signs as its context "orders" with key "orders-key"
+    And the gateway signs through that trust agent by default
+    And the operator has a managed connection for agent "alpha" that can issue ID-JAG
+    And agent "alpha" holds an identity assertion for subject "did:example:user"
+    And agent "alpha" has obtained an ID-JAG redeemable at the gateway
+    And the trust agent refused to sign when agent "alpha" redeemed the ID-JAG
+    When agent "alpha" redeems the ID-JAG for a token scoped to audience "/reports"
+    Then the response status is 200
+    And the issued token is signed by the trust agent's key
+
   Scenario: The caller's identity presentation on a surface that signs through a trust agent carries a credential its context issued
     Given MCP surface "alpha" targets MCP server "bravo"
     And the surface has an explicit inbound identity slot for MCP

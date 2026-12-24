@@ -221,6 +221,8 @@ see [`TRUST_AGENT_SIGNING.md`](TRUST_AGENT_SIGNING.md#publication). Genuinely ex
   The record is atomic per grant, so concurrent redemptions of one ID-JAG
   cannot both succeed. A store that cannot record the redemption fails closed:
   `server_error`, and no token is issued.
+  `sts.replay_protection.backend` is still accepted but no longer used; any
+  value other than `in_process` logs a startup warning.
 - A replay is refused before a token is signed: the gateway first reads whether
   the grant is recorded, and `invalid_grant` if it is. That read only saves a
   signature; a store that cannot be read logs a warning and leaves the decision
@@ -230,8 +232,6 @@ see [`TRUST_AGENT_SIGNING.md`](TRUST_AGENT_SIGNING.md#publication). Genuinely ex
   once, one gets the token and the other `invalid_grant`, its signed token
   discarded. The MCP issuer's redemptions follow the same order in
   `sts.mcp_replay`.
-  `sts.replay_protection.backend` is still accepted but no longer used; any
-  value other than `in_process` logs a startup warning.
 - The grant is recorded only after every other check passes, so a benign failure
   (e.g. wrong audience) never burns a valid ID-JAG.
 - The issued access token's scope is **ceilinged to the grant**: `ceiling_scopes`

@@ -94,19 +94,13 @@ impl McpReplay {
         now: u64,
         max_lifetime_secs: u64,
     ) -> Result<bool, StsError> {
-        if profile_issuer.is_empty()
-            || profile_issuer.len() > 4096
-            || grant_issuer.is_empty()
-            || grant_issuer.len() > 4096
-            || jti.is_empty()
-            || jti.len() > 1024
-            || expiry
-                .checked_sub(now)
-                .is_none_or(|ttl| ttl == 0 || ttl > max_lifetime_secs)
+        let digest = mcp_grant_digest(profile_issuer, grant_issuer, jti)?;
+        if expiry
+            .checked_sub(now)
+            .is_none_or(|ttl| ttl == 0 || ttl > max_lifetime_secs)
         {
-            return Err(StsError::InvalidGrant("MCP ID-JAG identity or lifetime is invalid".into()));
+            return Err(invalid_mcp_grant());
         }
-        let digest = binding_digest(&(profile_issuer, grant_issuer, jti))?;
         match self {
             Self::Embedded(store) => store
                 .record_unique(Namespace::McpIdJag, &digest, expiry, now)
@@ -115,14 +109,19 @@ impl McpReplay {
                     tracing::error!(%error, "Failed to record an MCP ID-JAG redemption");
                     StsError::ServerError("MCP replay storage unavailable".into())
                 }),
-            Self::Dynamodb { client, table } => {
-                crate::storage::single_use::dynamodb_record_unique(client, table, "StsMcpReplay", &digest, expiry, now)
-                    .await
-                    .map_err(|error| {
-                        tracing::error!(%error, "Failed to record an MCP ID-JAG redemption");
-                        StsError::ServerError("MCP replay storage unavailable".into())
-                    })
-            }
+            Self::Dynamodb { client, table } => crate::storage::single_use::dynamodb_record_unique(
+                client,
+                table,
+                MCP_REPLAY_RECORD_TYPE,
+                &digest,
+                expiry,
+                now,
+            )
+            .await
+            .map_err(|error| {
+                tracing::error!(%error, "Failed to record an MCP ID-JAG redemption");
+                StsError::ServerError("MCP replay storage unavailable".into())
+            }),
         }
     }
 
@@ -138,14 +137,14 @@ impl McpReplay {
         jti: &str,
         now: u64,
     ) -> Result<bool, StsError> {
-        let digest = binding_digest(&(profile_issuer, grant_issuer, jti))?;
+        let digest = mcp_grant_digest(profile_issuer, grant_issuer, jti)?;
         let redeemed = match self {
             Self::Embedded(store) => store
                 .is_recorded(Namespace::McpIdJag, &digest, now)
                 .await
                 .map_err(|error| error.to_string()),
             Self::Dynamodb { client, table } => {
-                crate::storage::single_use::dynamodb_record_expiry(client, table, "StsMcpReplay", &digest)
+                crate::storage::single_use::dynamodb_record_expiry(client, table, MCP_REPLAY_RECORD_TYPE, &digest)
                     .await
                     .map(|expiry| expiry.is_some_and(|expiry| expiry > now))
                     .map_err(|error| error.to_string())
@@ -156,6 +155,29 @@ impl McpReplay {
             false
         }))
     }
+}
+
+const MCP_REPLAY_RECORD_TYPE: &str = "StsMcpReplay";
+
+fn invalid_mcp_grant() -> StsError {
+    StsError::InvalidGrant("MCP ID-JAG identity or lifetime is invalid".into())
+}
+
+fn mcp_grant_digest(
+    profile_issuer: &str,
+    grant_issuer: &str,
+    jti: &str,
+) -> Result<[u8; 32], StsError> {
+    if profile_issuer.is_empty()
+        || profile_issuer.len() > 4096
+        || grant_issuer.is_empty()
+        || grant_issuer.len() > 4096
+        || jti.is_empty()
+        || jti.len() > 1024
+    {
+        return Err(invalid_mcp_grant());
+    }
+    binding_digest(&(profile_issuer, grant_issuer, jti))
 }
 
 /// Records the redemption of the ID-JAG `jti` issued by `issuer` until
@@ -280,6 +302,13 @@ mod tests {
                 .await
                 .unwrap(),
             "an expired record no longer counts"
+        );
+        assert!(
+            replay
+                .id_jag_redeemed(PROFILE, "https://idp.example", &"j".repeat(1025), 10)
+                .await
+                .is_err(),
+            "a grant that could never be recorded is refused by the read"
         );
 
         let store = SingleUseStore::in_memory();

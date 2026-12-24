@@ -197,6 +197,29 @@ async fn trust_agent_can_no_longer_be_reached(world: &mut SurfaceWorld) {
     agent(world).stop();
 }
 
+#[given(expr = "the trust agent refused to sign when agent {string} redeemed the ID-JAG")]
+async fn trust_agent_refused_to_sign_a_redemption(
+    world: &mut SurfaceWorld,
+    redeemer: String,
+) {
+    agent(world).refuse_signing(true);
+    crate::steps::sts::redeem_id_jag(world, &redeemer, &redeemer, None, None).await;
+    let refused = world
+        .caller_response
+        .take()
+        .expect("the redemption was answered");
+    assert_eq!(refused.status, 500, "{}", refused.body);
+    assert!(
+        refused
+            .body
+            .get("access_token")
+            .is_none(),
+        "{}",
+        refused.body
+    );
+    agent(world).refuse_signing(false);
+}
+
 #[when("a verifier reads the gateway's published token keys")]
 async fn verifier_reads_published_token_keys(world: &mut SurfaceWorld) {
     let port = world

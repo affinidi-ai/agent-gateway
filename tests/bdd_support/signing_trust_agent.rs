@@ -29,6 +29,7 @@ struct Agent {
     signing: SigningKey,
     public_multibase: String,
     older_release: AtomicBool,
+    refuses_signing: AtomicBool,
 }
 
 impl Agent {
@@ -212,6 +213,13 @@ async fn trust_tasks(
     if task.contains("keys/show") && request["keyId"] == agent.key_id {
         return answer(json!({ "key": agent.key_record() }));
     }
+    if task.contains("keys/sign-")
+        && agent
+            .refuses_signing
+            .load(Ordering::SeqCst)
+    {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": "signing is unavailable" }))).into_response();
+    }
     if task.contains("keys/sign-jws") && request["keyId"] == agent.key_id {
         return answer(sign_jws(&agent, request));
     }
@@ -242,6 +250,7 @@ impl SigningTrustAgent {
             public_multibase: multibase::encode(multibase::Base::Base58Btc, &multicodec),
             signing,
             older_release: AtomicBool::new(false),
+            refuses_signing: AtomicBool::new(false),
         });
         let app = Router::new()
             .route("/health", get(health))
@@ -267,6 +276,16 @@ impl SigningTrustAgent {
         self.agent
             .older_release
             .store(true, Ordering::SeqCst);
+    }
+
+    /// Refuse every signature while `refused`, still answering everything else.
+    pub fn refuse_signing(
+        &self,
+        refused: bool,
+    ) {
+        self.agent
+            .refuses_signing
+            .store(refused, Ordering::SeqCst);
     }
 
     /// Stop answering: the gateway can no longer reach this trust agent.

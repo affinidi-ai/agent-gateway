@@ -5338,19 +5338,14 @@ mod tests {
     /// Redeems `form` three times against a signer whose first signature
     /// fails: the grant stays redeemable after that failure, is redeemed by
     /// the next attempt, and its replay is refused without another signature.
-    async fn assert_redeemable_after_a_failed_signature(
-        claims: HashMap<String, Value>,
-        record: StsClientRecord,
-        form: TokenEndpointForm,
-        profile: Option<&crate::sts::mcp_profile::McpIssuerProfile>,
-    ) {
+    async fn assert_redeemable_after_a_failed_signature(redemption: IdJagRedemption) {
         let signer = Arc::new(FailsOnceSigner::default());
         let state = StsState {
             signer: signer.clone(),
-            ..state_with(claims, client(record, Some("s3cret")))
+            ..state_with(redemption.claims, client(redemption.record, Some("s3cret")))
         };
         let headers = HeaderMap::new();
-        let redeem = || dispatch_with_profile(&state, &headers, form.clone(), profile);
+        let redeem = || dispatch_with_profile(&state, &headers, redemption.form.clone(), redemption.profile.as_ref());
 
         assert_eq!(redeem().await.unwrap_err(), StsError::ServerError("signing failed".to_string()));
         let minted: Value = serde_json::from_str(
@@ -5371,11 +5366,17 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn an_id_jag_whose_token_could_not_be_signed_stays_redeemable() {
+    struct IdJagRedemption {
+        claims: HashMap<String, Value>,
+        record: StsClientRecord,
+        form: TokenEndpointForm,
+        profile: Option<crate::sts::mcp_profile::McpIssuerProfile>,
+    }
+
+    fn gateway_id_jag_redemption(jti: &str) -> IdJagRedemption {
         let id_jag = json!({
             "iss": "did:webvh:example:gw", "sub": "user-123", "aud": "did:webvh:example:gw",
-            "client_id": "agent-client", "jti": "grant-signing-failed", "exp": now_secs() + 120
+            "client_id": "agent-client", "jti": jti, "exp": now_secs() + 120
         });
         let assertion = id_jag_assertion(&id_jag);
         let form = TokenEndpointForm {
@@ -5386,19 +5387,22 @@ mod tests {
             audience: Some("https://target.example".to_string()),
             ..Default::default()
         };
-        assert_redeemable_after_a_failed_signature(HashMap::from([(assertion, id_jag)]), base_record(), form, None)
-            .await;
+        IdJagRedemption {
+            claims: HashMap::from([(assertion, id_jag)]),
+            record: base_record(),
+            form,
+            profile: None,
+        }
     }
 
-    #[tokio::test]
-    async fn an_mcp_id_jag_whose_token_could_not_be_signed_stays_redeemable() {
+    fn mcp_id_jag_redemption(jti: &str) -> IdJagRedemption {
         let profile = crate::sts::mcp_profile::McpIssuerProfile {
             issuer: "https://gateway.example/api/oauth2/mcp".into(),
         };
         let resource = "https://gateway.example/surfaces/alpha";
         let grant = json!({
             "iss": "https://idp.example/", "sub": "user-123", "aud": profile.issuer,
-            "resource": resource, "exp": now_secs() + 90, "jti": "mcp-grant-signing-failed", "scope": "read",
+            "resource": resource, "exp": now_secs() + 90, "jti": jti, "scope": "read",
             "client_id": "agent-client", "act": {"sub": "verified-agent"}
         });
         let assertion = id_jag_assertion(&grant);
@@ -5414,7 +5418,99 @@ mod tests {
             scope: Some("read".into()),
             ..Default::default()
         };
-        assert_redeemable_after_a_failed_signature(HashMap::from([(assertion, grant)]), record, form, Some(&profile))
-            .await;
+        IdJagRedemption {
+            claims: HashMap::from([(assertion, grant)]),
+            record,
+            form,
+            profile: Some(profile),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_id_jag_whose_token_could_not_be_signed_stays_redeemable() {
+        assert_redeemable_after_a_failed_signature(gateway_id_jag_redemption("grant-signing-failed")).await;
+    }
+
+    #[tokio::test]
+    async fn an_mcp_id_jag_whose_token_could_not_be_signed_stays_redeemable() {
+        assert_redeemable_after_a_failed_signature(mcp_id_jag_redemption("mcp-grant-signing-failed")).await;
+    }
+
+    /// Signer that holds each signature until a second one is asked for, so
+    /// two redemptions are both past the replay read before either records.
+    struct SignsInPairs(tokio::sync::Barrier);
+
+    #[async_trait::async_trait]
+    impl StsSigner for SignsInPairs {
+        async fn issuer(&self) -> Result<String, StsError> {
+            Ok("did:webvh:example:gw".to_string())
+        }
+        async fn sign(
+            &self,
+            claims: &Value,
+        ) -> Result<String, StsError> {
+            self.0.wait().await;
+            Ok(serde_json::to_string(claims).unwrap())
+        }
+        async fn sign_id_jag(
+            &self,
+            claims: &Value,
+        ) -> Result<String, StsError> {
+            self.sign(claims).await
+        }
+        async fn public_jwks(&self) -> Result<Value, StsError> {
+            Ok(json!({ "keys": [] }))
+        }
+    }
+
+    async fn assert_one_token_for_two_redemptions_at_once(redemption: IdJagRedemption) {
+        let state = StsState {
+            signer: Arc::new(SignsInPairs(tokio::sync::Barrier::new(2))),
+            ..state_with(redemption.claims, client(redemption.record, Some("s3cret")))
+        };
+        let headers = HeaderMap::new();
+        let redeem = || dispatch_with_profile(&state, &headers, redemption.form.clone(), redemption.profile.as_ref());
+
+        let (first, second) =
+            tokio::time::timeout(std::time::Duration::from_secs(10), async { tokio::join!(redeem(), redeem()) })
+                .await
+                .expect("both redemptions reach the signer");
+        let refused: Vec<StsError> = [first, second]
+            .into_iter()
+            .filter_map(Result::err)
+            .collect();
+        assert_eq!(refused, vec![StsError::InvalidGrant(ID_JAG_ALREADY_REDEEMED.to_string())]);
+    }
+
+    #[tokio::test]
+    async fn two_redemptions_of_one_id_jag_at_once_issue_one_token() {
+        assert_one_token_for_two_redemptions_at_once(gateway_id_jag_redemption("grant-raced")).await;
+    }
+
+    #[tokio::test]
+    async fn two_redemptions_of_one_mcp_id_jag_at_once_issue_one_token() {
+        assert_one_token_for_two_redemptions_at_once(mcp_id_jag_redemption("mcp-grant-raced")).await;
+    }
+
+    #[tokio::test]
+    async fn an_mcp_id_jag_with_an_over_long_jti_is_refused_before_anything_is_signed() {
+        let redemption = mcp_id_jag_redemption(&"j".repeat(1025));
+        let signer = Arc::new(FailsOnceSigner::default());
+        let state = StsState {
+            signer: signer.clone(),
+            ..state_with(redemption.claims, client(redemption.record, Some("s3cret")))
+        };
+
+        let refused = dispatch_with_profile(&state, &HeaderMap::new(), redemption.form, redemption.profile.as_ref())
+            .await
+            .unwrap_err();
+
+        assert!(matches!(refused, StsError::InvalidGrant(_)), "{refused:?}");
+        assert_eq!(
+            signer
+                .attempts
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
     }
 }

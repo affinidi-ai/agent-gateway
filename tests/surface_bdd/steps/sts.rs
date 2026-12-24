@@ -429,7 +429,7 @@ async fn obtain_id_jag(
 /// Redeem `owner`'s stored ID-JAG (RFC 7523 `jwt-bearer`) authenticating as
 /// `redeemer`, for an access token optionally scoped to `audience`/`scope`.
 /// Records the response as the caller response.
-async fn redeem_id_jag(
+pub(crate) async fn redeem_id_jag(
     world: &mut SurfaceWorld,
     redeemer: &str,
     owner: &str,

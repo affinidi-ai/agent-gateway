@@ -517,6 +517,11 @@ backend call. A record the store cannot write fails closed: the ID-JAG is not re
 (`server_error`), and the Fabric envelope is refused (a `forward-request` is answered `503`).
 Voided payment evidence the store cannot read is treated as voided.
 
+Whether an ID-JAG was already redeemed is also read before its token is signed, so a replay
+costs no signature; when the store cannot read it, recording the redemption decides. On
+`dynamodb` both reads are a consistent `GetItem`, so grant it beside `PutItem` and `DeleteItem`
+(see [Shared storage for several instances](DEPLOYMENT_REQUIREMENTS.md#shared-storage-for-several-instances)).
+
 The proofs of admitted agent presentations are recorded in this store too (the `agent-presentation`
 namespace, kept until the record expires), so a restart, and with `dynamodb` every node, refuses a
 copy (see [Identity presentation receiver and single
