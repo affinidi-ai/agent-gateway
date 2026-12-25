@@ -11,6 +11,13 @@ changes:
         instead of a generic failure. A refusal that is not the gateway's own plain-text answer,
         such as a proxy's error page, is not shown: a 413 gets the size limit and anything else
         the generic failure.
+    - timestamp: '2026-12-25T14:30:00Z'
+      title: Refuse a save or a move of an A2A proxy stored off the Direct Line hosts
+      description: >-
+        An A2A proxy stored with a base URL that is not on a Direct Line service host takes no
+        save, a rename or disable included, until an administrator points it at a Direct Line
+        host. A move of such a proxy to another tenant answered 500; it now answers 400 with the
+        reason and changes nothing.
   removed: []
   security:
     - timestamp: '2026-12-14T20:13:00Z'
