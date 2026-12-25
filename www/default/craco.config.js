@@ -62,9 +62,9 @@ module.exports = {
             maxAsyncRequests: 25,
             minSize: 20000,
             cacheGroups: {
-              // The bundled third-party styles (src/styles/vendor.css) in one stylesheet, in the
-              // order that file imports them, so Bootstrap 5 still applies after SB Admin 2, which
-              // public/index.html links first.
+              // The bundled third-party styles (src/styles/vendor.css) in one stylesheet, so they
+              // keep the order that file imports them in. SB Admin 2 comes before them all, since
+              // public/index.html links it before the build's stylesheets.
               vendorStyles: {
                 test: /[\\/](node_modules[\\/](@fortawesome[\\/]fontawesome-free|@fontsource[\\/]nunito|bootstrap)[\\/].*|src[\\/]styles[\\/]vendor)\.css$/,
                 type: "css/mini-extract",

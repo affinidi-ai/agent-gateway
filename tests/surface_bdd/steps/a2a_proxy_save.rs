@@ -139,3 +139,13 @@ async fn proxy_sends_its_secret_to(
     let proxy = stored_proxy(world, &name).await;
     assert_eq!(proxy["backend"]["base_url"], base_url, "{proxy}");
 }
+
+#[then(expr = "the A2A proxy {string} has the description {string}")]
+async fn proxy_has_the_description(
+    world: &mut SurfaceWorld,
+    name: String,
+    description: String,
+) {
+    let proxy = stored_proxy(world, &name).await;
+    assert_eq!(proxy["description"], description, "{proxy}");
+}

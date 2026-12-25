@@ -221,6 +221,24 @@ pub async fn create_a2a_proxy<S: A2aProxyStore>(
     Ok(Json(proxy))
 }
 
+/// Held by an A2A proxy update, a delete and a move of a proxy to another tenant, from the read of
+/// the stored proxy to its write ([`hold_a2a_proxy_updates`]), so the `secrets.view` check compares
+/// the request with the backend it replaces, a move checks the secret the proxy names when it
+/// moves, and none writes back what another changed or deleted meanwhile.
+static A2A_PROXY_UPDATES: std::sync::LazyLock<tokio::sync::Mutex<()>> = std::sync::LazyLock::new(Default::default);
+
+/// [`A2A_PROXY_UPDATES`], held until this is dropped.
+pub(crate) struct A2aProxyUpdates {
+    _held: tokio::sync::MutexGuard<'static, ()>,
+}
+
+/// Hold [`A2A_PROXY_UPDATES`] until the guard is dropped.
+pub(crate) async fn hold_a2a_proxy_updates() -> A2aProxyUpdates {
+    A2aProxyUpdates {
+        _held: A2A_PROXY_UPDATES.lock().await,
+    }
+}
+
 pub async fn update_a2a_proxy<S: A2aProxyStore>(
     Extension(store): Extension<Arc<S>>,
     Extension(secrets_store): Extension<Option<Arc<dyn SecretsStore>>>,
@@ -230,6 +248,7 @@ pub async fn update_a2a_proxy<S: A2aProxyStore>(
     editor: ProxyEditor,
     Json(request): Json<UpdateA2aProxyRequest>,
 ) -> Result<Json<A2aProxy>, (StatusCode, String)> {
+    let _updating = hold_a2a_proxy_updates().await;
     let mut proxy = store
         .get(&id)
         .await
@@ -300,6 +319,7 @@ pub async fn delete_a2a_proxy<S: A2aProxyStore>(
     context: Option<Extension<PatTenantContext>>,
     scope: Option<Extension<PatResourceScope>>,
 ) -> Result<StatusCode, (StatusCode, String)> {
+    let _updating = hold_a2a_proxy_updates().await;
     let proxy = store
         .get(&id)
         .await
@@ -705,6 +725,141 @@ mod tests {
         }
     }
 
+    /// Lets the first read of a proxy go on only when the test says so, so another update can run
+    /// between that read and the write that follows it.
+    struct ReadPausingStore {
+        inner: Arc<FileSystemA2aProxyStore>,
+        pause: tokio::sync::Mutex<Option<(tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl A2aProxyStore for ReadPausingStore {
+        async fn create(
+            &self,
+            proxy: &A2aProxy,
+        ) -> anyhow::Result<()> {
+            self.inner.create(proxy).await
+        }
+
+        async fn get(
+            &self,
+            id: &str,
+        ) -> anyhow::Result<Option<A2aProxy>> {
+            let read = self.inner.get(id).await;
+            let pause = self.pause.lock().await.take();
+            if let Some((has_read, go_on)) = pause {
+                let _ = has_read.send(());
+                let _ = go_on.await;
+            }
+            read
+        }
+
+        async fn list_all(&self) -> anyhow::Result<Vec<A2aProxy>> {
+            self.inner.list_all().await
+        }
+
+        async fn delete(
+            &self,
+            id: &str,
+        ) -> anyhow::Result<()> {
+            self.inner.delete(id).await
+        }
+
+        async fn update(
+            &self,
+            proxy: &A2aProxy,
+        ) -> anyhow::Result<()> {
+            self.inner.update(proxy).await
+        }
+    }
+
+    async fn update_in(
+        store: &Arc<ReadPausingStore>,
+        editor: ProxyEditor,
+        id: &str,
+        update: serde_json::Value,
+    ) -> Result<Json<A2aProxy>, (StatusCode, String)> {
+        let request: UpdateA2aProxyRequest = serde_json::from_value(update).expect("request");
+        update_a2a_proxy(
+            Extension(store.clone()),
+            Extension(direct_line_secrets()),
+            Path(id.to_string()),
+            None,
+            None,
+            editor,
+            Json(request),
+        )
+        .await
+    }
+
+    /// A poweruser's rename keeps the secret and base URL it read. An administrator who moves the
+    /// secret meanwhile is not undone by the rename's write: the updates run one after the other.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_save_that_keeps_the_secret_does_not_undo_a_move_made_while_it_ran() {
+        let (_dir, inner) = appliance_store().await;
+        let Json(created) = create_as(&inner, ProxyEditor::signed_in_as(UserRole::Administrator).await)
+            .await
+            .expect("created");
+        let id = created.id;
+        let (has_read, rename_has_read) = tokio::sync::oneshot::channel();
+        let (go_on, rename_goes_on) = tokio::sync::oneshot::channel();
+        let store = Arc::new(ReadPausingStore {
+            inner: inner.clone(),
+            pause: tokio::sync::Mutex::new(Some((has_read, rename_goes_on))),
+        });
+        let poweruser = ProxyEditor::signed_in_as(UserRole::PowerUser).await;
+        let administrator = ProxyEditor::signed_in_as(UserRole::Administrator).await;
+        let read_backend = serde_json::to_value(&created.backend).expect("backend");
+        let regional = "https://europe.directline.botframework.com/v3/directline";
+
+        let renaming = tokio::spawn({
+            let (store, id) = (store.clone(), id.clone());
+            async move {
+                update_in(&store, poweruser, &id, serde_json::json!({"name": "renamed", "backend": read_backend})).await
+            }
+        });
+        rename_has_read
+            .await
+            .expect("the rename has read the proxy");
+        let moving = tokio::spawn({
+            let (store, id) = (store.clone(), id.clone());
+            async move {
+                update_in(
+                    &store,
+                    administrator,
+                    &id,
+                    serde_json::json!({"backend": {"kind": "copilot_direct_line", "secret_id": "appliance-direct-line", "base_url": regional}}),
+                )
+                .await
+            }
+        });
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(200);
+        while !moving.is_finished() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        go_on
+            .send(())
+            .expect("the rename goes on");
+
+        let Json(renamed) = renaming
+            .await
+            .unwrap()
+            .expect("the rename is saved");
+        assert_eq!(renamed.backend, created.backend);
+        let Json(moved) = moving
+            .await
+            .unwrap()
+            .expect("the move is saved");
+        assert_eq!(moved.name, "renamed", "the move reads the proxy after the rename");
+        let stored = inner
+            .get(&id)
+            .await
+            .expect("get")
+            .expect("stored");
+        assert_eq!(stored.name, "renamed");
+        assert_eq!(stored.backend, backend_with("appliance-direct-line", regional), "the move stands");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn saving_a_proxy_waits_for_a_secret_delete_in_progress() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1106,5 +1261,88 @@ mod tests {
             .expect("persisted proxy");
         assert_eq!(persisted.id, id);
         assert_eq!(persisted.updated_at, updated.updated_at);
+    }
+
+    /// A delete waits while an update or a tenant move holds the update lock, so a proxy deleted
+    /// meanwhile is not written back by the update that read it before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn deleting_an_a2a_proxy_waits_for_an_update_in_progress() {
+        let (_dir, store) = appliance_store().await;
+        let proxy = A2aProxy::new("worker".to_string(), "before".to_string(), backend(), None);
+        let id = proxy.id.clone();
+        store
+            .create(&proxy)
+            .await
+            .expect("create");
+        let updating = hold_a2a_proxy_updates().await;
+
+        let deleting = tokio::spawn({
+            let store = store.clone();
+            let id = id.clone();
+            async move { delete_a2a_proxy(Extension(store), Path(id), None, None).await }
+        });
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(200);
+        while tokio::time::Instant::now() < deadline {
+            assert!(!deleting.is_finished(), "the delete waits for the update that holds the lock");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        drop(updating);
+
+        assert_eq!(
+            deleting
+                .await
+                .unwrap()
+                .expect("and deletes the proxy once it ends"),
+            StatusCode::NO_CONTENT
+        );
+        assert!(
+            store
+                .get(&id)
+                .await
+                .expect("get")
+                .is_none()
+        );
+    }
+
+    /// A proxy stored with a base URL off the Direct Line hosts, as one saved before that rule could
+    /// be, takes no save at all until its base URL is corrected: a rename and a disable are refused
+    /// and leave it as it was.
+    #[tokio::test]
+    async fn a_proxy_stored_off_the_direct_line_hosts_takes_no_rename_or_disable() {
+        let (dir, store) = appliance_store().await;
+        let stored = serde_json::json!({
+            "id": "proxy-1", "name": "worker",
+            "backend": {
+                "kind": "copilot_direct_line", "secret_id": "appliance-direct-line",
+                "base_url": "https://directline.invalid/v3/directline"
+            },
+            "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"
+        });
+        std::fs::write(
+            dir.path()
+                .join("proxy-1.json"),
+            stored.to_string(),
+        )
+        .expect("stored proxy");
+        let stored_now = || async {
+            serde_json::to_value(
+                store
+                    .get("proxy-1")
+                    .await
+                    .expect("get")
+                    .expect("still stored"),
+            )
+            .expect("proxy as JSON")
+        };
+        let before = stored_now().await;
+
+        for update in [serde_json::json!({"name": "renamed"}), serde_json::json!({"status": "disabled"})] {
+            let refused =
+                update_as(&store, ProxyEditor::signed_in_as(UserRole::Administrator).await, "proxy-1", update.clone())
+                    .await
+                    .expect_err("refused");
+            assert_eq!(refused.0, StatusCode::BAD_REQUEST, "{update}: {refused:?}");
+            assert_eq!(stored_now().await, before, "{update}");
+        }
     }
 }

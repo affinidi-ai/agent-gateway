@@ -60,7 +60,7 @@ pub struct SurfaceConfigBuilder {
     pub target_base_path: Option<String>,
     pub mcp_proxy_target: Option<McpProxyTargetFixture>,
     pub a2a_proxy_target: Option<A2aProxyTargetFixture>,
-    /// The gateway runs without `AG_ALLOW_LOCAL_A2A_PROXY`, so the A2A proxy's loopback Target
+    /// The gateway runs with `AG_ALLOW_LOCAL_A2A_PROXY=false`, so the A2A proxy's loopback Target
     /// service is a host outside the Direct Line service, as a proxy stored before the host rule
     /// can be.
     pub a2a_proxy_without_local_dial: bool,
