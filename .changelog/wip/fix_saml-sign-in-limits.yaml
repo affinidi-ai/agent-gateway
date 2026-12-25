@@ -5,6 +5,13 @@ changes:
   fixed: []
   removed: []
   security:
+    - timestamp: '2026-12-25T19:37:00Z'
+      title: Apply the SAML ACS limit before the posted form is read
+      description: >-
+        /saml/acs now answers a post that is not a page the browser opens, and a post from a
+        client IP over its ACS limit, before it reads any of the request body; the form used to
+        be read and parsed first. A form over the 784 KiB body limit gets a readable 413 page,
+        and counts against the ACS limit like any other form that cannot be read.
     - timestamp: '2026-12-12T15:30:00Z'
       title: Accept a SAML response only for the sign-in its signature names
       description: >-
