@@ -711,6 +711,13 @@ and canonicalization transforms. A response carrying another `Response`, an `Ass
 the top level, or the same `ID` twice is refused, so an element the identity provider signed
 for another purpose, such as an error response, can't be wrapped around a forged assertion.
 
+A response must answer a sign-in the gateway started within the last five minutes and has not
+yet completed, named in its `InResponseTo`: an `InResponseTo` in the assertion's
+`SubjectConfirmationData` must name the same sign-in, and must be there when only the
+`Assertion` is signed, because that signature does not cover the `Response`'s own. A response
+with more than 10,000 elements, more than 32 attributes on one element or more than 32
+namespace declarations in scope is refused before its signature is checked.
+
 `role_mapping` decides what an authenticated user may do. A mapping that sends an
 unexpected identity-provider role to `administrator` grants full management access, so
 treat it as a security-relevant setting rather than a convenience.
