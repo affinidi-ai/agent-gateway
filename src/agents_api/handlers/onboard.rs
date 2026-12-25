@@ -1,7 +1,8 @@
 //! Agent onboarding handler
 //!
-//! This handler allows agents to self-register with identity fields
-//! and receive a DID that can be used with the sign-jwt and verify-jwt endpoints.
+//! Issues an agent identity from identity fields, as `POST /v1/identity/issue` does with its
+//! `agent_identity` object, and returns its DID for the sign-jwt and verify-jwt endpoints. The
+//! route needs the `identity.issue` permission.
 //!
 //! Trust-registry writes for the agent DID are owned by the Trust Recorder
 //! stage (`src/trust_registry_verification/trust_recorder.rs`), which fires
@@ -45,10 +46,9 @@ pub struct OnboardResponse {
 /// 2. Creates or retrieves an existing identity with that hash
 /// 3. Returns the DID for the agent to use with signing APIs
 ///
-/// The endpoint is public (agent self-registration), so the body cannot name an
-/// issuer: a request carrying `issuer_did` or any other unknown field is rejected,
-/// and the trust-registry binding is derived server-side by the Trust Recorder
-/// from the surface configuration.
+/// The body cannot name an issuer: a request carrying `issuer_did` or any other
+/// unknown field is rejected, and the trust-registry binding is derived server-side
+/// by the Trust Recorder from the surface configuration.
 ///
 /// The endpoint is idempotent - calling with the same identity fields
 /// will return the same DID.
@@ -76,12 +76,7 @@ pub async fn onboard(
     // Issue or get existing credential/DID
     let response = state
         .vc_issuer
-        .issue_or_get_credential(
-            request.identity_fields,
-            Some(identity_hash.clone()),
-            None, // No channel_config_id for self-registration
-            None,
-        )
+        .issue_or_get_credential(request.identity_fields, Some(identity_hash.clone()), None, None)
         .await
         .map_err(|e| {
             tracing::error!(error = %e, identity_hash = %identity_hash, "Failed to onboard agent");

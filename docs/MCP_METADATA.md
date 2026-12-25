@@ -1325,7 +1325,7 @@ authentication, so it cannot be combined with
 | Setting | `mcp_http.authorization`, with `sts.mcp_issuer` in the network configuration | `access_point.caller_authentication.protected_resource` on a JWT Bearer caller authentication |
 | Who issues tokens | The gateway's STS profile | An authorization server you run, for example Ory Hydra, Auth0 or Microsoft Entra ID |
 | Clients | Pre-registered confidential clients that exchange tokens with the gateway STS (token exchange, ID-JAG redemption) | Standard MCP clients that discover the authorization server and sign in there |
-| Token check | EdDSA `at+jwt` from the profile issuer, audience equal to the resource, every configured scope required | The JWT verification strategy, audience equal to the resource; scopes are advertised, not required |
+| Token check | EdDSA or ML-DSA-87 `at+jwt` from the profile issuer, audience equal to the resource, every configured scope required | The JWT verification strategy, audience equal to the resource; scopes are advertised, not required |
 | Refusal | `401`, or `403 insufficient_scope` for a missing scope, with a challenge | `401` with a challenge |
 | Metadata names | The gateway STS profile issuer | The configured authorization servers |
 
@@ -1480,8 +1480,8 @@ to all requests on the opted-in endpoint, not only modern-shaped requests,
 so removing modern metadata cannot bypass it. Unconfigured endpoints retain
 existing authentication behavior.
 
-Resource checks require one Authorization Bearer token with an EdDSA signature
-from the configured gateway keys, `typ: at+jwt`, exact issuer, resource audience,
+Resource checks require one Authorization Bearer token with an EdDSA or ML-DSA-87
+signature from the configured gateway keys, under the algorithm of the key its `kid` selects, `typ: at+jwt`, exact issuer, resource audience,
 nonempty subject, valid expiry/not-before, and required scopes. Missing or
 invalid tokens return `401`; insufficient scope returns `403` and the complete
 required scope set; missing verification/configuration returns `503`, not a
@@ -1883,13 +1883,17 @@ allows 128 receiving and 128 sending stream registrations, with 8 request stream
 are additionally bounded, at 512 per allowed stream, with a share per peer and per tenant. See [Framed Fabric limits](#framed-fabric-limits). Capability negotiation intersects supported features
 and byte limits. Both send and receive registrations retain that immutable
 agreement and check every frame against it; senders split at the smaller peer
-chunk limit. The DIDComm sender checks the actual encrypted payload against
+chunk limit. The DIDComm sender, on an ML-DSA-87 gateway signing each frame, checks the actual encrypted payload against
 `a2a.fabric_stream_max_envelope_bytes` before sending. The setting is optional.
 When set it must be from 65536 to 1048576 bytes and no larger than
 `a2a.sdk_inbound_cache_bytes`. When unset the limit is 131072 bytes, or the SDK
 inbound cache size when that is smaller, and no range check applies, so a
 bootstrap config without the setting loads whatever its cache size; generated
-bootstrap configs omit it. Operators must align this budget with their
+bootstrap configs omit it. Signing a frame with ML-DSA-87 base64url-encodes it inside the
+encrypted envelope, so the largest frame takes 97,522 bytes signed (99,726 with the hybrid ML-KEM envelope) and 66,823 unsigned: both
+exceed the 65536-byte minimum, and an ML-DSA-87 gateway needs a limit of at least 100000
+(a small `a2a.sdk_inbound_cache_bytes` caps it too); the 131072-byte default fits. Ed25519
+gateways send unsigned. Operators must align this budget with their
 mediator's envelope limit; real mediator overhead and throughput remain
 conformance requirements, not an assumption established by the unit tests.
 

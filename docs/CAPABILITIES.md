@@ -104,7 +104,9 @@ issuers, trust registries, and Connection Points each at their own path. Each do
 carries the verification methods and service endpoints another system needs to check a
 signature. The gateway's DID and managed agent DIDs list the Multikey that signs their
 credentials and presentations (`#key-2`) under `assertionMethod` and `authentication`, so strict
-Data Integrity verifiers accept them. An agent's presentations claim `authentication`, the proof
+Data Integrity verifiers accept them. A gateway whose identity was created with ML-DSA-87 lists
+only its ML-DSA-87 key (`#key-3`) under `assertionMethod`, and `#key-2` under `authentication`
+(see [Local signing](TRUST_AGENT_SIGNING.md#local-signing)). An agent's presentations claim `authentication`, the proof
 purpose presentations conventionally claim, once its `did:webvh` DID log lists the key there, and
 `assertionMethod` before; a legacy `did:web` agent keeps claiming `assertionMethod`. An agent DID
 that got the key listed by a repair claims `authentication` only 65 minutes after that version: the
@@ -113,13 +115,15 @@ plus a margin for clock differences; a
 DID that listed it from its first version claims it at once. A gateway whose published DID document leaves the Multikey out of
 either adds it when it starts Active, or when a Standby node is promoted (see
 [Server mode](CONFIGURATION_RELOAD.md#server-mode)): a `did:webvh` DID gets a new log
-version signed with the gateway key, so the DID and its earlier versions stay as they are, and a
+version signed with the update key its log committed to (see
+[Update keys and pre-rotation](TRUST_AGENT_SIGNING.md#update-keys-and-pre-rotation)), so the DID and its earlier versions stay as they are, and a
 `did:web` DID gets its document rewritten. Each managed agent DID is repaired the same way at
 those times, with a new log version signed by the agent's own key; an agent DID document that
 does not publish the Multikey gets it published too, as the agent key it already holds, and an
 agent document that lacks either relationship gets it. No key is created or replaced: the new
 version and the stored `did.json` differ from what they held only by the Multikey added to
-`assertionMethod` and `authentication`. A gateway document that lacks either relationship, and
+`assertionMethod` and `authentication`, or to `authentication` alone for a gateway whose identity
+was created with ML-DSA-87. A gateway document that lacks either relationship, and
 any document that publishes another key as its own `#key-2` or publishes `#key-2` more than once,
 is left as it is; a stored `did.json` that is missing or does not parse is written again from the
 latest log version. A log that does not verify, or whose latest version
@@ -316,10 +320,86 @@ does not count, because the registry answers it whether or not it approved this 
 connection the registry never approved, or whose approval was withdrawn, stays as it is, and so
 does a registry that got stuck at Connecting before this record existed: it becomes Connected when
 the registry approves again, or when the connection is created again.
+
 A rejection from the registry or its mediator marks the connection Failed, and it stays Failed
-until an operator reconnects it. Messages about the connection from any other sender are ignored.
-An `admin_did`
-connection ignores setup messages: only an access check moves it to Connected.
+until an operator reconnects it. A DIDComm warning (a code starting `w.`, such as the mediator closing a websocket
+another one replaced) is never a rejection, and leaves the status as it is; sent as a problem report it is not a
+query's answer either, while a Trust Tasks refusal answers its query whatever its code. On a Connected
+registry a report of a passing condition is not a rejection either and leaves the status as it is: a
+mediator limit (a code containing `.limits.`, such as a full queue), a full forwarding queue
+(`me.res.forwarding.queue.limit`), a message the mediator dropped after its forwarding retries
+(`e.p.me.res.forwarding.abandoned`), full mediator storage (`me.res.storage.full`), a DID the
+mediator could not resolve (`did.resolve`), or a Trust Tasks refusal marked `retryable`. The same holds for a registry
+the registry has approved before, such as one Connecting again, and for one being retried after
+a temporary failure, which stays Connecting or Failed for a temporary reason and goes on being
+retried. Only before a never-approved setup is approved does such a report mark it Failed, since
+a refused setup is never answered. Messages about the connection from any other sender are
+ignored. An `admin_did` connection ignores setup messages: only an access check moves it to
+Connected.
+
+A query checks its connection with a status request before sending when nothing has been heard
+on the connection's websocket yet, when it has delivered nothing for 30 seconds, when its
+stream failed or disconnected, when an earlier query could not be forwarded or timed out (its
+own deadline or its Trust Check's timeout) with nothing delivered since it was sent, or after the mediator warned that it closed the websocket
+for a duplicate one; while answers keep arriving it sends at once. A connection that turns out
+stale is rebuilt once per query, or moved to a replacement another build already installed. A
+rebuild closes the stale connection once the registry's keys are loaded, before it opens the
+new websocket. When a rebuild fails, the background retry under `[reconnect_policy]` rebuilds
+it. Until that retry is due a query starts no rebuild of its own: it fails at once as
+`TRUST_REGISTRY_UNREACHABLE`, naming when the next attempt is. A stale connection a rebuild
+failed before closing stays installed, and the retry keeps it, ending the backoff, when its
+websocket has delivered something within the last 30 seconds. Each rebuild opens a new
+mediator websocket, so this keeps a mediator that throttles new websockets from refusing the
+gateway for as long as traffic lasts. While the mediator limits a Connected registry it stays
+Connected; see the mediator limit metric in [`OBSERVABILITY.md`](OBSERVABILITY.md#trust-registry-mediator-limit-metric).
+
+When a query finds a Connected registry's connection dead and its rebuild fails,
+the registry is marked Failed for a temporary reason (`failure_kind: "temporary"` on the record)
+when the rebuild ends, even if the query stopped waiting for it first, and the gateway retries it
+in the background by the reconnect policy's backoff. While an attempt runs the registry shows
+Connecting, after a failed attempt Failed again, and once a connection is built, or the installed
+one has recovered by itself, Connected, with no reconnect needed. A registry still Connecting, such as a setup the registry
+has yet to approve, is retried the same way but stays Connecting: only the registry's approval,
+or for an admin DID registry an access check, makes it Connected. A restart, or a return from
+Standby to Active, tries such a registry again at once and goes on retrying it; a retry that
+falls due on a Standby node, or cannot start, leaves it Failed. An attempt that cannot show the
+registry Connecting, as when its record cannot be read or written, builds nothing and is tried
+again at the next backoff, so a passing storage error never turns the failure into a rejection. A
+retry of a registry no longer stored, as one removed from storage by hand or deleted on another
+node, ends. A Connected registry that the
+restart or the return from Standby cannot reconnect is marked Failed for a temporary reason and
+retried the same way, rather than shown Connected while it is unreachable. A failed first build
+for a query, or a failed manual reconnect, leaves the status as it was: no connection was found
+dead. Queries meanwhile fail at once
+with "temporarily unavailable; retrying automatically", followed by "next attempt in Ns" while
+a retry is waiting. A registry Failed
+by a rejection (`failure_kind: "rejected"`), or Failed with no recorded kind, is not retried and
+stays Failed until an operator reconnects it; a background attempt that cannot be retried makes a
+temporary failure a rejection. A registry left Failed by a busy mediator before this recovery
+existed has no recorded kind, so after an upgrade it needs one reconnect (**Reconnect** on the
+registry page, or `POST /v1/trust-registries/{id}/reconnect`) and is recovered by itself from then on.
+Leaving Failed, by a reconnect, an access check or the registry's answer, clears the recorded kind,
+and a background attempt changes only a registry it is still recovering, so one that moved on
+meanwhile, such as one awaiting approval, keeps its status. A connection is found dead in two
+ways. Its websocket has delivered nothing for 30 seconds, or since a query it left unanswered,
+and a status check to the mediator also gets no answer while the websocket delivers nothing
+else. A query that gives up during that check, such as a Trust Check whose timeout is shorter
+than the check's 3 seconds, leaves the check running, and a dead connection it finds is rebuilt
+all the same. Or its websocket reports a stream error: the queries waiting on it are released and rebuild
+the connection at once, with no status check. Unanswered queries alone never mark a registry Failed: under mediator
+throttling they are common while the websocket still delivers, and the mediator limit metric
+shows them.
+
+A refusal answering a query keeps the code `TRUST_REGISTRY_PROBLEM_REPORT` whether the registry
+or its mediator sent it; the detail of the mediator's own refusal starts with "mediator refused". The
+`trust check: error` log line names where the check failed in `failure_layer`: `mediator` when
+the registry's mediator refused the query, `trust_registry` when the registry refused it (also when its mediator relays the
+registry's `permissionDenied` or conflict) or its
+answer could not be read (`TRUST_REGISTRY_PARSE_ERROR`), and `gateway` for every other error:
+no answer came back (`TRUST_REGISTRY_UNREACHABLE`, `QUERY_FAILED`, `QUERY_TIMEOUT`), or the
+gateway failed before sending a query, such as `TEMPLATE_RESOLUTION_FAILED`. A registry's denial
+(`NOT_RECOGNIZED`, `NOT_AUTHORIZED`) leaves it empty. An access check the mediator refuses answers `502` naming the mediator
+and its code.
 
 An `admin_did` registry's `registry_did` and `mediator_did` must each be a `did:web`,
 `did:webvh` or `did:peer`, and a DID rather than a DID URL (no path, query or fragment); a `did:web` with a port (`did:web:registry.example%3A8443`) is read
@@ -354,7 +434,7 @@ leaves the registry to the Active node, does not.
 `POST /v1/trust-registries/{id}/check-access` (`trust_registries.edit`) asks the registry, over
 that registry's own connection, for one record under the admin DID, signed by it, and stores the
 answer: Connected when the registry answers, Awaiting approval when it refuses with
-`permissionDenied`. Connected therefore means the registry lists the admin DID. A check without
+`permissionDenied`, also when its mediator relays that refusal. Connected therefore means the registry lists the admin DID. A check without
 a verdict keeps the stored status and answers `409` when the connection is Failed or signs as
 another DID, so it must be reconnected first; `502` naming the code when the registry refused for
 another reason; `504` when it did not answer; and `502` when it could not be reached. The
@@ -650,6 +730,14 @@ scalable, reproducible, and automatable deployments.
 The gateway integrates with the rest of an enterprise estate: OpenTelemetry for metrics,
 logs, and traces; email and Slack for operator notifications; and webhooks for system
 integration. See [`INTEGRATIONS.md`](INTEGRATIONS.md) for the events and publishers.
+
+A user's profile avatar, uploaded to `POST /api/v1/profile/avatar` as the multipart field
+`avatar`, must be a PNG, JPEG, GIF or WebP image of at most 2 MiB. The gateway judges the type
+by the bytes the file starts with, not by the type the upload claims. Anything else, SVG and
+HTML included, is refused with `400`, and a larger file with `413`. The image is stored as
+`avatars/<user id>.png`, `.jpg`, `.gif` or `.webp`, after what it is, so it is served with that
+content type. A profile photo fetched from Microsoft Graph at a SAML sign-in is held to the same
+four image types, and one in another format is not stored.
 
 ### Surface templates
 

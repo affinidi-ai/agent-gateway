@@ -159,6 +159,7 @@ pub fn test_surface_identity_record(
         credential_updated_at: None,
         rotations: Vec::new(),
         rotation_count: 0,
+        tenant_id: None,
     }
 }
 
@@ -293,6 +294,7 @@ impl IdentityStore for MockIdentityStore {
             credential_updated_at: None,
             rotations: Vec::new(),
             rotation_count: 0,
+            tenant_id: None,
         };
 
         let mut records = self.records.write().await;
@@ -313,6 +315,23 @@ impl IdentityStore for MockIdentityStore {
             *record
                 .origin
                 .get_or_insert(origin),
+        ))
+    }
+
+    async fn set_tenant_owner(
+        &self,
+        identity_hash: &str,
+        tenant_id: &str,
+    ) -> Result<Option<String>> {
+        let mut records = self.records.write().await;
+        let record = records
+            .get_mut(identity_hash)
+            .ok_or_else(|| anyhow::anyhow!("identity record not found: {identity_hash}"))?;
+        Ok(Some(
+            record
+                .tenant_id
+                .get_or_insert_with(|| tenant_id.to_string())
+                .clone(),
         ))
     }
 
@@ -530,6 +549,7 @@ async fn signed_agent_presentation_about(
         PresentationDomain::Gateway => Some(gateway_did.as_str()),
     };
     let config = Arc::new(RwLock::new(crate::identity::VCIssuerConfig {
+        ml_dsa_87_key: None,
         storage_path: Default::default(),
         proxy_did: issuer_did.clone(),
         signing_key,

@@ -16,6 +16,7 @@ pub(crate) mod signing_key_repair;
 pub mod surface_integration;
 pub mod trust_computer;
 pub mod types;
+pub(crate) mod update_keys;
 pub mod verifier;
 
 /// Build the publication base URL for a DID domain.

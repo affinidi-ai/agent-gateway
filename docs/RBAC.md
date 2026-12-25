@@ -263,9 +263,11 @@ personal access token, its feature scopes ([`dashboard.rs`](../src/observability
 The log holds every tenant's lines, the per-call credential delegation events among them, so the
 two routes below also give them only to an appliance-wide caller: a session, or a PAT with
 neither a resource pattern nor required headers. A tenant's PAT, and one scoped by a resource
-pattern or by required headers alone, is answered as a caller without `logs.view` is, `logs.view`
-or not, so it reads none of the per-call credential delegation events, which are written to this
-log only (see [`ACCESS_TOKENS.md`](ACCESS_TOKENS.md#what-tenancy-does-not-partition)):
+pattern or by required headers alone, is refused on the dashboard routes altogether (`404` for a
+tenant or resource-scoped token, `403` for one scoped by required headers alone), so it reads none
+of the per-call credential delegation events, which are written to this log only (see
+[`ACCESS_TOKENS.md`](ACCESS_TOKENS.md#what-tenancy-does-not-partition)). For an appliance-wide caller
+without `logs.view`:
 
 - `GET /v1/dashboard/delta` leaves out `changes.logs`, and `GET /v1/dashboard/stats` returns an
   empty `proxy_info.log_entries`, without reading the log file.
@@ -324,6 +326,22 @@ secrets. The built-in defaults keep `integrations.edit` and `secrets.*` administ
 Tenant-owned secrets never resolve for endpoints. A per-secret permission to use a secret without
 reading it is not available yet. See
 [`INTEGRATIONS.md`](INTEGRATIONS.md#endpoints-event-sets-and-integrations).
+
+### Secrets in A2A proxies
+
+An A2A proxy sends its Direct Line secret to its `base_url` with every request. Creating an A2A
+proxy, or changing the secret it names or its `base_url`, therefore needs `secrets.view` as well
+as `a2a_proxies.edit`, and is otherwise refused with `403`. An access token needs both scopes
+when its scopes are explicit. Any other change, such as its name, description, status or
+timeouts, needs only `a2a_proxies.edit`, so with the built-in defaults a `poweruser` can still
+edit and disable a proxy but not choose the secret it sends or where it goes. The `base_url` must
+be an `https` URL on a Direct Line service host: `directline.botframework.com`, one of its
+regional hosts such as `europe.directline.botframework.com`, or exactly
+`directline.botframework.azure.us`, which has no regional hosts. A save naming another host is
+refused with `400`. A proxy stored with another host before this rule is never sent its secret: a
+request through it fails as target unavailable before it is charged, with a warning in the log,
+until an administrator saves it with a Direct Line host. `AG_ALLOW_LOCAL_A2A_PROXY`, for
+development only, lifts the host rule for requests.
 
 ## Frontend use
 

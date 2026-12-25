@@ -82,7 +82,11 @@ under `_storage/`. Losing that folder loses the appliance, so mount it on a pers
 writable volume. Keep the folder name `_storage`: backups and restores look for it. Set every `[storage_paths]` key in `config.toml` to an absolute path
 inside that folder, except `backup_restore`. Put `backup_restore` on persistent, writable
 storage next to `_storage`, never inside it: a restore empties `_storage`. A full backup
-covers `_storage` except `logs/` and `system_metrics/`. Back up `config.toml`,
+covers `_storage` except `logs/` and `system_metrics/`, including the `update_keys` secret
+beside each trust agent control `did:webvh` log and beside the gateway's own `did:webvh` log in
+the `[storage_paths] vc_keys` folder, the only keys that can update those DIDs: losing one means
+the connection has to be added again, or the gateway DID can no longer be changed (see
+[Update keys and pre-rotation](TRUST_AGENT_SIGNING.md#update-keys-and-pre-rotation)). Back up `config.toml`,
 `gateway.json`, the other configuration files and the TLS certificates separately. See
 [Locating the files](CONFIGURATION_REFERENCE.md#locating-the-files). Where
 `[storage_paths] vc_keys` points, the gateway creates its transit token key and its login
@@ -247,6 +251,13 @@ You also need:
 - **A trusted TLS certificate** for that name, on the load balancer if it terminates
   TLS, otherwise in `[tls]` in `config.toml`. A self-signed certificate works only for
   local testing; remote gateways and DID resolvers reject it.
+  The gateway's own TLS offers the post-quantum key exchanges ML-KEM-1024 and the hybrid
+  X25519MLKEM768 ahead of X25519, P-256 and P-384, so a peer without ML-KEM still connects.
+  Its listeners and its outbound calls (reqwest included) list ML-KEM-1024 first, so
+  gateway-to-gateway TLS uses ML-KEM-1024; a server without it costs one HelloRetryRequest
+  before the hybrid or a classical group is chosen. A load balancer that terminates TLS
+  picks its own groups. Kafka, Pulsar, SMTP and the AWS SDK (`aws-smithy-http-client`, rustls's default groups, no ML-KEM-1024) use
+  their own TLS providers.
 - **Public DID documents.** The gateway publishes DIDs under `/.well-known/` and `/dids/`,
   which anyone verifying your agents must be able to fetch over HTTPS. See
   [Resolvable identities](CAPABILITIES.md#resolvable-identities).
@@ -307,6 +318,8 @@ travel over DIDComm v2.1 through a mediator, which needs:
 
 - v0.33.2 or later, the version this source revision is built and tested against
   ([mediator reference](https://docs.affinidi.com/products/affinidi-trust-fabric/agent-gateway/reference/gateways/mediator/));
+  - an ML-DSA-87 gateway's connection points need 0.62.0 or later, which admits an ML-DSA-87
+    signed login (see [Local signing](TRUST_AGENT_SIGNING.md#local-signing)).
 - a public URL that both gateways can reach;
 - a Redis-compatible store, or its embedded Fjall store.
 

@@ -1,0 +1,18 @@
+branch: rb-api-key-method-notes
+changes:
+  added: []
+  changed:
+    - timestamp: '2026-12-18T04:01:39Z'
+      title: Say which caller authentication checks the keys on the API Keys tab
+      description: >-
+        The Secrets page's API Keys tab and its Create API Key dialog now say
+        that these keys identify the callers of a surface and are checked only
+        where caller authentication is API Key (provider), in a Caller Context
+        or on a Transit Point, with a link to that method's docs. The Caller
+        Context editor now says which keys each API key method checks. Before,
+        a key made on the API Keys tab was easily paired with API Key (secret
+        store), which never checks it.
+  fixed: []
+  removed: []
+  security: []
+  breaking: []

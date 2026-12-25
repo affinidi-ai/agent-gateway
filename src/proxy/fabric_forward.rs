@@ -960,9 +960,12 @@ pub(crate) async fn forward_via_fabric(
                     .client
                     .profile(),
                 &forward_request_msg.id,
-                remaining,
+                Some(remaining),
                 true,
             )
+            .await;
+        let forward_result = gateway_listener
+            .screen_reply(&remote_gateway_did, forward_result)
             .await;
 
         let msg = match forward_result {

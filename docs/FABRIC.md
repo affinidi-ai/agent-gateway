@@ -46,9 +46,39 @@ them by DIDComm message type. Applicable messages are persisted and connection m
 The metrics keep, in memory, when the paired peer gateway was last heard from: an authenticated
 message whose sender is the DID on the Connection Point's gateway, or a pong to a gateway ping.
 `GET /v1/gateways` reports the latest per gateway as `peer_last_seen_at`, absent until the peer
-has been heard from since the process started.
+has been heard from since the process started. It also reports `peer_envelope`: the DIDComm
+envelope that peer last used toward the connection point (`last_envelope`, `post_quantum` or
+`classical`), when it first sent a post-quantum one, its downgrades and when the administrators
+were last alerted (see [Downgrade detection](#downgrade-detection)); absent until the peer has sent
+a post-quantum message.
 A forwarded G2G request also emits a dashboard `PayloadCaptured` event through the payload-capture
 helper.
+
+A gateway whose identity signs with ML-DSA-87 signs the DIDComm messages its new `did:web` and `did:webvh` connection points send, and their mediator login, with ML-DSA-87; see [Local signing](TRUST_AGENT_SIGNING.md#local-signing).
+
+A peer packs the hybrid post-quantum envelope only when its own DID document opts in to it (an
+ML-KEM `keyAgreement` key and the `didcomm/v2;env=pq-hybrid` accept profile). So when an authenticated
+post-quantum message, request or reply, comes from a known peer (see [Downgrade detection](#downgrade-detection)) whose document the gateway
+holds in its DID cache, the shared resolver or a client's resolver without that opt-in, the peer has just added ML-KEM keys:
+the gateway re-resolves the document, replaces it in the DID cache (memory and disk), the shared
+resolver and every connection point and trust registry client that holds it, and from then on
+encrypts to the peer post-quantum. It re-resolves one peer at most once a minute; if resolution
+fails, the old document stays.
+
+### Downgrade detection
+
+For each identity that publishes ML-KEM keys (a connection point or a trust registry), the gateway
+records which envelope each known peer last sent it: the peer of a paired connection point, or the
+trust registry itself. A connection point that admits any sender records nothing. A classical
+message from a peer that has sent a post-quantum one to that identity is a downgrade; it is always
+logged and counted. The administrators are notified at most once an hour per pair, and again when
+`did.refuse_didcomm_downgrade` has changed since the last notification. With the setting on, a
+refused request is deleted and a refused reply looks like no reply. Classical messages to an
+identity without ML-KEM keys, and from peers never seen post-quantum, are not recorded. At most
+10,000 pairs are kept. Records live under `<gateways storage path>/peer_envelopes/`; a node reads
+them from its cache, so a record written by another node shows only after a restart or, with
+`cache_refresh_interval_secs` above `0`, that interval. Settings and how to reset a pair:
+[`did` in the configuration reference](CONFIGURATION_REFERENCE.md#gatewayjson).
 
 Forward responses are correlated to pending requests by message ID. Resolving the pending
 `oneshot` completes the HTTP request that initiated the G2G call.
@@ -188,7 +218,9 @@ through: a `did:key`, or a `did:webvh` with `[vta] context_did_method = "did_web
 receiver resolves from its hosted log and which keeps the same DID across a key rotation. An issuer attestation
 ([`issuer_attestation.rs`](../src/gateways/issuer_attestation.rs)) is a typed JWT
 (`gateway-issuer-attestation+jwt`) binding those two DIDs together: `sub` is the sender's Connection
-Point DID, `aud` the receiver's temporary DID, and `nonce` the handshake thread id.
+Point DID, `aud` the receiver's temporary DID, and `nonce` the handshake thread id. It is signed with
+`EdDSA`, `ES256` or, by a trust agent context whose `did:webvh` lists an ML-DSA-87 key, `ML-DSA-87`;
+the receiver accepts each only under a key of that type in the issuer's DID document.
 
 Each Remote gateway record therefore carries a set of **connection issuers**
 ([`gateways::types::PeerIssuers`](../src/gateways/types.rs)):
@@ -576,6 +608,73 @@ can't resolve them:
   and grant that in the trust agent.
 - **A hosted issuer DID** (`vta-issuer/`): leave it in place. The context keeps it, so its
   credentials still name it. Re-create the context to issue from a DID on `did.domain`.
+
+## Moving a connection to ML-KEM key agreement
+
+`did.key_agreement_algorithm` only shapes new identities. An existing remote gateway's
+connection points move with `POST /v1/gateways/{id}/didcomm/ml-kem` (`gateways.edit`; active
+node only), in
+[`key_agreement_upgrade.rs`](../src/gateways/connection_points/key_agreement_upgrade.rs). For
+each connection point on did:web or did:webvh it publishes an ML-KEM-1024 and an ML-KEM-768 key
+under `keyAgreement`, after the classical keys, and puts the `pq-hybrid` profile first in its
+DIDComm service: a did:webvh gets a new log version signed by its update key (`#key-1`) and a
+refreshed did:web form, a did:web a new `did.json`. The method is the one of the connection point's DID, not the one its
+record stores, so a did:webvh stored as `web` still gets its log version; the connection point an
+acceptor creates stores the method of its DID. The secrets are stored encrypted beside the
+others, then the listener restarts to load them. A connection point already publishing
+ML-KEM-1024 is `unchanged`, and a
+second request never adds keys twice. A failure leaves that document and its keys as they were and
+is reported in its `error`, a short fixed message (the details are in the gateway log); the others
+still move. A connection point that moved is `upgraded`; its DID is dropped from this gateway's DID
+cache, its downgrade grace starts (see [Downgrade detection](#downgrade-detection)) and its
+listener restarts to load the keys. A listener that does not restart is reported in
+`restart_error`: the document already advertises the ML-KEM keys, but until the gateway restarts
+that listener cannot open messages sent to them. Sending the request again repairs that: a
+connection point that is `unchanged` whose running listener holds no ML-KEM keys gets the same
+follow-up (grace start, only if none is recorded, DID cache drop, listener restart), and the
+update runs to its end even when the client disconnects. A did:webvh whose new log version
+was appended but whose did:web form or DID log storage could not be updated is reported in
+`publish_error`: the outcome is still `upgraded`, and peers reading the did:web form or the log
+storage see classical keys until they are refreshed. Sending the update again (the same
+`POST /v1/gateways/{id}/didcomm/ml-kem`) republishes those
+copies from the log (the did:web form when it does not publish ML-KEM-1024, the log storage when it
+holds fewer entries than the log) and answers `unchanged` with a `publish_error` while one still
+cannot be written. If the downgrade grace start could not be saved, `grace_error` says so: peers
+whose caches still hold the earlier document may be taken for downgrades. Classical keys stay, so
+peers keep working meanwhile.
+
+The request answers `400` for this gateway's own record, `404` for an unknown gateway, `403`
+outside the token's scope, `503` on a Standby node (or without a connection point store) and `422`
+for a gateway without connection points. When every connection point it tried failed it answers
+`409` if all were busy with another update and `500` otherwise, with the same body, so a client
+reads each point's `error`.
+
+ML-KEM is not yet supported for did:peer and did:key connection points; connecting with a
+did:webvh domain is the way to get it today. A gateway with only those answers `422`. On a gateway
+with other connection points they are listed in the result with the outcome `unsupported` and no
+`error`, and do not make the request fail; the dashboard shows a note for them, not an error.
+
+`GET /v1/gateways` and `GET /v1/gateways/{id}` carry `didcomm_key_agreement` on a remote
+gateway with connection points: `classical` while any of them can still move,
+`needs_webvh_domain` (ML-KEM not yet supported there) while any is on did:peer or did:key and none
+is classical, `post_quantum` once all are.
+
+Peers read the new keys from their DID resolver caches. A gateway with peer document refresh (see
+[DIDComm listener](#didcomm-listener)) re-resolves the document on the first post-quantum message
+this gateway sends it after the update, so it switches within a round trip. An older gateway waits
+for its caches to expire: its connection point listeners keep a document for
+`did_cache.ttl_seconds`, 86400 by default, its shared resolver for an hour. A mediator takes up to 5
+minutes. Until then a peer encrypts to the classical keys, and one whose caches disagree mixes
+post-quantum and classical messages.
+
+So for `peer_cache_seconds` after the update (in the answer: the longer of a day and this gateway's
+`did_cache.ttl_seconds`), a classical message to that connection point is not a DIDComm downgrade:
+it is neither alerted nor refused under `did.refuse_didcomm_downgrade`, and not counted. The update
+time is stored with the peer envelope records, so the grace outlasts a restart. An older peer that
+sets a longer `did_cache.ttl_seconds` than this gateway can still be taken for a downgrade after it.
+During the grace, classical messages to the updated identity are not checked from any peer,
+including peers that already sent post-quantum messages, because a peer whose DID caches disagree
+sends both.
 
 ## Pausing for mediator access
 

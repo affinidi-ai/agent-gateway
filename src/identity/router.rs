@@ -118,33 +118,24 @@ fn build_a2a_proxy_router_unauthenticated(
 /// logged and left alone rather than being fatal: a gateway that signs locally
 /// has no use for this key and must still start.
 async fn ensure_appliance_vta_identity(
-    mut config: crate::config::vta::VtaConfig,
+    config: crate::config::vta::VtaConfig,
     vc_issuer: &std::sync::Arc<crate::identity::VCIssuer>,
 ) -> crate::config::vta::VtaConfig {
     let storage = vc_issuer
         .get_storage_path()
         .await;
-    match crate::vta::ensure_appliance_control_key(&storage).await {
-        Ok(_) => {
-            if config
-                .auth_key_source
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .is_none()
-            {
-                config.auth_key_source =
-                    Some(format!("file://{}", crate::vta::appliance_control_key_path(&storage).display()));
-            }
-        }
+    let algorithm = crate::vta::appliance_control_key_algorithm(&config);
+    match crate::vta::ensure_appliance_control_key(&storage, algorithm).await {
+        Ok(_) => crate::vta::with_default_control_key_source(config, &storage),
         Err(e) => {
             tracing::warn!(
                 target: "vta_audit",
                 error = %e.log_detail(),
                 "could not establish the appliance VTA control key; a [vta] block without auth_key_source will not have a grantable identity",
             );
+            config
         }
     }
-    config
 }
 
 /// The publisher for new connections' `did:webvh`s, under the domain this
@@ -212,6 +203,8 @@ async fn install_context_did_policy(
 /// host one, and silently replacing it would invalidate the grant they made
 /// against it. A publishing failure degrades to the `did:key`, because this is
 /// a rotation story, not a requirement, and must not stop the gateway starting.
+/// An ML-DSA-87 control key has no `did:key` to degrade to, so its connector
+/// then fails to start rather than authenticating as something else.
 async fn ensure_vta_auth_did(
     mut config: crate::config::vta::VtaConfig,
     vc_issuer: &std::sync::Arc<crate::identity::VCIssuer>,
@@ -222,14 +215,6 @@ async fn ensure_vta_auth_did(
     {
         return config;
     }
-
-    let control_key = match crate::vta::build_control_key_material(&config).await {
-        Ok(key) => key,
-        Err(e) => {
-            tracing::warn!(error = %e.log_detail(), "could not source the VTA control key to publish an auth DID");
-            return config;
-        }
-    };
 
     let issuer_did = match vc_issuer
         .get_issuer_did()
@@ -246,10 +231,44 @@ async fn ensure_vta_auth_did(
         .get_storage_path()
         .await;
 
+    let algorithm = crate::vta::appliance_control_key_algorithm(&config);
+    let control_key = match crate::vta::build_control_key_material(&config, algorithm).await {
+        Ok(key) => key,
+        Err(e) => {
+            tracing::warn!(error = %e.log_detail(), "could not source the VTA control key to publish an auth DID");
+            return config;
+        }
+    };
+
     match crate::vta::auth_did::ensure_auth_did(&storage, &domain, &control_key).await {
         Ok(did) => {
+            let key_path = config
+                .auth_key_source
+                .as_deref()
+                .and_then(|source| source.strip_prefix("file://"))
+                .map(std::path::Path::new);
+            match crate::vta::control_rotation::settle_at_start(
+                &crate::vta::auth_did::auth_did_dir(&storage),
+                &did,
+                &control_key,
+                key_path,
+                crate::server::mode::is_standby(),
+            )
+            .await
+            {
+                Ok(fragment) => config.auth_verification_method = Some(format!("#{fragment}")),
+                Err(e) => {
+                    tracing::warn!(error = %e.log_detail(), "the gateway's auth DID does not declare its control key")
+                }
+            }
             tracing::info!(auth_did = %did, "gateway will authenticate to its trust agent as this DID");
             config.auth_did = Some(did);
+        }
+        Err(e) if control_key.algorithm() == crate::config::vta::ControlKeyAlgorithm::MlDsa87 => {
+            tracing::error!(
+                error = %e.log_detail(),
+                "could not publish the auth DID an ML-DSA-87 control key needs; the trust agent connection will not start"
+            );
         }
         Err(e) => {
             // The gateway still authenticates, as its `did:key`. Loud, because
@@ -385,7 +404,7 @@ pub async fn create_identity_api_router(
                 .map(|oidc| oidc.storage.clone())
         });
 
-    // Reuse trust registry listener manager for agents-api onboarding
+    // The trust registry listener manager, shared with the agents-api routes and the issuer routes.
     let agents_api_listener_manager = trust_registry_listener_manager.clone();
 
     // Create gateway channel cache
@@ -402,7 +421,8 @@ pub async fn create_identity_api_router(
         )
         .route("/v1/dashboard/metrics/hierarchical", get(crate::observability::get_hierarchical_metrics))
         .route("/v1/dashboard/system-metrics", get(crate::observability::get_system_metrics))
-        .route("/v1/identities/by-hash/{identity_hash}/rotations", get(crate::observability::get_identity_rotations));
+        .route("/v1/identities/by-hash/{identity_hash}/rotations", get(crate::observability::get_identity_rotations))
+        .route_layer(axum::middleware::from_fn(crate::auth_manager::middleware::require_appliance_wide));
 
     // Add WebSocket routes conditionally based on auth requirement
     info!(
@@ -476,10 +496,9 @@ pub async fn create_identity_api_router(
         .route("/onboard/{uuid}/rpc", post(handlers::handle_onboarding_message))
         .route("/onboard/{uuid}/", post(handlers::handle_onboarding_message))
         .route("/onboard/{uuid}", post(handlers::handle_onboarding_message))
-        // Agents API routes (for local agents to onboard and verify JWTs).
-        // NOTE: /agents-api/v1/sign-jwt is admin-only and registered on the
-        // RBAC-gated `auth_manager_router` below, not here.
-        .route("/agents-api/v1/onboard", post(crate::agents_api::handlers::onboard))
+        // Agents API: verify-jwt is public. /agents-api/v1/onboard needs identity.issue and is
+        // registered on `rbac_identity_router`; /agents-api/v1/sign-jwt is admin-only and is
+        // registered on the RBAC-gated `auth_manager_router`.
         .route("/agents-api/v1/verify-jwt", post(crate::agents_api::handlers::verify_jwt))
         .layer(Extension(agents_api_listener_manager.clone()))
         .with_state(state.clone());
@@ -584,6 +603,7 @@ pub async fn create_identity_api_router(
                             .route("/saml/acs", post(crate::auth::saml::saml_acs))
                             .route("/saml/metadata", get(crate::auth::saml::saml_metadata))
                             .route("/saml/logout", post(crate::auth::saml::saml_logout))
+                            .layer(axum::extract::DefaultBodyLimit::max(crate::auth::saml::MAX_SAML_BODY_BYTES))
                             .layer(Extension(metric_store.clone()))
                             .with_state(saml_state_arc.clone()),
                     )
@@ -678,7 +698,11 @@ pub async fn create_identity_api_router(
             Router::new()
                 .route("/v1/profile", get(crate::auth_manager::handlers::get_profile))
                 .route("/v1/profile", put(crate::auth_manager::handlers::update_profile))
-                .route("/v1/profile/avatar", post(crate::auth_manager::handlers::upload_avatar))
+                .route(
+                    "/v1/profile/avatar",
+                    post(crate::auth_manager::handlers::upload_avatar)
+                        .layer(crate::auth_manager::handlers::avatar_body_limit()),
+                )
                 .route("/v1/permissions", get(crate::auth_manager::permissions::get_permissions))
                 .route("/v1/token-info", get(crate::auth_manager::permissions::get_token_info))
                 .layer(middleware::from_fn(crate::auth_manager::middleware::extract_user_id))
@@ -820,6 +844,14 @@ pub async fn create_identity_api_router(
             .route(
                 "/v1/identity/issue",
                 post(handlers::issue_credential).layer(require_feature(s.clone(), r.clone(), Feature::IdentityIssue)),
+            )
+            .route(
+                "/agents-api/v1/onboard",
+                post(crate::agents_api::handlers::onboard).layer(require_feature(
+                    s.clone(),
+                    r.clone(),
+                    Feature::IdentityIssue,
+                )),
             )
             // H5 — config reload (reads disk and reapplies)
             .route(
@@ -1182,7 +1214,24 @@ pub async fn create_identity_api_router(
     // replacing it needs a fresh grant. Created once and adopted thereafter,
     // because this is the identity the operator's grant names.
     let sts_vta_config = ensure_appliance_vta_identity(sts_vta_config, &state.vc_issuer).await;
+    let operator_hosts_auth_did = sts_vta_config
+        .auth_did
+        .is_some();
     let sts_vta_config = ensure_vta_auth_did(sts_vta_config, &state.vc_issuer).await;
+    let published_auth_dir = if !operator_hosts_auth_did
+        && sts_vta_config
+            .auth_did
+            .is_some()
+    {
+        Some(crate::vta::auth_did::auth_did_dir(
+            &state
+                .vc_issuer
+                .get_storage_path()
+                .await,
+        ))
+    } else {
+        None
+    };
     install_context_did_policy(&sts_vta_config, &state.vc_issuer).await;
     let sts_secrets_store = secrets_store.clone();
     let sts_gateway_policy_manager = state
@@ -1345,6 +1394,13 @@ pub async fn create_identity_api_router(
                 "/v1/gateways/{id}",
                 peer_gate(
                     put(crate::gateways::handlers::update_gateway::<crate::gateways::FileSystemGatewayStore>),
+                    Feature::GatewaysEdit,
+                ),
+            )
+            .route(
+                "/v1/gateways/{id}/didcomm/ml-kem",
+                peer_gate(
+                    post(crate::gateways::handlers::add_gateway_ml_kem_keys::<crate::gateways::FileSystemGatewayStore>),
                     Feature::GatewaysEdit,
                 ),
             )
@@ -2344,10 +2400,11 @@ pub async fn create_identity_api_router(
                     delete(
                         crate::a2a_proxies::handlers::delete_a2a_proxy::<crate::a2a_proxies::FileSystemA2aProxyStore>,
                     )
-                    .layer(require_feature(s, r, Feature::A2aProxiesDelete)),
+                    .layer(require_feature(s.clone(), r.clone(), Feature::A2aProxiesDelete)),
                 )
                 .layer(Extension(store))
                 .layer(Extension(secrets_store.clone()))
+                .layer(Extension(crate::auth_manager::middleware::RbacGuard::new(s, r)))
         } else {
             build_a2a_proxy_router_unauthenticated(store, secrets_store.clone())
         }
@@ -2672,18 +2729,36 @@ pub async fn create_identity_api_router(
     let di_vc_issuer = key_directory.di_vc_issuer();
     let agent_provisioner = key_directory.agent_provisioner();
     let vta_client_for_holder = key_directory.client();
-    if let Some(client) = &vta_client_for_holder
-        && let Some(key_path) = crate::vta::rotatable_control_key_path(&sts_vta_config)
-        && let Some(storage) = key_path.parent()
-    {
-        crate::vta::control_key_live::register(
-            std::sync::Arc::clone(client),
-            sts_vta_config.clone(),
-            storage.to_path_buf(),
-        )
-        .await;
-        if sts_vta_config.control_key_rotation_days > 0 {
-            crate::vta::control_key_live::spawn_schedule();
+    if let Some(client) = &vta_client_for_holder {
+        match crate::vta::rotatable_key(&sts_vta_config, published_auth_dir.as_deref()) {
+            Ok(key) => {
+                let key_path = match &key {
+                    crate::vta::RotatableKey::DidKey(path) => path.clone(),
+                    crate::vta::RotatableKey::PublishedWebvh { path, did, auth_dir } => {
+                        client.set_key_reloader(std::sync::Arc::new(
+                            crate::vta::control_rotation::PublishedKeyReloader::new(
+                                path.clone(),
+                                did.clone(),
+                                auth_dir.clone(),
+                            ),
+                        ));
+                        path.clone()
+                    }
+                };
+                if let Some(storage) = key_path.parent() {
+                    crate::vta::control_key_live::register(
+                        std::sync::Arc::clone(client),
+                        sts_vta_config.clone(),
+                        storage.to_path_buf(),
+                        key,
+                    )
+                    .await;
+                    if sts_vta_config.control_key_rotation_days > 0 {
+                        crate::vta::control_key_live::spawn_schedule();
+                    }
+                }
+            }
+            Err(reason) => crate::vta::control_key_live::register_unrotatable(reason),
         }
     }
 
@@ -3392,6 +3467,8 @@ pub fn create_didwebvh_router(
             .route("/v1/identities/{id}/policy", put(crate::identity::didwebvh::update_policy_config))
             .route("/v1/identities/{id}/policy", get(crate::identity::didwebvh::get_policy_config));
 
+        let management =
+            management.layer(axum::middleware::from_fn(crate::auth_manager::middleware::require_appliance_wide));
         let management = match rbac {
             Some((storage, rbac_config)) => management.layer(crate::auth_manager::middleware::require_feature(
                 storage,

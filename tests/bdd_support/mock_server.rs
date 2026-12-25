@@ -257,7 +257,7 @@ impl MockTls {
     /// Serves this certificate and asks for, without requiring or checking, a client
     /// certificate.
     fn server_config(&self) -> Arc<rustls::ServerConfig> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let key = rustls_pemfile::private_key(
             &mut self
                 .private_key_pem
@@ -343,7 +343,7 @@ pub fn client_presenting_certificate(
     )
     .expect("read the client key")
     .expect("a client key");
-    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions()
         .expect("TLS versions")
         .with_root_certificates(roots)
@@ -1419,13 +1419,14 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        let tls =
-            rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_root_certificates(roots)
-                .with_client_auth_cert(vec![CertificateDer::from(presented.der.clone())], key)
-                .unwrap();
+        let tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_client_auth_cert(vec![CertificateDer::from(presented.der.clone())], key)
+        .unwrap();
         let response = reqwest::Client::builder()
             .tls_backend_preconfigured(tls)
             .build()

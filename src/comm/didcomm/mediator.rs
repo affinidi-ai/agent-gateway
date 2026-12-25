@@ -55,7 +55,13 @@ pub async fn test_authentication(
 
     let alias = format!("auth-test-{}", uuid::Uuid::new_v4());
 
-    let auth_future = ATMProfile::new(atm, Some(alias), profile.inner.did.to_string(), Some(mediator_did.to_string()));
+    let auth_future = async {
+        let auth_profile =
+            ATMProfile::new(atm, Some(alias), profile.inner.did.to_string(), Some(mediator_did.to_string()))
+                .await
+                .map_err(|e| format!("{:?}", e))?;
+        client.sign_login_of(&auth_profile)
+    };
 
     let result = match tokio::time::timeout(timeout, auth_future).await {
         Err(_) => Ok(MediatorAuthTestResult {
@@ -64,7 +70,7 @@ pub async fn test_authentication(
         }),
         Ok(Ok(_)) => Ok(MediatorAuthTestResult { compatible: true, error: None }),
         Ok(Err(e)) => {
-            let error_msg = format!("{:?}", e);
+            let error_msg = e;
             let mapped_error = if error_msg.contains("404") || error_msg.contains("Not Found") {
                 "Authentication endpoint not found".to_string()
             } else if error_msg.contains("auth") || error_msg.contains("Auth") {
@@ -104,6 +110,7 @@ pub async fn trust_ping(
         )
         .await
         .map_err(|e| format!("Failed to create mediator profile for trust ping: {:?}", e))?;
+        client.sign_login_of(&session_profile)?;
         let session_profile = Arc::new(session_profile);
 
         atm.profile_enable_websocket(&session_profile)
@@ -121,7 +128,7 @@ pub async fn trust_ping(
         let message_id = ping_result.message_id;
         let response = atm
             .message_pickup()
-            .live_stream_get(&session_profile, &message_id, timeout, true)
+            .live_stream_get(&session_profile, &message_id, Some(timeout), true)
             .await;
 
         let elapsed = start.elapsed().as_millis() as u64;

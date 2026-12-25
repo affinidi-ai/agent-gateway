@@ -4,7 +4,9 @@
 //! It answers what the gateway asks of a trust agent while it connects and
 //! rotates: a health check, the authentication handshake, `auth/whoami`, the
 //! key listing and creation, and `acl/swap-key`. It can behave as a trust agent
-//! that moves the gateway's access entry to a new key, or one that refuses to.
+//! that moves the gateway's access entry to a new key, or one that refuses to,
+//! and can refuse to sign the gateway in as one verification method, as a trust
+//! agent that does not take a new key inside a `did:webvh`.
 
 use std::sync::{Arc, Mutex};
 
@@ -41,6 +43,10 @@ struct AgentState {
     entry: Option<String>,
     swaps: Vec<(String, String)>,
     refused: usize,
+    /// The verification method fragment of every accepted sign-in.
+    signed_in_as: Vec<String>,
+    /// A fragment it refuses to sign in as: a key it does not take.
+    refuses_fragment: Option<String>,
 }
 
 #[derive(Debug)]
@@ -82,6 +88,20 @@ async fn trust_tasks(
         return Json(json!({ "challenge": "c", "sessionId": "s" })).into_response();
     }
     if task.contains("auth/authenticate") {
+        let fragment = body["proof"]["verificationMethod"]
+            .as_str()
+            .and_then(|m| m.rsplit('#').next())
+            .unwrap_or_default()
+            .to_string();
+        if agent
+            .refuses_fragment
+            .as_deref()
+            == Some(fragment.as_str())
+        {
+            agent.refused += 1;
+            return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({ "payload": { "code": "proofInvalid" } })))
+                .into_response();
+        }
         match &agent.entry {
             None => agent.entry = Some(issuer),
             Some(entry) if *entry != issuer => {
@@ -91,6 +111,9 @@ async fn trust_tasks(
             }
             Some(_) => {}
         }
+        agent
+            .signed_in_as
+            .push(fragment);
         return Json(json!({
             "threadId": body["id"],
             "session": { "id": body["issuer"], "subject": body["issuer"] },
@@ -227,6 +250,8 @@ impl MockTrustAgent {
             entry: None,
             swaps: Vec::new(),
             refused: 0,
+            signed_in_as: Vec::new(),
+            refuses_fragment: None,
         }));
         let app = Router::new()
             .route("/health", get(health))
@@ -284,8 +309,28 @@ impl MockTrustAgent {
             .clone()
     }
 
+    /// The verification method fragment of every sign-in it accepted.
+    pub fn signed_in_as(&self) -> Vec<String> {
+        self.state
+            .lock()
+            .expect("mock trust agent state")
+            .signed_in_as
+            .clone()
+    }
+
+    /// Refuse every sign-in as this verification method fragment.
+    pub fn refuse_fragment(
+        &self,
+        fragment: &str,
+    ) {
+        self.state
+            .lock()
+            .expect("mock trust agent state")
+            .refuses_fragment = Some(fragment.to_string());
+    }
+
     /// How many sign-ins were refused because they came from a DID that no
-    /// longer holds the entry.
+    /// longer holds the entry, or as a key it does not take.
     pub fn refused_sign_ins(&self) -> usize {
         self.state
             .lock()

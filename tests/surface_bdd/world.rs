@@ -29,9 +29,10 @@ pub struct StartedSignIn {
 
 pub use crate::bdd_support::config::single_surface_fixture::{
     ApiKeyProviderSourceAuthConfig, ApiKeySourceAuthConfig, CallerKeyFixture, CredentialProviderKind,
-    DelegatedCredentialInjection, JwtSourceAuthConfig, RequestPolicyFixture, SurfaceConfigBuilder,
-    SurfaceCredentialDelegationConfig, SurfaceCustomMetadataConfig, SurfaceSourceAuthConfig, SurfaceTargetAuthConfig,
-    SurfaceTransitPointConfig, TransitPointHeaderMetadataMappingRow, TransitPointManagedIdentityConfig,
+    DelegatedCredentialInjection, DidAuthSourceAuthConfig, JwtSourceAuthConfig, RequestPolicyFixture,
+    SurfaceConfigBuilder, SurfaceCredentialDelegationConfig, SurfaceCustomMetadataConfig, SurfaceSourceAuthConfig,
+    SurfaceTargetAuthConfig, SurfaceTransitPointConfig, TransitPointHeaderMetadataMappingRow,
+    TransitPointManagedIdentityConfig,
 };
 
 use tempfile::TempDir;
@@ -130,6 +131,11 @@ pub struct SurfaceWorld {
     pub trust_registry_id: Option<String>,
     /// Mediator ids the gateway assigned, by the name a scenario gave them.
     pub mediators: HashMap<String, String>,
+    /// Remote gateways stored by name, with the id the gateway assigned each.
+    pub remote_gateways: HashMap<String, String>,
+    /// Remote gateways, each with one Connection Point, written to storage before the gateway
+    /// starts.
+    pub seeded_remote_gateways: Vec<crate::steps::remote_gateway_seed::SeededRemoteGateway>,
     /// The self gateway's id, once the operator has found it in the gateway list.
     pub self_gateway_id: Option<String>,
     /// Another gateway's OOB invitation, served from this machine; its origin joins
@@ -169,6 +175,8 @@ pub struct SurfaceWorld {
     pub affinidi_well_available: bool,
     pub affinidi_terms_manifest: serde_json::Value,
     pub caller_did: Option<String>,
+    /// The caller of a DID Auth surface: its key, challenge and session.
+    pub did_auth_caller: Option<crate::steps::did_auth::DidAuthCaller>,
     pub external_agent_card_did: Option<String>,
     pub derived_identity_schema: Option<serde_json::Value>,
     pub captured_mcp_identity_schema: Option<serde_json::Value>,
@@ -245,6 +253,8 @@ pub struct SurfaceWorld {
     /// Client certificates the scenario stored through the admin API, by scenario name: the
     /// stored certificate id.
     pub client_certificates: HashMap<String, String>,
+    /// Every certificate answer of the admin API in the scenario, with the method that got it.
+    pub certificate_answers: Vec<(String, serde_json::Value)>,
     /// Certificates the scenario generated, with their keys, by scenario name.
     pub tls_certificates: HashMap<String, MockTls>,
     /// The certificate the managed agent serves https with, when it does.
@@ -287,6 +297,8 @@ impl SurfaceWorld {
             issuers: HashMap::new(),
             trust_registry_id: None,
             mediators: HashMap::new(),
+            remote_gateways: HashMap::new(),
+            seeded_remote_gateways: Vec::new(),
             self_gateway_id: None,
             served_invitation: None,
             trust_agent: None,
@@ -327,6 +339,7 @@ impl SurfaceWorld {
                 "published_at": "2026-08-31T13:24:23Z"
             }),
             caller_did: None,
+            did_auth_caller: None,
             external_agent_card_did: None,
             derived_identity_schema: None,
             captured_mcp_identity_schema: None,
@@ -366,6 +379,7 @@ impl SurfaceWorld {
             sign_in_event: None,
             sign_in_record: None,
             client_certificates: HashMap::new(),
+            certificate_answers: Vec::new(),
             tls_certificates: HashMap::new(),
             managed_agent_tls: None,
             presented_identity_extensions: HashMap::new(),

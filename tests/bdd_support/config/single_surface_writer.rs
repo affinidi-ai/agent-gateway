@@ -852,6 +852,13 @@ fn write_single_surface_config_inner(
     if let Some(max_secs) = surface_config.transit_token_max_lifetime_secs {
         set_transit_token_max_lifetime(base_dir, max_secs);
     }
+    if let Some(requests) = surface_config.didauth_requests_per_minute {
+        edit_gateway_json(base_dir, |gateway| {
+            gateway["didauth_throttle"] =
+                serde_json::json!({ "enabled": true, "per_ip": { "requests": requests, "window_secs": 60 } });
+            gateway["client_ip"] = serde_json::json!({ "trusted_proxies": ["127.0.0.0/8"] });
+        });
+    }
     if let Some(max_secs) = surface_config.sts_id_jag_max_lifetime_secs {
         edit_gateway_json(base_dir, |gateway| {
             gateway["sts"]["id_jag_max_lifetime_secs"] = serde_json::json!(max_secs);
@@ -876,7 +883,12 @@ fn write_single_surface_config_inner(
             }),
     );
     if let Some(setup) = &surface_config.control_key_trust_agent {
-        write_trust_agent_block(base_dir, setup, surface_config.control_key_rotation_days);
+        write_trust_agent_block(
+            base_dir,
+            setup,
+            surface_config.control_key_rotation_days,
+            surface_config.control_key_algorithm,
+        );
     }
     if let Some(secs) = surface_config.connection_key_switch_timeout_secs {
         let path = base_dir.join("config.toml");
@@ -911,6 +923,16 @@ fn write_single_surface_config_inner(
         serve_dashboard(base_dir);
     }
     add_gateway_prefixes(base_dir, &surface_config.gateway_prefixes);
+    if let Some(algorithm) = surface_config.signing_key_algorithm {
+        edit_gateway_json(base_dir, |gateway| {
+            gateway["did"]["signing_key_algorithm"] = serde_json::json!(algorithm);
+        });
+    }
+    if let Some(algorithm) = surface_config.key_agreement_algorithm {
+        edit_gateway_json(base_dir, |gateway| {
+            gateway["did"]["key_agreement_algorithm"] = serde_json::json!(algorithm);
+        });
+    }
     if !surface_config
         .network_cors
         .is_empty()
@@ -976,6 +998,16 @@ pub fn add_gateway_prefixes(
     }
 }
 
+/// Sets `did.signing_key_algorithm` in `gateway.json`, for a gateway started again.
+pub fn set_signing_key_algorithm(
+    base_dir: &Path,
+    algorithm: &str,
+) {
+    edit_gateway_json(base_dir, |gateway| {
+        gateway["did"]["signing_key_algorithm"] = serde_json::json!(algorithm);
+    });
+}
+
 fn edit_gateway_json(
     base_dir: &Path,
     edit: impl FnOnce(&mut serde_json::Value),
@@ -992,6 +1024,7 @@ fn write_trust_agent_block(
     base_dir: &Path,
     setup: &super::single_surface_fixture::ControlKeyTrustAgentSetup,
     rotation_days: Option<u32>,
+    algorithm: Option<&str>,
 ) {
     let path = base_dir.join("config.toml");
     let mut config = std::fs::read_to_string(&path).unwrap();
@@ -1005,6 +1038,9 @@ fn write_trust_agent_block(
     ));
     if let Some(days) = rotation_days {
         config.push_str(&format!("control_key_rotation_days = {days}\n"));
+    }
+    if let Some(algorithm) = algorithm {
+        config.push_str(&format!("control_key_algorithm = \"{algorithm}\"\n"));
     }
     std::fs::write(&path, config).unwrap();
 }

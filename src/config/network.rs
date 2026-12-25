@@ -114,6 +114,10 @@ pub struct NetworkConfig {
     #[serde(default)]
     pub passkey_login_throttle: crate::config::types::LoginThrottleConfig,
 
+    /// Per-client-IP limit on asking a DID Auth surface for a challenge and on answering one.
+    #[serde(default)]
+    pub didauth_throttle: crate::config::types::LoginThrottleConfig,
+
     /// Proxies trusted to report the caller's address for per-client-IP limits.
     #[serde(default)]
     pub client_ip: crate::config::types::ClientIpConfig,
@@ -209,6 +213,37 @@ where
 pub struct DidConfig {
     /// Domain used for did:web generation
     pub domain: String,
+
+    /// The algorithm the gateway signs its own tokens, credentials and presentations with
+    /// when no trust agent signs for it. It is fixed when the gateway creates its identity:
+    /// `mldsa87` mints and publishes an ML-DSA-87 key, `ed25519` or unset does not. Set to the
+    /// other algorithm than its identity has, the gateway refuses to start; unset, it signs
+    /// with the key its identity was created with. An identity signing with ML-DSA-87 also
+    /// gives new `did:web` and `did:webvh` connection points an ML-DSA-87 key for their
+    /// DIDComm messages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing_key_algorithm: Option<crate::config::vta::ControlKeyAlgorithm>,
+
+    /// The DIDComm key agreement a new `did:web` or `did:webvh` connection point or trust
+    /// registry DID publishes. `mlkem1024` adds ML-KEM-1024 and ML-KEM-768 keys beside X25519 and
+    /// accepts the hybrid post-quantum envelope; existing DIDs and `did:peer` keep their keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_agreement_algorithm: Option<KeyAgreementAlgorithm>,
+
+    /// Refuse, instead of only alerting on, a classical DIDComm message from a peer that has
+    /// sent the hybrid post-quantum envelope before.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refuse_didcomm_downgrade: bool,
+}
+
+/// The key agreement new DIDComm identities publish.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KeyAgreementAlgorithm {
+    #[default]
+    X25519,
+    /// X25519 plus ML-KEM-1024 and ML-KEM-768 under the `didcomm/v2;env=pq-hybrid` profile.
+    Mlkem1024,
 }
 
 /// WebAuthn configuration
@@ -1010,6 +1045,40 @@ mod url_mapping_tests {
             cfg.client_ip
                 .trusted_proxies
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn the_didauth_throttle_is_off_by_default_and_reads_its_settings() {
+        let defaults = cfg_with_listeners(serde_json::json!([]));
+        let mut configured = serde_json::to_value(&defaults).unwrap();
+        configured["didauth_throttle"] =
+            serde_json::json!({"enabled": true, "per_ip": {"requests": 7, "window_secs": 10}});
+        let configured: NetworkConfig = serde_json::from_value(configured).unwrap();
+
+        assert!(
+            !defaults
+                .didauth_throttle
+                .enabled
+        );
+        assert!(
+            configured
+                .didauth_throttle
+                .enabled
+        );
+        assert_eq!(
+            configured
+                .didauth_throttle
+                .per_ip
+                .requests,
+            7
+        );
+        assert_eq!(
+            configured
+                .didauth_throttle
+                .per_ip
+                .window_secs,
+            10
         );
     }
 

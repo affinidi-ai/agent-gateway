@@ -54,12 +54,24 @@ pub struct PreparedSend {
 }
 
 /// Checks a request the way [`send_prepared`] needs it: valid JSON, an enabled
-/// proxy, the one supported method, and a message with text. The error is the
-/// caller's response. Nothing is sent to the backend.
+/// proxy whose backend may be sent its secret, the one supported method, and a
+/// message with text. The error is the caller's response, given before the
+/// request is charged. Nothing is sent to the backend.
 pub fn prepare_request(
     proxy: &A2aProxy,
     body_bytes: &[u8],
     channel_name: &str,
+) -> Result<PreparedSend, Box<Response>> {
+    prepare_request_dialling(proxy, body_bytes, channel_name, allow_local_a2a_dial())
+}
+
+/// [`prepare_request`], with the hosts a proxy may dial widened to local ones
+/// when `allow_local` is set ([`allow_local_a2a_dial`]).
+fn prepare_request_dialling(
+    proxy: &A2aProxy,
+    body_bytes: &[u8],
+    channel_name: &str,
+    allow_local: bool,
 ) -> Result<PreparedSend, Box<Response>> {
     let request = match serde_json::from_slice::<Value>(body_bytes) {
         Ok(request) => request,
@@ -73,6 +85,19 @@ pub fn prepare_request(
     if proxy.status == A2aProxyStatus::Disabled {
         warn!(channel = channel_name, proxy_id = %proxy.id, proxy_name = %proxy.name, "A2A proxy is disabled");
         return Err(Box::new(jsonrpc_error(request_id, JSONRPC_TARGET_UNAVAILABLE, "A2A proxy is disabled")));
+    }
+
+    // A proxy stored with a base URL off the Direct Line hosts, as one saved before the host rule
+    // could be, is refused here, before the request is charged. Dispatch checks it again.
+    let A2aProxyBackend::CopilotDirectLine(backend) = &proxy.backend;
+    if !allow_local && !backend.sends_to_direct_line() {
+        warn!(
+            channel = channel_name,
+            proxy_id = %proxy.id,
+            proxy_name = %proxy.name,
+            "A2A proxy base URL is not on a Direct Line service host; the request is refused"
+        );
+        return Err(Box::new(jsonrpc_error(request_id, JSONRPC_TARGET_UNAVAILABLE, NOT_A_DIRECT_LINE_HOST)));
     }
 
     let method = request
@@ -194,6 +219,8 @@ pub async fn send_prepared(
         }
     }
 }
+
+const NOT_A_DIRECT_LINE_HOST: &str = "A2A proxy target is not a Direct Line service host";
 
 #[derive(Debug)]
 enum A2aProxyRuntimeError {
@@ -340,6 +367,15 @@ async fn send_via_direct_line(
     tenancy: SurfaceTenancy<'_>,
     allow_local: bool,
 ) -> Result<Vec<String>, A2aProxyRuntimeError> {
+    if !allow_local && !backend.sends_to_direct_line() {
+        warn!(
+            channel = channel_name,
+            proxy_id = %proxy.id,
+            proxy_name = %proxy.name,
+            "A2A proxy base URL is not on a Direct Line service host; its secret is not sent"
+        );
+        return Err(A2aProxyRuntimeError::TargetUnavailable(NOT_A_DIRECT_LINE_HOST.to_string()));
+    }
     let credential =
         resolve_direct_line_credential(proxy, backend, secrets_store, channel_name, caller, tenancy, allow_local)
             .await?;
@@ -956,6 +992,64 @@ mod tests {
         assert!(line[0].contains("DEBUG"), "{}", line[0]);
         assert!(!text.contains("WARN"), "{text}");
         assert!(!text.contains("was not authenticated"), "{text}");
+    }
+
+    /// A proxy stored with a base URL off the Direct Line service hosts, as one saved before the
+    /// host rule could be, is refused before its secret is read or any host is dialled.
+    #[tokio::test]
+    async fn a_proxy_off_the_direct_line_hosts_is_never_sent_its_secret() {
+        let (proxy, mut backend) = direct_line_proxy();
+        backend.base_url = "https://directline.invalid/v3/directline".to_string();
+        let secrets: Arc<dyn crate::secrets::SecretsStore> =
+            Arc::new(crate::integrations::definitions::test_secrets::Secrets(vec![(
+                "direct-line-secret",
+                None,
+                "direct-line-value",
+            )]));
+
+        let refused = send_via_direct_line(
+            &proxy,
+            &backend,
+            "hello",
+            Some(&secrets),
+            "alpha",
+            CallerAssertion::Authenticated,
+            NO_TENANT,
+            false,
+        )
+        .await;
+
+        assert!(
+            matches!(&refused, Err(A2aProxyRuntimeError::TargetUnavailable(message)) if message == NOT_A_DIRECT_LINE_HOST),
+            "{refused:?}"
+        );
+    }
+
+    /// The host rule is checked when the request is prepared, which both the direct and the Fabric
+    /// paths do before they charge it, and not only when it is sent.
+    #[tokio::test]
+    async fn a_request_through_a_proxy_off_the_direct_line_hosts_is_refused_before_it_is_charged() {
+        let (mut proxy, mut backend) = direct_line_proxy();
+        backend.base_url = "https://directline.invalid/v3/directline".to_string();
+        proxy.backend = A2aProxyBackend::CopilotDirectLine(backend);
+        let body = serde_json::json!({
+            "jsonrpc": "2.0", "id": 7, "method": "message/send",
+            "params": { "message": { "parts": [{ "kind": "text", "text": "hello" }] } }
+        })
+        .to_string();
+
+        let refused = prepare_request_dialling(&proxy, body.as_bytes(), "alpha", false)
+            .expect_err("a proxy off the Direct Line hosts is refused when the request is prepared");
+        let allowed_locally = prepare_request_dialling(&proxy, body.as_bytes(), "alpha", true);
+
+        let refused = axum::body::to_bytes(refused.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let refused: Value = serde_json::from_slice(&refused).unwrap();
+        assert_eq!(refused["id"], 7);
+        assert_eq!(refused["error"]["code"], JSONRPC_TARGET_UNAVAILABLE);
+        assert_eq!(refused["error"]["message"], NOT_A_DIRECT_LINE_HOST);
+        assert!(allowed_locally.is_ok(), "the local dial switch lifts the host rule");
     }
 
     async fn credential_for(

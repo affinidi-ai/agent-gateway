@@ -376,12 +376,13 @@ impl SettingsStore {
             .clone()
     }
 
-    /// Update settings. An audit event the gateway only logs is dropped from
-    /// `audit_events`; any other name outside the audit event catalog is refused.
+    /// Update settings, and return them as stored. An audit event the gateway only
+    /// logs is dropped from `audit_events`; any other name outside the audit event
+    /// catalog is refused.
     pub fn update(
         &self,
         mut new_settings: DashboardSettings,
-    ) -> Result<()> {
+    ) -> Result<DashboardSettings> {
         drop_logged_only(&mut new_settings.audit_events);
 
         // Validate settings
@@ -409,9 +410,9 @@ impl SettingsStore {
 
         // Update in-memory settings
         let mut current = self.settings.write().unwrap();
-        *current = new_settings;
+        *current = new_settings.clone();
 
-        Ok(())
+        Ok(new_settings)
     }
 
     /// Whether `flag` is explicitly on.
@@ -687,9 +688,39 @@ impl UserSettingsStore {
     }
 }
 
+/// Settings as every settings response returns them. The Prometheus password hash only verifies a
+/// metrics scrape, so a response can only be built with it removed.
+#[derive(Debug, Serialize)]
+#[serde(transparent)]
+pub struct SettingsResponse(DashboardSettings);
+
+impl From<DashboardSettings> for SettingsResponse {
+    fn from(mut settings: DashboardSettings) -> Self {
+        settings
+            .prometheus_auth_password_hash
+            .clear();
+        Self(settings)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_settings_response_never_carries_the_prometheus_password_hash() {
+        let settings = DashboardSettings {
+            prometheus_auth_enabled: true,
+            prometheus_auth_password_hash: bcrypt::hash("scrape-password", 4).expect("hashes"),
+            ..DashboardSettings::default()
+        };
+
+        let response = serde_json::to_value(SettingsResponse::from(settings.clone())).unwrap();
+
+        assert_eq!(response["prometheus_auth_password_hash"], "");
+        assert_eq!(response["prometheus_auth_enabled"], true);
+        assert_eq!(response["refresh_interval_seconds"], settings.refresh_interval_seconds);
+    }
     use tempfile::TempDir;
 
     #[test]

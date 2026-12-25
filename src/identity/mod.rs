@@ -6,11 +6,13 @@
 pub mod authority;
 pub mod credential_identity;
 pub mod did_keys;
+pub mod didcomm_signing;
 pub mod display_name;
 pub mod filesystem;
 pub mod handlers;
 pub mod identity_hash;
 pub mod identity_selector;
+pub mod key_agreement;
 pub mod provider_key_gate;
 pub mod router;
 pub mod ssi;

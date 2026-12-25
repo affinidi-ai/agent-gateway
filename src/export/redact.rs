@@ -52,6 +52,7 @@ const SECRET_KEYS: &[&str] = &[
     "api_key_secret_id",
     "auth_header",
     "password",
+    "prometheus_auth_password_hash",
     "private_key",
     "private_key_pem",
     "oob_message",
@@ -61,6 +62,7 @@ const SECRET_KEYS: &[&str] = &[
     "refresh_token",
     "privatekeyjwk",
     "private_key_jwk",
+    "privatekeymultibase",
     "secrets",
     "our_secrets",
 ];
@@ -243,6 +245,22 @@ pub fn redact_text(content: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_prometheus_password_hash_is_redacted_from_settings() {
+        let hash = bcrypt::hash("scrape-password", 4).expect("hashes");
+        let mut val = serde_json::json!({
+            "prometheus_auth_enabled": true,
+            "prometheus_auth_password_hash": hash,
+            "refresh_interval_seconds": 5
+        });
+
+        redact_json(&mut val);
+
+        assert_eq!(val["prometheus_auth_password_hash"], "[REDACTED-SECRET]");
+        assert_eq!(val["prometheus_auth_enabled"], true);
+        assert_eq!(val["refresh_interval_seconds"], 5);
+    }
     use serde_json::json;
 
     #[test]
@@ -263,6 +281,28 @@ mod tests {
         for name in ["key_.json", "key_a.json", "key_0.jsonl", "monkey_0.json", "did.json", "keys.json"] {
             assert!(!is_excluded_file(name), "{name} should be kept");
         }
+    }
+
+    #[test]
+    fn an_ml_kem_private_key_is_redacted_wherever_it_is_serialised() {
+        let secret = affinidi_tdk_common::secrets_resolver::secrets::Secret::generate_ml_kem_1024(
+            Some("did:web:example.com:connection-points:a#key-3"),
+            None,
+        );
+        let mut value = serde_json::to_value(&secret).unwrap();
+        let private = value["privateKeyMultibase"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        redact_json(&mut value);
+
+        assert!(
+            !value
+                .to_string()
+                .contains(&private)
+        );
+        assert!(is_excluded_file("key_3.json.enc"));
     }
 
     #[test]
