@@ -238,6 +238,34 @@ A rising `circuit_open` or `error` rate means signing through the trust agent is
 the surfaces that sign through it fail closed. A non-zero quota rate means a looping caller or a
 quota set too low.
 
+## Trust registry mediator limit metric
+
+`agent_gateway_trust_registry_mediator_limited_total{trust_registry_id,reason}` is a Prometheus
+counter incremented each time the mediator between the gateway and a trust registry limits that
+connection. Only refusals the mediator sends are counted: a limit or retryable refusal the trust
+registry sends itself is logged as the registry limiting the gateway's traffic, not counted, and
+the registry stays Connected through it too. A temporary connection to a public trust registry is counted under the fixed
+`trust_registry_id` label `temporary`, not under its throwaway id, so each one adds no series. The
+registry stays Connected through these, so this counter, and the warning logged
+with each one ("the mediator could not deliver traffic to trust registry …"), is where it shows
+that trust checks fail because of the mediator rather than the registry's answers.
+
+| `reason` | Counted when |
+| --- | --- |
+| `queue_full` | The mediator refuses a message because the recipient's queue or its forwarding queue is full (a code containing `.limits.queue`, or `me.res.forwarding.queue.limit`) |
+| `rate_limited` | The mediator refuses a message for another limit (any other code containing `.limits.`) |
+| `forward_abandoned` | The mediator dropped a message after its forwarding retries (`me.res.forwarding.abandoned`) |
+| `storage_full` | The mediator refuses a message because its storage is full (`me.res.storage.full`); its operator must free storage |
+| `did_resolve` | The mediator could not resolve a DID, such as a forward's next hop (`did.resolve`) |
+| `retryable` | A Trust Tasks refusal marked `retryable` |
+| `forward_timeout` | A query could not be handed to the mediator before its deadline or its Trust Check's own timeout, as when the mediator slows a websocket that sends over its rate. A query abandoned earlier, as when its caller hangs up or the gateway shuts down, is not counted |
+
+A Connected registry also stays Connected through `storage_full` and `did_resolve`, since
+reconnecting changes neither, and so do a registry approved before and one being retried after a
+temporary failure; before a never-approved setup is approved they mark it Failed. A non-zero rate
+of the limit reasons means the mediator's rate or queue limits are too low for the trust check
+traffic: raise them, move to a larger mediator, or reduce the Trust Checks per request.
+
 ## Consent confirmation link metric
 
 `agent_gateway_consent_confirmation_links_total{provider_id,surface_id,outcome,reason}` is a
@@ -1027,6 +1055,12 @@ Reasons are fixed codes; no record carries a credential, token or validator mess
     `mcp_admission` (MCP transport rules: Origin, header size, mirrored method or protocol
     headers, HTTP method, per-request capabilities, `_meta`), `extension_rejected` (request
     extension rules, and an inbound identity that is missing or invalid),
+    `caller_identity_unresolved` (the caller's configured identity, or on a surface with no
+    inbound identity the managed agent's own, could not be resolved: a DID from an API key, a
+    client certificate or a JWT claim that could not be issued, `503` when its trust agent cannot
+    be used and `502` for another issuer failure; a token without the claim a `from_jwt_claim`
+    identity reads, `422`; or a misconfigured surface, `500`; on the direct path and on Fabric
+    send),
     `consent_identity_required` (credential delegation for an anonymous caller, and on Fabric
     receive for a request whose caller the receiving surface did not verify),
     `access_point_not_ready` (a closed Access Point without source authentication, logged with
@@ -1050,6 +1084,10 @@ Reasons are fixed codes; no record carries a credential, token or validator mess
     and answers the agent `403` with that reason (see
     [`CREDENTIAL_DELEGATION.md`](CREDENTIAL_DELEGATION.md#the-caller-on-a-transit-point)).
   - `forward`: `ssrf_blocked` (egress policy refuses the target address),
+    `identity_presentation_unavailable` (the identity presentation the Target or the peer
+    gateway should get could not be signed by its trust agent, `503`, or could not be signed for
+    another reason or put in the request body, `500`, so the request was not sent; on the direct
+    path and on Fabric send, before any payment is taken),
     `fabric_chain_too_long` (`508`) from a Transit Point to a `fabric://` target whose call would
     pass 8 Fabric crossings, recorded against its surface with the call's trace id, and on Fabric
     receive `transit_token_unavailable` (the peer is answered `503`): the managed agent should

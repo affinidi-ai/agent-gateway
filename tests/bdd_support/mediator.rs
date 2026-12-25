@@ -194,6 +194,61 @@ impl ScenarioDockerMediator {
         Self::start_impl(false, None).await
     }
 
+    /// Stop the mediator, keeping its store, as an outage does.
+    pub async fn stop(&self) -> Result<()> {
+        run_docker_compose(&self.compose_dir, &["stop", "mediator"])
+            .await
+            .with_context(|| format!("stop mediator {}", self.label))
+    }
+
+    /// Start the mediator [`Self::stop`] stopped, and wait until it serves again.
+    pub async fn start_again(&self) -> Result<()> {
+        run_docker_compose(&self.compose_dir, &["start", "mediator"])
+            .await
+            .with_context(|| format!("start mediator {} again", self.label))?;
+        wait_until_ready(self.port)
+            .await
+            .with_context(|| self.startup_diagnostics())
+    }
+
+    /// Restart the mediator holding at most `limit` messages from one sender
+    /// for one recipient (`queued_send_messages_per_peer`); it refuses the next
+    /// with `e.p.limits.queue.peer`.
+    pub async fn limit_queued_messages_per_peer(
+        &self,
+        limit: u32,
+    ) -> Result<()> {
+        let path = self
+            .compose_dir
+            .join("conf")
+            .join("mediator.toml");
+        let config = std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+        let mut replaced = false;
+        let limited: Vec<String> = config
+            .lines()
+            .map(|line| {
+                if line.starts_with("queued_send_messages_per_peer =") {
+                    replaced = true;
+                    format!("queued_send_messages_per_peer = \"{limit}\"")
+                } else {
+                    line.to_string()
+                }
+            })
+            .collect();
+        if !replaced {
+            bail!("{} has no queued_send_messages_per_peer to set", path.display());
+        }
+        // Written in place: replacing the file leaves Docker Desktop bind
+        // mounts briefly serving the old one.
+        std::fs::write(&path, limited.join("\n") + "\n").with_context(|| format!("write {}", path.display()))?;
+        run_docker_compose(&self.compose_dir, &["restart", "mediator"])
+            .await
+            .with_context(|| format!("restart mediator {}", self.label))?;
+        wait_until_ready(self.port)
+            .await
+            .with_context(|| self.startup_diagnostics())
+    }
+
     /// Start the mediator on the tunnel's host port, advertising the tunnel's
     /// public https URL as its own address, so another mediator's egress
     /// policy accepts it as a relay target.

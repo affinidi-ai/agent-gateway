@@ -1,0 +1,15 @@
+branch: fix/key-inventory-didcomm-keys
+changes:
+  added: []
+  changed: []
+  fixed:
+    - timestamp: '2026-12-21T00:00:00Z'
+      title: List every DIDComm key-agreement key in the key inventory
+      description: >-
+        The key inventory entry for DIDComm key-agreement keys named only
+        X25519 and P-256 and two files. It now names ML-KEM-768 and
+        ML-KEM-1024 too, and the gateway DID, connection point and trust
+        registry locations where the gateway keeps them.
+  removed: []
+  security: []
+  breaking: []

@@ -53,6 +53,8 @@ pub struct DIDCommClient {
     atm: Arc<ATM>,
     profile: Arc<ATMProfile>,
     tdk_state: Arc<TDKSharedState>,
+    publishes_ml_kem: bool,
+    signing_kid: Option<String>,
 }
 
 #[async_trait]
@@ -80,6 +82,20 @@ impl DIDCommContract for DIDCommClient {
     ) -> Result<MediatorTrustPingResult, String> {
         DIDCommClient::trust_ping_mediator(self, mediator_did, timeout).await
     }
+}
+
+/// Has the mediator login of `profile`, a profile of `did`, signed with the ML-DSA-87 key among
+/// `secrets`, and returns that key. `None` leaves the login unsigned.
+pub(crate) fn sign_login(
+    atm: &ATM,
+    profile: &ATMProfile,
+    did: &str,
+    secrets: &[Secret],
+) -> Result<Option<String>, String> {
+    let kid = crate::identity::didcomm_signing::signing_kid(did, secrets);
+    atm.profile_sign_login(profile, kid.as_deref())
+        .map_err(|e| format!("Failed to set the mediator login signer: {e}"))?;
+    Ok(kid)
 }
 
 impl DIDCommClient {
@@ -124,6 +140,10 @@ impl DIDCommClient {
             cache_did_document_in_tdk_state(&tdk_state, med_did, doc).await?;
         }
 
+        let publishes_ml_kem = secrets
+            .iter()
+            .any(crate::identity::key_agreement::is_ml_kem);
+        let signing_kid = crate::identity::didcomm_signing::signing_kid(&did, &secrets);
         let tdk_profile = TDKProfile::new(
             alias
                 .as_deref()
@@ -149,13 +169,56 @@ impl DIDCommClient {
         let profile = ATMProfile::new(&atm, alias, did.clone(), mediator_did)
             .await
             .map_err(|e| format!("Failed to create ATM profile: {:?}", e))?;
+        sign_login(&atm, &profile, &did, tdk_profile.secrets())?;
         shut_down_unless_built.disarm();
 
         Ok(Self {
             atm,
             profile: Arc::new(profile),
             tdk_state,
+            publishes_ml_kem,
+            signing_kid,
         })
+    }
+
+    /// The key a message from `from_did` is signed with before it is encrypted. `None` sends it
+    /// unsigned: this client holds no ML-DSA-87 signing key for `from_did`.
+    fn sign_by(
+        &self,
+        from_did: &str,
+    ) -> Option<&str> {
+        self.signing_kid
+            .as_deref()
+            .filter(|kid| {
+                kid.split_once('#')
+                    .is_some_and(|(did, _)| did == from_did)
+            })
+    }
+
+    /// Has the mediator login of `profile`, a profile of this client's DID, signed with the key
+    /// this client signs with, or unsigned when it holds none.
+    pub(crate) fn sign_login_of(
+        &self,
+        profile: &ATMProfile,
+    ) -> Result<(), String> {
+        self.atm
+            .profile_sign_login(profile, self.signing_kid.as_deref())
+            .map_err(|e| format!("Failed to set the mediator login signer: {e}"))
+    }
+
+    /// Pack `message` from `from_did` to `to_did`: signed with this client's ML-DSA-87 key for
+    /// `from_did` when it holds one, then encrypted. Returns the packed envelope.
+    pub async fn pack_for(
+        &self,
+        message: &DIDCommMessage,
+        to_did: &str,
+        from_did: &str,
+    ) -> Result<String, String> {
+        self.atm
+            .pack_encrypted(message, to_did, Some(from_did), self.sign_by(from_did))
+            .await
+            .map(|(packed, _)| packed)
+            .map_err(|e| format!("Failed to pack message: {:?}", e))
     }
 
     pub async fn cache_did_document(
@@ -229,10 +292,8 @@ impl DIDCommClient {
             return Ok(());
         }
         let packed = self
-            .atm
-            .pack_encrypted(message, to_did, Some(from_did), Some(from_did))
-            .await
-            .map_err(|e| format!("Failed to pack message: {:?}", e))?;
+            .pack_for(message, to_did, from_did)
+            .await?;
 
         let forward_via = match self
             .profile
@@ -272,7 +333,7 @@ impl DIDCommClient {
                     .forward_and_send_message(
                         &self.profile,
                         false,
-                        &packed.0,
+                        &packed,
                         Some(&message.id),
                         own_mediator_did,
                         to_did,
@@ -285,7 +346,7 @@ impl DIDCommClient {
             }
             None => {
                 self.atm
-                    .send_message(&self.profile, &packed.0, &message.id, false, false)
+                    .send_message(&self.profile, &packed, &message.id, false, false)
                     .await
                     .map_err(|e| format!("Failed to send message: {:?}", e))?;
             }
@@ -364,6 +425,18 @@ impl DIDCommClient {
 
     pub fn tdk_state(&self) -> &Arc<TDKSharedState> {
         &self.tdk_state
+    }
+
+    /// This client's DID when it holds ML-KEM key-agreement keys, so peers may send it the
+    /// hybrid post-quantum envelope.
+    pub fn ml_kem_identity(&self) -> Option<&str> {
+        self.publishes_ml_kem
+            .then_some(
+                self.profile
+                    .inner
+                    .did
+                    .as_str(),
+            )
     }
 
     /// Retrieve an OOB invitation from a URL.
@@ -815,6 +888,280 @@ mod tests {
 
         assert!(!test_shutdowns::was_shut_down(did));
     }
+
+    /// A connection point of a gateway signing with `algorithm`, as an offline client.
+    async fn gateway_client(
+        algorithm: crate::identity::didcomm_signing::ControlKeyAlgorithm,
+        storage: &std::path::Path,
+    ) -> (DIDCommClient, serde_json::Value) {
+        let _override = crate::identity::didcomm_signing::test_override::set(algorithm);
+        let (did, secrets, document) =
+            crate::gateways::connection_points::handlers::generate_connection_point_identity_web(
+                &uuid::Uuid::new_v4().to_string(),
+                "example.com",
+                storage,
+                "https://mediator.example.com",
+            )
+            .await
+            .unwrap();
+        let client = DIDCommClient::new(did, secrets, None, None)
+            .await
+            .unwrap();
+        (client, document)
+    }
+
+    /// Two offline clients that resolve each other's documents.
+    async fn paired(
+        sender: crate::identity::didcomm_signing::ControlKeyAlgorithm,
+        receiver: crate::identity::didcomm_signing::ControlKeyAlgorithm,
+    ) -> (DIDCommClient, DIDCommClient, tempfile::TempDir) {
+        let storage = tempfile::tempdir().unwrap();
+        let (sender, sender_document) = gateway_client(sender, storage.path()).await;
+        let (receiver, receiver_document) = gateway_client(receiver, storage.path()).await;
+        for client in [&sender, &receiver] {
+            for document in [&sender_document, &receiver_document] {
+                client
+                    .cache_did_document(
+                        document["id"]
+                            .as_str()
+                            .unwrap(),
+                        document.clone(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+        (sender, receiver, storage)
+    }
+
+    fn message_between(
+        sender: &DIDCommClient,
+        receiver: &DIDCommClient,
+        body: serde_json::Value,
+    ) -> DIDCommMessage {
+        DIDCommMessage::build(uuid::Uuid::new_v4().to_string(), "https://example.com/test".to_string(), body)
+            .from(
+                sender
+                    .profile()
+                    .inner
+                    .did
+                    .clone(),
+            )
+            .to(receiver
+                .profile()
+                .inner
+                .did
+                .clone())
+            .finalize()
+    }
+
+    /// Packs as `pack_and_send_message` does; returns the envelope and the receiver's view of it.
+    async fn send_signed(
+        sender: &DIDCommClient,
+        receiver: &DIDCommClient,
+        body: serde_json::Value,
+    ) -> (String, UnpackMetadata) {
+        let from = sender
+            .profile()
+            .inner
+            .did
+            .clone();
+        let to = receiver
+            .profile()
+            .inner
+            .did
+            .clone();
+        let packed = sender
+            .pack_for(&message_between(sender, receiver, body), &to, &from)
+            .await
+            .unwrap();
+        let (_, metadata) = receiver
+            .atm()
+            .unpack(&packed)
+            .await
+            .unwrap();
+        (packed, metadata)
+    }
+
+    #[tokio::test]
+    async fn an_ml_dsa_87_gateway_signs_with_ml_dsa_87_and_an_ed25519_gateway_verifies_it() {
+        use crate::identity::didcomm_signing::{ControlKeyAlgorithm, ML_DSA_87_FRAGMENT};
+
+        let (sender, receiver, _storage) = paired(ControlKeyAlgorithm::MlDsa87, ControlKeyAlgorithm::Ed25519).await;
+        let (_, metadata) = send_signed(&sender, &receiver, serde_json::json!({})).await;
+
+        let did = &sender.profile().inner.did;
+        assert_eq!(metadata.signers, vec![format!("{did}#{ML_DSA_87_FRAGMENT}")]);
+        assert!(metadata.authenticated && metadata.encrypted && metadata.non_repudiation);
+        assert_eq!(metadata.wrapping, affinidi_messaging_sdk::config::MessageWrappingType::AuthcryptSignPlaintext);
+    }
+
+    #[tokio::test]
+    async fn an_ed25519_gateway_sends_unsigned_and_an_ml_dsa_87_gateway_accepts_it() {
+        use crate::identity::didcomm_signing::ControlKeyAlgorithm;
+
+        let (sender, receiver, _storage) = paired(ControlKeyAlgorithm::Ed25519, ControlKeyAlgorithm::MlDsa87).await;
+        let (_, metadata) = send_signed(&sender, &receiver, serde_json::json!({})).await;
+
+        assert!(metadata.signers.is_empty());
+        assert!(metadata.authenticated && metadata.encrypted && !metadata.non_repudiation);
+        assert_eq!(metadata.wrapping, affinidi_messaging_sdk::config::MessageWrappingType::AuthcryptPlaintext);
+    }
+
+    #[tokio::test]
+    async fn a_client_signs_only_for_its_own_did_and_only_with_an_ml_dsa_87_key() {
+        let did = "did:web:example.com:connection-points:legacy";
+        let ed25519 = Secret::generate_ed25519(Some(&format!("{did}#key-1")), None);
+        let unsigned = DIDCommClient::new(did.to_string(), vec![ed25519], None, None)
+            .await
+            .unwrap();
+        assert_eq!(unsigned.sign_by(did), None);
+
+        let kid = format!("{did}#{}", crate::identity::didcomm_signing::ML_DSA_87_FRAGMENT);
+        let signing = DIDCommClient::new(did.to_string(), vec![ml_dsa_87_of(did)], None, None)
+            .await
+            .unwrap();
+        assert_eq!(signing.sign_by(did), Some(kid.as_str()));
+        assert_eq!(signing.sign_by("did:web:example.com:connection-points:other"), None);
+        assert_eq!(signing.sign_by("did:web:example.com:connection-points:leg"), None);
+    }
+
+    fn ml_dsa_87_of(did: &str) -> Secret {
+        Secret::generate_ml_dsa_87(
+            Some(&format!("{did}#{}", crate::identity::didcomm_signing::ML_DSA_87_FRAGMENT)),
+            None,
+        )
+    }
+
+    #[tokio::test]
+    async fn a_profile_signs_its_mediator_login_only_with_an_ml_dsa_87_key() {
+        let did = "did:web:example.com:connection-points:login";
+        let ed25519 = Secret::generate_ed25519(Some(&format!("{did}#key-1")), None);
+        let kid = format!("{did}#{}", crate::identity::didcomm_signing::ML_DSA_87_FRAGMENT);
+        let ml_dsa_87 = Secret::generate_ml_dsa_87(Some(&kid), None);
+
+        let client = DIDCommClient::new(did.to_string(), vec![ed25519.clone()], None, None)
+            .await
+            .unwrap();
+        let classical = sign_login(client.atm(), client.profile(), did, std::slice::from_ref(&ed25519)).unwrap();
+        assert_eq!(classical, None);
+
+        let post_quantum = sign_login(client.atm(), client.profile(), did, &[ed25519, ml_dsa_87]).unwrap();
+        assert_eq!(post_quantum.as_deref(), Some(kid.as_str()));
+
+        let foreign =
+            sign_login(client.atm(), client.profile(), "did:web:example.com:other", &[ml_dsa_87_of(did)]).unwrap();
+        assert_eq!(foreign, None);
+    }
+
+    /// The largest fabric frame, signed with ML-DSA-87 and authcrypted, still fits the default
+    /// fabric envelope limit.
+    #[tokio::test]
+    async fn an_ml_dsa_87_signed_largest_fabric_frame_fits_the_default_envelope_limit() {
+        use crate::identity::didcomm_signing::ControlKeyAlgorithm;
+
+        let (sender, receiver, _storage) = paired(ControlKeyAlgorithm::MlDsa87, ControlKeyAlgorithm::Ed25519).await;
+        let frame = serde_json::json!({ "data": "x".repeat(crate::proxy::fabric_stream::wire::MAX_FRAME_BYTES) });
+        let (packed, metadata) = send_signed(&sender, &receiver, frame).await;
+
+        let limit = serde_json::from_value::<crate::config::A2aConfig>(serde_json::json!({}))
+            .unwrap()
+            .stream_envelope_limit();
+        assert!(packed.len() <= limit, "{} > {limit}", packed.len());
+        assert_eq!(metadata.signers.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_client_signs_the_login_of_a_profile_of_its_own_did_only() {
+        let did = "did:web:example.com:connection-points:login-of";
+        let client = DIDCommClient::new(did.to_string(), vec![ml_dsa_87_of(did)], None, None)
+            .await
+            .unwrap();
+        assert_eq!(client.sign_login_of(client.profile()), Ok(()));
+
+        let other = ATMProfile::new(client.atm(), None, "did:web:example.com:other".to_string(), None)
+            .await
+            .unwrap();
+        assert!(
+            client
+                .sign_login_of(&other)
+                .is_err()
+        );
+    }
+
+    /// `a2a.fabric_stream_max_envelope_bytes` accepts values down to 64 KiB. A full frame is over
+    /// that unsigned already; signing with ML-DSA-87 adds the signature and a second base64url
+    /// layer, so such a gateway needs a limit of at least `ML_DSA_87_LARGEST_FRAME_ENVELOPE_BYTES`.
+    #[tokio::test]
+    async fn the_largest_fabric_frame_is_over_the_minimum_envelope_limit_signed_and_unsigned() {
+        use crate::identity::didcomm_signing::ControlKeyAlgorithm;
+
+        const MINIMUM_LIMIT: usize = 64 * 1024;
+        let frame = serde_json::json!({ "data": "x".repeat(crate::proxy::fabric_stream::wire::MAX_FRAME_BYTES) });
+
+        let (sender, receiver, _storage) = paired(ControlKeyAlgorithm::Ed25519, ControlKeyAlgorithm::Ed25519).await;
+        let (unsigned, _) = send_signed(&sender, &receiver, frame.clone()).await;
+        let (sender, receiver, _storage) = paired(ControlKeyAlgorithm::MlDsa87, ControlKeyAlgorithm::Ed25519).await;
+        let (signed, _) = send_signed(&sender, &receiver, frame).await;
+
+        assert!(unsigned.len() > MINIMUM_LIMIT, "{} fits {MINIMUM_LIMIT}", unsigned.len());
+        assert!(signed.len() > unsigned.len());
+        assert!(signed.len() <= ML_DSA_87_LARGEST_FRAME_ENVELOPE_BYTES, "{}", signed.len());
+    }
+
+    /// The same frame between two gateways that publish ML-KEM keys, so it is encrypted with the
+    /// hybrid profile, still fits the default fabric envelope limit.
+    #[tokio::test]
+    async fn an_ml_dsa_87_signed_hybrid_encrypted_largest_fabric_frame_fits_the_default_envelope_limit() {
+        use crate::identity::didcomm_signing::ControlKeyAlgorithm;
+        use crate::identity::key_agreement::{KeyAgreementAlgorithm, add_ml_kem_keys};
+
+        let storage = tempfile::tempdir().unwrap();
+        let _override = crate::identity::didcomm_signing::test_override::set(ControlKeyAlgorithm::MlDsa87);
+        let mut clients = Vec::new();
+        let mut documents = Vec::new();
+        for _ in 0..2 {
+            let (did, mut secrets, mut document) =
+                crate::gateways::connection_points::handlers::generate_connection_point_identity_web(
+                    &uuid::Uuid::new_v4().to_string(),
+                    "example.com",
+                    storage.path(),
+                    "https://mediator.example.com",
+                )
+                .await
+                .unwrap();
+            secrets.extend(add_ml_kem_keys(&mut document, &did, 3, KeyAgreementAlgorithm::Mlkem1024).unwrap());
+            clients.push(
+                DIDCommClient::new(did, secrets, None, None)
+                    .await
+                    .unwrap(),
+            );
+            documents.push(document);
+        }
+        for client in &clients {
+            for document in &documents {
+                client
+                    .cache_did_document(
+                        document["id"]
+                            .as_str()
+                            .unwrap(),
+                        document.clone(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+        let frame = serde_json::json!({ "data": "x".repeat(crate::proxy::fabric_stream::wire::MAX_FRAME_BYTES) });
+        let (packed, metadata) = send_signed(&clients[0], &clients[1], frame).await;
+
+        let limit = serde_json::from_value::<crate::config::A2aConfig>(serde_json::json!({}))
+            .unwrap()
+            .stream_envelope_limit();
+        assert!(packed.len() <= limit, "{} > {limit}", packed.len());
+        assert_eq!(metadata.signers.len(), 1);
+    }
+
+    const ML_DSA_87_LARGEST_FRAME_ENVELOPE_BYTES: usize = 100_000;
 
     const OWN_MEDIATOR: &str = "did:web:m1.example.com";
 

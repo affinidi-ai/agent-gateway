@@ -106,6 +106,36 @@ pub struct ListenerInfo {
     pub inbound_acl: InboundAcl,
 }
 
+impl ListenerInfo {
+    /// `reply` to a message sent to `peer_did`, or no reply when it must be refused as a DIDComm
+    /// downgrade, checked like a request on this connection point.
+    pub async fn screen_reply<M, Md, E>(
+        &self,
+        peer_did: &str,
+        reply: Result<Option<(M, Md)>, E>,
+    ) -> Result<Option<(M, Md)>, E>
+    where
+        Md: std::borrow::Borrow<affinidi_messaging_sdk::messages::compat::UnpackMetadata>,
+    {
+        let Ok(Some((_, metadata))) = &reply else {
+            return reply;
+        };
+        let refused = crate::gateways::peer_envelope::check_reply(
+            &format!("Connection point '{}'", self.name),
+            metadata.borrow(),
+            self.client.ml_kem_identity(),
+            peer_did,
+            |sender| is_known_peer(&self.inbound_acl, sender),
+        )
+        .await;
+        if refused {
+            Ok(None)
+        } else {
+            reply
+        }
+    }
+}
+
 fn listener_index_priority(cp_type: &super::types::ConnectionPointType) -> u8 {
     match cp_type {
         super::types::ConnectionPointType::OobInviter
@@ -1321,7 +1351,7 @@ impl ConnectionPointListenerManager {
             .await
     }
 
-    async fn restart_listener(
+    pub(crate) async fn restart_listener(
         &self,
         connection_point_id: &str,
         timeout: std::time::Duration,
@@ -1510,6 +1540,16 @@ impl ConnectionPointListenerManager {
     /// Get the DID cache
     pub fn get_did_cache(&self) -> Arc<crate::gateways::did_cache::DIDCache> {
         Arc::clone(&self.did_cache)
+    }
+
+    /// The DID resolvers the listeners' clients pack messages with.
+    pub async fn tdk_states(&self) -> Vec<Arc<affinidi_tdk_common::TDKSharedState>> {
+        self.listeners
+            .read()
+            .await
+            .values()
+            .map(|listener| Arc::clone(listener.client.tdk_state()))
+            .collect()
     }
 
     /// The Gateway record whose `did` is the given Connection Point DID.
@@ -2135,6 +2175,7 @@ async fn run_websocket_listener<CS: super::ConnectionPointStore + 'static>(
         match process_messages(
             connection_point,
             connection_point_did,
+            &inbound_acl,
             &client,
             &message_store,
             &webhook_client,
@@ -2439,11 +2480,9 @@ pub(crate) async fn inbound_acl_for(
     gateway_store: Option<&crate::gateways::FileSystemGatewayStore>,
 ) -> InboundAcl {
     use super::types::ConnectionPointType;
-    let recorded_peer_key = match connection_point.cp_type {
-        ConnectionPointType::OobResponder => "acceptor_secure_did",
-        ConnectionPointType::OobAcceptor => "inviter_secure_did",
-        _ => return InboundAcl::Open,
-    };
+    if !matches!(connection_point.cp_type, ConnectionPointType::OobResponder | ConnectionPointType::OobAcceptor) {
+        return InboundAcl::Open;
+    }
     let gateway_did = match gateway_store {
         Some(store) => store
             .get(&connection_point.gateway_id)
@@ -2455,12 +2494,7 @@ pub(crate) async fn inbound_acl_for(
             .filter(|did| !did.is_empty()),
         None => None,
     };
-    let recorded_peer = connection_point
-        .oob_message
-        .get(recorded_peer_key)
-        .and_then(serde_json::Value::as_str)
-        .filter(|did| !did.is_empty())
-        .map(str::to_string);
+    let recorded_peer = recorded_peer_did(connection_point).map(str::to_string);
     match recorded_peer.or(gateway_did) {
         Some(peer) => InboundAcl::Peers(vec![peer]),
         None => {
@@ -2471,6 +2505,34 @@ pub(crate) async fn inbound_acl_for(
             InboundAcl::Open
         }
     }
+}
+
+/// Whether `inbound_acl` names `sender` as a known peer; an open one names nobody.
+fn is_known_peer(
+    inbound_acl: &InboundAcl,
+    sender: &str,
+) -> bool {
+    match inbound_acl {
+        InboundAcl::Open => false,
+        InboundAcl::Peers(peers) => peers
+            .iter()
+            .any(|peer| peer == sender),
+    }
+}
+
+/// The peer's secure DID recorded on a paired connection point at pairing.
+pub(crate) fn recorded_peer_did(connection_point: &GatewayConnectionPoint) -> Option<&str> {
+    use super::types::ConnectionPointType;
+    let key = match connection_point.cp_type {
+        ConnectionPointType::OobResponder => "acceptor_secure_did",
+        ConnectionPointType::OobAcceptor => "inviter_secure_did",
+        _ => return None,
+    };
+    connection_point
+        .oob_message
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .filter(|did| !did.is_empty())
 }
 
 /// Whether `message` comes from the paired peer gateway: authenticated, and
@@ -3040,6 +3102,7 @@ async fn delete_message_after_processing(
 async fn process_messages<CS: super::ConnectionPointStore + 'static>(
     connection_point: &GatewayConnectionPoint,
     connection_point_did: &str,
+    inbound_acl: &InboundAcl,
     client: &DIDCommClient,
     message_store: &Arc<MessageStore>,
     webhook_client: &WebhookClient,
@@ -3142,6 +3205,8 @@ async fn process_messages<CS: super::ConnectionPointStore + 'static>(
     let connection_point_did_arc: Arc<str> = Arc::from(connection_point_did);
     let connection_point_arc: Arc<GatewayConnectionPoint> = Arc::new(connection_point.clone());
 
+    let downgrade_receiver = format!("Connection point '{}'", connection_point.name);
+
     // Main message receiving loop
     let auto_deleted_received_messages = false;
     let mut next_message =
@@ -3164,6 +3229,17 @@ async fn process_messages<CS: super::ConnectionPointStore + 'static>(
                 debug!("Message metadata: from={:?}, encrypted={}", metadata.encrypted_from_kid, metadata.encrypted);
                 debug!("Message.from: {:?}, Message.to: {:?}", message.from, message.to);
                 let message_sha256_hash = metadata.sha256_hash.clone();
+                if crate::gateways::peer_envelope::check_inbound(
+                    &downgrade_receiver,
+                    &metadata,
+                    client.ml_kem_identity(),
+                    |sender| is_known_peer(inbound_acl, sender),
+                )
+                .await
+                {
+                    delete_message_after_processing(client, &message_sha256_hash, &connection_point.name).await;
+                    continue;
+                }
                 let mut received_msg = received_message(connection_point, connection_point_did, &message, &metadata);
                 received_msg.pthid = message.pthid.clone();
                 stream_listener.stamp(&mut received_msg);
@@ -3862,6 +3938,33 @@ fn permanent_mediator_reference(
         .to_string()
 }
 
+/// The connection point for an acceptor's permanent DID, which keeps the DID method of that DID.
+fn acceptor_listener_point(
+    gateway_id: &str,
+    gateway_name: &str,
+    mediator_reference: String,
+    cp_did: &str,
+    inviter_secure_did: &str,
+) -> super::types::GatewayConnectionPoint {
+    let mut point = super::types::GatewayConnectionPoint::new(
+        gateway_id.to_string(),
+        mediator_reference,
+        cp_did.to_string(),
+        format!("Listener for {gateway_name}"),
+        "Gateway listener endpoint (acceptor side)".to_string(),
+        String::new(),
+        String::new(),
+        serde_json::json!({
+            "inviter_secure_did": inviter_secure_did
+        }),
+        None,
+        super::types::ConnectionPointType::OobAcceptor,
+        String::new(),
+    );
+    point.did_method = point.effective_did_method();
+    point
+}
+
 /// Tell an acceptor its connection-setup was refused. Best effort: a failed send is logged and
 /// changes nothing else.
 async fn send_pairing_rejection(
@@ -4458,25 +4561,17 @@ async fn finalize_oob_connection_as_acceptor<S: GatewayStore, CS: super::Connect
     info!("   Using existing gateway listener DID: {}", cp_did);
     info!("   Connection point ID: {}", cp_id);
 
-    let mut connection_point = super::types::GatewayConnectionPoint::new(
-        gateway.id.clone(),
+    let mut connection_point = acceptor_listener_point(
+        &gateway.id,
+        &gateway.name,
         permanent_mediator_reference(
             pending_conn
                 .mediator_record_id
                 .as_deref(),
             &connection_mediator_did,
         ),
-        cp_did.clone(),
-        format!("Listener for {}", gateway.name),
-        "Gateway listener endpoint (acceptor side)".to_string(),
-        String::new(),
-        String::new(),
-        serde_json::json!({
-            "inviter_secure_did": inviter_secure_did
-        }),
-        None,
-        super::types::ConnectionPointType::OobAcceptor, // System-created for OOB acceptor side
-        String::new(),                                  // No secret for auto-created connection points
+        &cp_did,
+        inviter_secure_did,
     );
 
     connection_point.id = cp_id.clone();
@@ -4883,18 +4978,12 @@ async fn handle_oob_connection_setup_as_inviter<CS: super::ConnectionPointStore 
         info!("📬 Creating notification for administrators...");
 
         if let Some(notif_store) = notification_store {
-            use crate::integrations::filesystem::NotificationStore;
-            use crate::integrations::types::{Notification, NotificationStatus, NotificationType};
+            use crate::integrations::types::{Notification, NotificationType};
 
-            // For now, create a notification for "system" user (all admins)
-            // In a real system, you'd want to query all administrator users
-            let notification_id = uuid::Uuid::new_v4().to_string();
-            let notification = Notification {
-                id: notification_id,
-                user_id: "system".to_string(), // System-wide notification for admins
-                notification_type: NotificationType::System,
-                title: "New Gateway Connection Request".to_string(),
-                message: format!(
+            let notification = Notification::new(
+                NotificationType::System,
+                "New Gateway Connection Request".to_string(),
+                format!(
                     "A new gateway connection request requires approval.\n\n\
                     Gateway: {}\n\
                     DID: {}\n\
@@ -4906,25 +4995,21 @@ async fn handle_oob_connection_setup_as_inviter<CS: super::ConnectionPointStore 
                         .min(50)],
                     connection_point.name
                 ),
-                metadata: serde_json::json!({
+                serde_json::json!({
                     "gateway_id": gateway.id,
                     "gateway_did": acceptor_secure_did,
                     "connection_point_id": connection_point.id,
                     "connection_point_name": connection_point.name,
                     "action_required": "approval"
                 }),
-                status: NotificationStatus::New,
-                created_at: chrono::Utc::now(),
-                updated_at: chrono::Utc::now(),
-            };
+            );
 
             match notif_store
-                .create(&notification)
+                .notify_administrators(&notification)
                 .await
             {
                 Ok(_) => {
                     info!("✓ System notification created for administrators");
-                    info!("  Notification ID: {}", notification.id);
                     info!("  Gateway: {}", gateway.name);
                 }
                 Err(e) => {
@@ -4952,6 +5037,33 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
     use std::time::Duration;
+
+    #[test]
+    fn an_acceptor_listener_point_keeps_the_did_method_of_its_did() {
+        use crate::gateways::connection_points::types::ConnectionPointDidMethod::{Peer, Web};
+
+        let mut cases = vec![("did:peer:2.Vz6Mk", Peer), ("did:web:example.com:connection-points:cp-1", Web)];
+        #[cfg(feature = "didwebvh")]
+        cases.push((
+            "did:webvh:QmScid:example.com:connection-points:cp-1",
+            crate::gateways::connection_points::types::ConnectionPointDidMethod::Webvh,
+        ));
+        for (did, method) in cases {
+            let point =
+                super::acceptor_listener_point("gw-1", "Orders", "mediator-1".to_string(), did, "did:peer:2.inviter");
+            assert_eq!(point.did_method, method, "{did}");
+            assert_eq!(point.connection_point_did, did);
+        }
+    }
+
+    #[test]
+    fn only_a_peer_on_the_list_is_a_known_peer() {
+        let peers = super::InboundAcl::Peers(vec!["did:example:peer".to_string()]);
+
+        assert!(super::is_known_peer(&peers, "did:example:peer"));
+        assert!(!super::is_known_peer(&peers, "did:example:stranger"));
+        assert!(!super::is_known_peer(&super::InboundAcl::Open, "did:example:peer"));
+    }
 
     #[test]
     fn a_peer_past_its_open_rate_is_refused_without_slowing_other_peers() {

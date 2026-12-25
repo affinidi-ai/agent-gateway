@@ -252,6 +252,74 @@ pub struct GatewayListItem {
     /// gateway. Not persisted: `None` until it has since this process started.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peer_last_seen_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// The DIDComm envelope the peer gateway last used, and any downgrade from post-quantum.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer_envelope: Option<crate::gateways::peer_envelope::PeerEnvelope>,
+    /// Whether this gateway's DIDComm identities on the connection publish ML-KEM-1024.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub didcomm_key_agreement: Option<crate::gateways::connection_points::key_agreement_upgrade::KeyAgreementPosture>,
+}
+
+/// The key agreement posture of a remote gateway's connection points, when their keys folder is
+/// known.
+async fn didcomm_key_agreement_of(
+    gateway: &Gateway,
+    connection_points: &[crate::gateways::connection_points::types::GatewayConnectionPoint],
+    bootstrap_config: &Option<Extension<Arc<crate::config::BootstrapConfig>>>,
+) -> Option<crate::gateways::connection_points::key_agreement_upgrade::KeyAgreementPosture> {
+    use crate::gateways::connection_points::key_agreement_upgrade::{gateway_posture, posture};
+
+    if gateway.gateway_type == GatewayType::SelfGateway {
+        return None;
+    }
+    let Extension(config) = bootstrap_config.as_ref()?;
+    let storage_path = std::path::PathBuf::from(
+        &config
+            .storage_paths
+            .connection_points,
+    );
+    let mut postures = Vec::with_capacity(connection_points.len());
+    for point in connection_points {
+        postures.push(posture(point, &storage_path).await);
+    }
+    gateway_posture(postures)
+}
+
+/// The envelope record of a remote gateway's peer: the most recently updated one of the peer
+/// DIDs recorded on its connection points and on the gateway, toward each connection point's DID.
+async fn peer_envelope_of(
+    gateway: &Gateway,
+    connection_points: &[crate::gateways::connection_points::types::GatewayConnectionPoint],
+) -> Option<crate::gateways::peer_envelope::PeerEnvelope> {
+    peer_envelope_in(crate::gateways::peer_envelope::global().as_deref()?, gateway, connection_points)
+}
+
+/// [`peer_envelope_of`] read from `store`.
+fn peer_envelope_in(
+    store: &crate::gateways::peer_envelope::PeerEnvelopeStore,
+    gateway: &Gateway,
+    connection_points: &[crate::gateways::connection_points::types::GatewayConnectionPoint],
+) -> Option<crate::gateways::peer_envelope::PeerEnvelope> {
+    if gateway.gateway_type == GatewayType::SelfGateway {
+        return None;
+    }
+    let gateway_did = Some(gateway.did.as_str()).filter(|did| !did.is_empty());
+    let mut latest: Option<crate::gateways::peer_envelope::PeerEnvelope> = None;
+    for connection_point in connection_points {
+        let peer_dids = crate::gateways::connection_points::ws_listener::recorded_peer_did(connection_point)
+            .into_iter()
+            .chain(gateway_did);
+        for did in peer_dids {
+            if let Some(record) = store.get(did, &connection_point.connection_point_did)
+                && latest
+                    .as_ref()
+                    .is_none_or(|seen| record.updated_at > seen.updated_at)
+            {
+                latest = Some(record);
+            }
+        }
+    }
+    latest
 }
 
 /// List all gateways
@@ -259,6 +327,7 @@ pub async fn list_gateways<S: GatewayStore>(
     Extension(store): Extension<std::sync::Arc<S>>,
     Extension(listener_manager): Extension<Option<Arc<crate::gateways::ConnectionPointListenerManager>>>,
     Extension(cp_store): Extension<Option<Arc<crate::gateways::FileSystemConnectionPointStore>>>,
+    bootstrap_config: Option<Extension<Arc<crate::config::BootstrapConfig>>>,
     role_scope: Option<Extension<GatewayRoleScope>>,
     context: Option<Extension<PatTenantContext>>,
     scope: Option<Extension<PatResourceScope>>,
@@ -304,7 +373,7 @@ pub async fn list_gateways<S: GatewayStore>(
         None => std::collections::HashMap::new(),
     };
 
-    let items = gateways
+    let mut items: Vec<GatewayListItem> = gateways
         .into_iter()
         .map(|mut gateway| {
             if gateway.gateway_type == GatewayType::SelfGateway {
@@ -312,6 +381,8 @@ pub async fn list_gateways<S: GatewayStore>(
                     gateway,
                     runtime_status: None,
                     peer_last_seen_at: None,
+                    peer_envelope: None,
+                    didcomm_key_agreement: None,
                 };
             }
 
@@ -332,9 +403,19 @@ pub async fn list_gateways<S: GatewayStore>(
                 gateway,
                 runtime_status,
                 peer_last_seen_at: latest_peer_seen(cps, &peer_last_seen),
+                peer_envelope: None,
+                didcomm_key_agreement: None,
             }
         })
         .collect();
+    for item in &mut items {
+        let cps = cps_by_gateway
+            .get(&item.gateway.id)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+        item.peer_envelope = peer_envelope_of(&item.gateway, cps).await;
+        item.didcomm_key_agreement = didcomm_key_agreement_of(&item.gateway, cps, &bootstrap_config).await;
+    }
 
     Ok(Json(items))
 }
@@ -344,6 +425,7 @@ pub async fn get_gateway<S: GatewayStore>(
     Extension(store): Extension<std::sync::Arc<S>>,
     Extension(listener_manager): Extension<Option<Arc<crate::gateways::ConnectionPointListenerManager>>>,
     Extension(cp_store): Extension<Option<Arc<crate::gateways::FileSystemConnectionPointStore>>>,
+    bootstrap_config: Option<Extension<Arc<crate::config::BootstrapConfig>>>,
     Path(id): Path<String>,
     context: Option<Extension<PatTenantContext>>,
     scope: Option<Extension<PatResourceScope>>,
@@ -362,6 +444,8 @@ pub async fn get_gateway<S: GatewayStore>(
     // Derive runtime health from the gateway's connection points (including the
     // hidden OOB/system ones), mirroring the list endpoint.
     let mut runtime_status = None;
+    let mut peer_envelope = None;
+    let mut didcomm_key_agreement = None;
     if gateway.gateway_type != GatewayType::SelfGateway {
         let cps = match cp_store.as_ref() {
             Some(store) => store
@@ -379,12 +463,16 @@ pub async fn get_gateway<S: GatewayStore>(
                 .any(|listener| listener.gateway_id == gateway.id);
             gateway.status = effective_remote_gateway_status(gateway.status.clone(), has_listener, &cps);
         }
+        peer_envelope = peer_envelope_of(&gateway, &cps).await;
+        didcomm_key_agreement = didcomm_key_agreement_of(&gateway, &cps, &bootstrap_config).await;
     }
 
     Ok(Json(GatewayListItem {
         gateway,
         runtime_status,
         peer_last_seen_at: None,
+        peer_envelope,
+        didcomm_key_agreement,
     }))
 }
 
@@ -574,6 +662,19 @@ pub async fn get_gateway_policy<S: GatewayStore>(
     }))
 }
 
+/// A referenced definition the Rego guard refuses (stored before the guard existed) cannot be
+/// assigned: the manager would drop it, and the gateway would deny every request.
+fn refuse_over_limit_definition(
+    definition: &crate::policies::policy_definitions::PolicyDefinition
+) -> Result<(), (StatusCode, String)> {
+    crate::policies::policy_definitions::check_rego_complexity(&definition.policy).map_err(|reason| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("Policy {} is refused: {}; shorten or simplify it first", definition.id, reason),
+        )
+    })
+}
+
 /// Update the OPA policy for a gateway
 pub async fn update_gateway_policy<S: GatewayStore>(
     Extension(store): Extension<std::sync::Arc<S>>,
@@ -626,6 +727,7 @@ pub async fn update_gateway_policy<S: GatewayStore>(
                 ) {
                     return Err((StatusCode::BAD_REQUEST, "Policy definition is not accessible".to_string()));
                 }
+                refuse_over_limit_definition(&definition)?;
                 policy_config.policy = String::new();
             }
             None => {
@@ -666,6 +768,7 @@ pub async fn update_gateway_policy<S: GatewayStore>(
                     ) {
                         return Err((StatusCode::BAD_REQUEST, "Policy definition is not accessible".to_string()));
                     }
+                    refuse_over_limit_definition(&definition)?;
                 }
                 policy_config.policy = String::new();
             }
@@ -826,6 +929,26 @@ mod tests {
     use crate::auth::types::{UserRole, UserStatus};
     use crate::gateways::types::GatewayCreationType;
     use tempfile::TempDir;
+
+    #[test]
+    fn a_definition_over_the_rego_limits_cannot_be_assigned_to_a_gateway() {
+        use crate::policies::policy_definitions::{MAX_REGO_BYTES, PolicyDefinition};
+
+        let definition = |rego: String| -> PolicyDefinition {
+            serde_json::from_value(serde_json::json!({
+                "id": "p1", "name": "p1", "description": "", "policy_type": "gateway",
+                "policy": rego, "enabled": true, "created_at": ""
+            }))
+            .unwrap()
+        };
+        let oversize = definition(format!("package gateway.policy\n# {}", "x".repeat(MAX_REGO_BYTES)));
+        let (status, message) = refuse_over_limit_definition(&oversize).unwrap_err();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(message.contains("p1") && message.contains("too large"), "{message}");
+        assert!(
+            refuse_over_limit_definition(&definition("package gateway.policy\ndefault allow := true".into())).is_ok()
+        );
+    }
 
     #[test]
     fn a_gateway_reports_the_latest_peer_contact_of_its_connection_points() {
@@ -1470,6 +1593,7 @@ mod tests {
                     Extension(store),
                     Extension(None),
                     Extension(None),
+                    None,
                     role.map(|role| Extension(GatewayRoleScope(role))),
                     None,
                     None,
@@ -2579,6 +2703,112 @@ mod tests {
         let mediator = check_acceptor_mediator("mediator-a", Some(global), Some("tenant-a"), &context, &None).unwrap();
 
         assert_eq!(mediator.tenant_id, None);
+    }
+
+    fn paired_connection_point(
+        id: &str,
+        cp_type: crate::gateways::connection_points::types::ConnectionPointType,
+        peer_key: &str,
+        peer_did: &str,
+    ) -> crate::gateways::connection_points::types::GatewayConnectionPoint {
+        let mut point = crate::gateways::connection_points::types::GatewayConnectionPoint::new(
+            "gw".to_string(),
+            "med".to_string(),
+            format!("did:web:{id}.envelope-tests.example"),
+            id.to_string(),
+            String::new(),
+            String::new(),
+            String::new(),
+            serde_json::json!({ peer_key: peer_did }),
+            None,
+            cp_type,
+            String::new(),
+        );
+        point.id = id.to_string();
+        point
+    }
+
+    #[tokio::test]
+    async fn a_remote_gateways_peer_envelope_is_the_latest_record_toward_its_connection_points() {
+        use crate::gateways::connection_points::types::ConnectionPointType::{OobAcceptor, OobResponder};
+        use crate::gateways::peer_envelope::PeerEnvelopeStore;
+
+        let storage = tempfile::tempdir().unwrap();
+        let store = PeerEnvelopeStore::new(storage.path().to_path_buf(), false)
+            .await
+            .unwrap();
+        let responder = paired_connection_point(
+            "cp-responder",
+            OobResponder,
+            "acceptor_secure_did",
+            "did:web:acceptor.envelope-tests.example",
+        );
+        let acceptor = paired_connection_point(
+            "cp-acceptor",
+            OobAcceptor,
+            "inviter_secure_did",
+            "did:web:inviter.envelope-tests.example",
+        );
+        let points = [responder.clone(), acceptor.clone()];
+        let mut remote = Gateway::new(
+            "peer".into(),
+            String::new(),
+            "did:web:gateway.envelope-tests.example".into(),
+            GatewayType::Remote,
+        );
+        let own = Gateway::new(
+            "self".into(),
+            String::new(),
+            "did:web:self.envelope-tests.example".into(),
+            GatewayType::SelfGateway,
+        );
+        let pause = || tokio::time::sleep(std::time::Duration::from_millis(10));
+        let latest = |gateway: &Gateway| peer_envelope_in(&store, gateway, &points).map(|record| record.peer_did);
+
+        assert_eq!(latest(&remote), None, "nothing recorded yet");
+
+        store
+            .observe("did:web:acceptor.envelope-tests.example", &responder.connection_point_did, true)
+            .await
+            .unwrap();
+        assert_eq!(latest(&remote).as_deref(), Some("did:web:acceptor.envelope-tests.example"));
+
+        pause().await;
+        store
+            .observe("did:web:inviter.envelope-tests.example", &acceptor.connection_point_did, true)
+            .await
+            .unwrap();
+        assert_eq!(latest(&remote).as_deref(), Some("did:web:inviter.envelope-tests.example"), "the most recent");
+
+        pause().await;
+        store
+            .observe("did:web:stranger.envelope-tests.example", &acceptor.connection_point_did, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            latest(&remote).as_deref(),
+            Some("did:web:inviter.envelope-tests.example"),
+            "a DID that is neither a recorded peer nor the gateway's is not read"
+        );
+
+        pause().await;
+        store
+            .observe("did:web:gateway.envelope-tests.example", &responder.connection_point_did, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            latest(&remote).as_deref(),
+            Some("did:web:gateway.envelope-tests.example"),
+            "the gateway's own DID counts"
+        );
+
+        remote.did = String::new();
+        assert_eq!(
+            latest(&remote).as_deref(),
+            Some("did:web:inviter.envelope-tests.example"),
+            "a gateway without a DID contributes none"
+        );
+        assert_eq!(latest(&own), None, "the self gateway has no peer");
     }
 }
 
@@ -4189,6 +4419,111 @@ pub async fn request_gateway_issuer<S: GatewayStore>(
     Ok(Json(GatewayIssuerResponse { gateway_id: id, issuer_did }))
 }
 
+/// Response body for moving a gateway's DIDComm identities to ML-KEM key agreement
+#[derive(Debug, Serialize)]
+pub struct GatewayMlKemResponse {
+    pub gateway_id: String,
+    pub connection_points: Vec<crate::gateways::connection_points::key_agreement_upgrade::ConnectionPointUpgrade>,
+    /// How long, in seconds, peers may keep encrypting to the earlier document from their DID
+    /// resolver cache.
+    pub peer_cache_seconds: i64,
+}
+
+/// Publishes ML-KEM-1024 and ML-KEM-768 key agreement keys in the `did:web` and `did:webvh`
+/// documents of a gateway's connection points. `422` when none of them can carry them. When every
+/// connection point tried failed, the status is `409` if all were busy and `500` otherwise, with
+/// the same body.
+pub async fn add_gateway_ml_kem_keys<S: GatewayStore>(
+    Extension(store): Extension<Arc<S>>,
+    Extension(cp_store): Extension<Option<Arc<crate::gateways::FileSystemConnectionPointStore>>>,
+    Extension(listener_manager): Extension<Option<Arc<ConnectionPointListenerManager>>>,
+    Extension(bootstrap_config): Extension<Arc<crate::config::BootstrapConfig>>,
+    #[cfg(feature = "didwebvh")] Extension(log_storage): Extension<
+        Option<std::sync::Arc<dyn crate::storage::DidLogStorage>>,
+    >,
+    Path(id): Path<String>,
+    role_scope: Option<Extension<GatewayRoleScope>>,
+    context: Option<Extension<PatTenantContext>>,
+    scope: Option<Extension<PatResourceScope>>,
+) -> Result<(StatusCode, Json<GatewayMlKemResponse>), (StatusCode, String)> {
+    #[cfg(not(feature = "didwebvh"))]
+    let log_storage: Option<std::sync::Arc<dyn crate::storage::DidLogStorage>> = None;
+
+    let gateway = store
+        .get(&id)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to get gateway: {}", e)))?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "Gateway not found".to_string()))?;
+    if gateway.role != scoped_role(&role_scope) || !gateway_allowed(&gateway, &context, &scope) {
+        return Err((StatusCode::NOT_FOUND, "Gateway not found".to_string()));
+    }
+    if !gateway_writable(&gateway, &context, &scope) {
+        return Err((StatusCode::FORBIDDEN, "Gateway is outside this token's permitted scope".to_string()));
+    }
+    if gateway.gateway_type == GatewayType::SelfGateway {
+        return Err((StatusCode::BAD_REQUEST, "ML-KEM keys apply to remote gateway connections only".to_string()));
+    }
+    if crate::server::mode::is_standby() {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "A Standby node does not change DID documents".to_string()));
+    }
+    let cp_store = cp_store
+        .as_ref()
+        .ok_or_else(|| (StatusCode::SERVICE_UNAVAILABLE, "Connection point store not available".to_string()))?;
+    let connection_points = cp_store
+        .list_by_gateway(&id)
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to list connection points: {}", e)))?;
+    if connection_points.is_empty() {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "This gateway has no connection points, so no DIDComm identity to update".to_string(),
+        ));
+    }
+    let storage_path = std::path::PathBuf::from(
+        &bootstrap_config
+            .storage_paths
+            .connection_points,
+    );
+
+    let results = tokio::spawn(async move {
+        let envelopes = crate::gateways::peer_envelope::global();
+        crate::gateways::connection_points::key_agreement_upgrade::upgrade_connection_points(
+            &connection_points,
+            &storage_path,
+            log_storage.as_ref(),
+            listener_manager.as_deref(),
+            envelopes.as_deref(),
+        )
+        .await
+    })
+    .await
+    .map_err(|e| {
+        tracing::error!("The ML-KEM update of gateway {id} stopped early: {e}");
+        (StatusCode::INTERNAL_SERVER_ERROR, "The ML-KEM update stopped before it finished".to_string())
+    })?
+    .ok_or_else(|| {
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "ML-KEM is not yet supported for did:peer and did:key connection points, which this connection uses. Connecting with a did:webvh domain is the way to get it today.".to_string(),
+        )
+    })?;
+
+    let status =
+        crate::gateways::connection_points::key_agreement_upgrade::failure_status(&results).unwrap_or(StatusCode::OK);
+    Ok((
+        status,
+        Json(GatewayMlKemResponse {
+            gateway_id: id,
+            connection_points: results,
+            peer_cache_seconds: crate::gateways::did_cache::peer_did_cache_secs(
+                bootstrap_config
+                    .did_cache
+                    .ttl_seconds,
+            ),
+        }),
+    ))
+}
+
 /// Load a remote gateway the caller may manage, for the issuer endpoints.
 async fn load_remote_gateway_for_issuers<S: GatewayStore>(
     store: &S,
@@ -4457,6 +4792,9 @@ async fn recover_ping_after_timeout(
             true, // auto_delete
         )
         .await;
+    let retry_response = gateway_listener
+        .screen_reply(&gateway.did, retry_response)
+        .await;
 
     let retry_elapsed = retry_start.elapsed();
     match retry_response {
@@ -4624,6 +4962,9 @@ pub async fn ping_gateway<S: GatewayStore>(
             Some(PING_RESPONSE_TIMEOUT),
             true, // auto_delete
         )
+        .await;
+    let response = gateway_listener
+        .screen_reply(&gateway.did, response)
         .await;
 
     let elapsed = start.elapsed();
@@ -4906,7 +5247,7 @@ async fn query_gateway(
             DiscoveryFailure::hard(StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to send {}", message_type))
         })?;
 
-    gateway_listener
+    let reply = gateway_listener
         .client
         .atm()
         .message_pickup()
@@ -4919,6 +5260,9 @@ async fn query_gateway(
             (!wait.is_zero()).then_some(wait),
             true, // auto_delete
         )
+        .await;
+    gateway_listener
+        .screen_reply(&gateway.did, reply)
         .await
         .map(|response| response.map(|(message, _metadata)| message))
         .map_err(|e| DiscoveryFailure::soft(StatusCode::BAD_GATEWAY, format!("Request failed: {e:?}")))

@@ -852,6 +852,13 @@ fn write_single_surface_config_inner(
     if let Some(max_secs) = surface_config.transit_token_max_lifetime_secs {
         set_transit_token_max_lifetime(base_dir, max_secs);
     }
+    if let Some(requests) = surface_config.didauth_requests_per_minute {
+        edit_gateway_json(base_dir, |gateway| {
+            gateway["didauth_throttle"] =
+                serde_json::json!({ "enabled": true, "per_ip": { "requests": requests, "window_secs": 60 } });
+            gateway["client_ip"] = serde_json::json!({ "trusted_proxies": ["127.0.0.0/8"] });
+        });
+    }
     if let Some(max_secs) = surface_config.sts_id_jag_max_lifetime_secs {
         edit_gateway_json(base_dir, |gateway| {
             gateway["sts"]["id_jag_max_lifetime_secs"] = serde_json::json!(max_secs);
@@ -919,6 +926,11 @@ fn write_single_surface_config_inner(
     if let Some(algorithm) = surface_config.signing_key_algorithm {
         edit_gateway_json(base_dir, |gateway| {
             gateway["did"]["signing_key_algorithm"] = serde_json::json!(algorithm);
+        });
+    }
+    if let Some(algorithm) = surface_config.key_agreement_algorithm {
+        edit_gateway_json(base_dir, |gateway| {
+            gateway["did"]["key_agreement_algorithm"] = serde_json::json!(algorithm);
         });
     }
     if !surface_config

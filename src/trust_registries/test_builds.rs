@@ -21,6 +21,8 @@ pub(crate) enum Outcome {
     Hold(Arc<Notify>),
     /// Create the client, notify the gate, then never finish.
     Stall(Arc<Notify>),
+    /// Wait until the gate is notified, then fail.
+    HoldThenFail(Arc<Notify>, String),
 }
 
 struct Installed {
@@ -116,6 +118,10 @@ pub(super) async fn run(
             gate.notified().await;
             Some(Ok(connect().await))
         }
+        Outcome::HoldThenFail(gate, reason) => {
+            gate.notified().await;
+            Some(Err(reason))
+        }
         Outcome::Stall(held) => {
             let _client = connect().await;
             held.notify_one();
@@ -145,6 +151,7 @@ pub(crate) fn script_replies(
         .map(|(msg_type, body)| crate::comm::didcomm::trust_registry::PollResult {
             msg_type: msg_type.to_string(),
             body,
+            from_mediator: false,
         })
         .collect();
     scripted().insert(

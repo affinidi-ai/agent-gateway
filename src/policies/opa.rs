@@ -130,6 +130,7 @@ impl OpaEngine {
         policy_name: &str,
         policy_content: &str,
     ) -> Result<(), String> {
+        super::policy_definitions::check_rego_complexity(policy_content)?;
         let mut engine = self
             .engine
             .write()
@@ -1041,5 +1042,14 @@ allow if {
                 .filter_mcp_tools(tools, &template)
                 .is_empty()
         );
+    }
+    #[test]
+    fn load_policy_refuses_a_policy_nested_too_deeply_to_parse() {
+        let engine = OpaEngine::new();
+        let rego = format!("package surface.policy\nallow if {}", "[".repeat(5000));
+        let err = engine
+            .load_policy("deep", &rego)
+            .unwrap_err();
+        assert!(err.contains("nested too deeply"), "{err}");
     }
 }

@@ -14,11 +14,28 @@ use bdd_support::mediator::{
 use bdd_support::tags::{
     PublicMediatorScenarios, include_known_bugs_from_env, public_mediator_scenarios_from_env,
     public_mediators_from_env, public_mediators_required_from_env, requires_managed_mediator,
-    requires_several_mediators, should_run_for_tags,
+    requires_several_mediators, should_run_for_tags, uses_in_process_mediator,
 };
 use cucumber::World;
+use cucumber::gherkin::{Feature, Rule, Scenario};
 
 use world::G2gWorld;
+
+/// The tags of a scenario: its feature's, its rule's and its own.
+fn scenario_tags<'a>(
+    feature: &'a Feature,
+    rule: Option<&'a Rule>,
+    scenario: &'a Scenario,
+) -> impl Iterator<Item = &'a String> {
+    feature
+        .tags
+        .iter()
+        .chain(
+            rule.into_iter()
+                .flat_map(|rule| rule.tags.iter()),
+        )
+        .chain(scenario.tags.iter())
+}
 
 #[tokio::main]
 async fn main() {
@@ -84,7 +101,8 @@ async fn main() {
     eprintln!("Running g2g_bdd with scenario parallelism: {parallelism}");
     if let Some(urls) = &remote_mediators {
         eprintln!(
-            "Mediator: {} deployed mediator(s) from the environment; @managed-mediator scenarios are left out",
+            "Mediator: {} deployed mediator(s) from the environment; @managed-mediator scenarios are left out and \
+             @in-process-mediator scenarios still run on a local mediator",
             urls.len()
         );
     }
@@ -98,17 +116,14 @@ async fn main() {
 
     G2gWorld::cucumber()
         .max_concurrent_scenarios(Some(parallelism))
+        .before(|feature, rule, scenario, world| {
+            world
+                .topology
+                .in_process_mediator = uses_in_process_mediator(scenario_tags(feature, rule, scenario));
+            Box::pin(async {})
+        })
         .filter_run_and_exit(feature_path, move |feature, rule, scenario| {
-            let tags = || {
-                feature
-                    .tags
-                    .iter()
-                    .chain(
-                        rule.iter()
-                            .flat_map(|rule| rule.tags.iter()),
-                    )
-                    .chain(scenario.tags.iter())
-            };
+            let tags = || scenario_tags(feature, rule, scenario);
             if skip_managed_mediator && requires_managed_mediator(tags()) {
                 return false;
             }

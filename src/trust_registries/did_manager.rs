@@ -63,6 +63,8 @@ pub async fn generate_trust_registry_identity(
     let mut e_key =
         Secret::generate_x25519(None, None).map_err(|e| anyhow::anyhow!("Failed to generate X25519 key: {:?}", e))?;
 
+    // did:peer stays classical; did:web may add ML-KEM key-agreement keys.
+    let mut ml_kem_secrets = Vec::new();
     let (did, did_document) = match did_method {
         DidMethod::Web => {
             // Construct did:web DID (domain colons must be percent-encoded)
@@ -77,7 +79,13 @@ pub async fn generate_trust_registry_identity(
             e_key.id = format!("{}#key-2", did);
 
             // Build DID document
-            let did_document = build_did_web_document(&did, &[v_key.clone(), e_key.clone()], mediator_did)?;
+            let mut did_document = build_did_web_document(&did, &[v_key.clone(), e_key.clone()], mediator_did)?;
+            ml_kem_secrets = crate::identity::key_agreement::add_ml_kem_keys(
+                &mut did_document,
+                &did,
+                3,
+                crate::identity::key_agreement::configured(),
+            )?;
             (did, did_document)
         }
         #[cfg(feature = "didwebvh")]
@@ -120,7 +128,7 @@ pub async fn generate_trust_registry_identity(
 
             // --- 3. Build DID document JSON with {SCID} placeholder ---
             let ed25519_pub_jwk = strip_jwk_private_key(&key_pair.public_key);
-            let did_document_json = serde_json::json!({
+            let mut did_document_json = serde_json::json!({
                 "id": placeholder_did,
                 "@context": ["https://www.w3.org/ns/did/v1"],
                 "verificationMethod": [
@@ -150,6 +158,12 @@ pub async fn generate_trust_registry_identity(
                     }]
                 }]
             });
+            ml_kem_secrets = crate::identity::key_agreement::add_ml_kem_keys(
+                &mut did_document_json,
+                &placeholder_did,
+                3,
+                crate::identity::key_agreement::configured(),
+            )?;
 
             // --- 4. Create DID:webvh via shared helper ---
             let base_url = crate::identity::didwebvh::base_url_for_domain(domain);
@@ -162,6 +176,7 @@ pub async fn generate_trust_registry_identity(
 
             // --- 5. Update e_key id to final DID ---
             e_key.id = format!("{}#key-2", final_did);
+            crate::identity::key_agreement::repoint(&mut ml_kem_secrets, &final_did);
 
             // --- 6. Persist birth log ---
             log_storage
@@ -219,7 +234,8 @@ pub async fn generate_trust_registry_identity(
             let mut ed25519_secret = Secret::generate_ed25519(Some(&key_id_1), Some(&ed25519_seed));
             ed25519_secret.id = key_id_1;
 
-            let secrets = vec![ed25519_secret, e_key];
+            let mut secrets = vec![ed25519_secret, e_key];
+            secrets.append(&mut ml_kem_secrets);
             let didcomm_doc = build_did_web_document(&final_did, &secrets, mediator_did)?;
 
             // Persist on disk (parity with did:web/did:peer); never the operator-facing secrets store.
@@ -276,7 +292,8 @@ pub async fn generate_trust_registry_identity(
         }
     };
 
-    let secrets = vec![v_key, e_key];
+    let mut secrets = vec![v_key, e_key];
+    secrets.append(&mut ml_kem_secrets);
 
     // Save secrets to disk
     for (i, secret) in secrets.iter().enumerate() {
@@ -334,7 +351,10 @@ pub(crate) fn build_did_web_document(
 ) -> Result<serde_json::Value> {
     let mut public_jwks = Vec::new();
 
-    for secret in secrets.iter() {
+    for secret in secrets
+        .iter()
+        .filter(|s| !crate::identity::key_agreement::is_ml_kem(s))
+    {
         if let affinidi_tdk_common::secrets_resolver::secrets::SecretMaterial::JWK(jwk) = &secret.secret_material {
             let mut jwk_value =
                 serde_json::to_value(jwk).map_err(|e| anyhow::anyhow!("Failed to serialize JWK: {}", e))?;
@@ -348,7 +368,7 @@ pub(crate) fn build_did_web_document(
         }
     }
 
-    let did_document = json!({
+    let mut did_document = json!({
         "@context": [
             "https://www.w3.org/ns/did/v1",
             "https://w3id.org/security/suites/jws-2020/v1"
@@ -391,6 +411,8 @@ pub(crate) fn build_did_web_document(
             }
         ]
     });
+
+    crate::identity::key_agreement::publish_ml_kem_keys(&mut did_document, did, secrets)?;
 
     Ok(did_document)
 }
@@ -1361,5 +1383,74 @@ mod tests {
     #[tokio::test]
     async fn migrate_didcomm_secret_to_disk_keeps_a_later_key_it_cannot_read() {
         assert_migration_keeps_encrypted_only_key("key_1.json").await;
+    }
+
+    #[tokio::test]
+    async fn an_ml_kem_trust_registry_document_publishes_its_ml_kem_keys_and_its_secrets_reload() {
+        use crate::identity::key_agreement::{KeyAgreementAlgorithm, PQ_HYBRID_PROFILE, add_ml_kem_keys, is_ml_kem};
+
+        let did = "did:web:example.com:trust-registries:tr-ml-kem";
+        let storage = TempDir::new().unwrap();
+        let v_key = Secret::generate_ed25519(Some(&format!("{did}#key-1")), None);
+        let e_key = Secret::generate_x25519(Some(&format!("{did}#key-2")), None).unwrap();
+        let mut document =
+            build_did_web_document(did, &[v_key.clone(), e_key.clone()], "did:web:mediator.example.com").unwrap();
+        let ml_kem = add_ml_kem_keys(&mut document, did, 3, KeyAgreementAlgorithm::Mlkem1024).unwrap();
+        let mut secrets = vec![v_key, e_key];
+        secrets.extend(ml_kem);
+
+        assert_eq!(
+            document["keyAgreement"],
+            json!([format!("{did}#key-2"), format!("{did}#key-3"), format!("{did}#key-4")])
+        );
+        assert_eq!(document["service"][0]["serviceEndpoint"][0]["accept"][0], PQ_HYBRID_PROFILE);
+        let rebuilt = build_did_web_document(did, &secrets, "did:web:mediator.example.com").unwrap();
+        assert_eq!(
+            rebuilt["keyAgreement"], document["keyAgreement"],
+            "a document rebuilt from the secrets lists the same keys"
+        );
+        assert_eq!(rebuilt["service"], document["service"]);
+
+        let keys = storage
+            .path()
+            .join("tr-ml-kem");
+        tokio::fs::create_dir_all(&keys)
+            .await
+            .unwrap();
+        for (i, secret) in secrets.iter().enumerate() {
+            crate::encryption::secret_file::write_secret_file(
+                &keys.join(format!("key_{i}.json")),
+                &serde_json::to_string_pretty(secret).unwrap(),
+            )
+            .await
+            .unwrap();
+        }
+        let loaded = load_trust_registry_secrets("tr-ml-kem", storage.path())
+            .await
+            .unwrap();
+        assert_eq!(loaded.len(), 4);
+        assert_eq!(
+            loaded
+                .iter()
+                .filter(|secret| is_ml_kem(secret))
+                .count(),
+            2
+        );
+        for (stored, reloaded) in secrets.iter().zip(&loaded) {
+            assert_eq!(stored.id, reloaded.id);
+            assert_eq!(stored.get_public_bytes(), reloaded.get_public_bytes());
+        }
+    }
+
+    #[test]
+    fn a_classical_trust_registry_document_publishes_no_ml_kem_keys() {
+        let did = "did:web:example.com:trust-registries:tr-classical";
+        let v_key = Secret::generate_ed25519(Some(&format!("{did}#key-1")), None);
+        let e_key = Secret::generate_x25519(Some(&format!("{did}#key-2")), None).unwrap();
+
+        let document = build_did_web_document(did, &[v_key, e_key], "did:web:mediator.example.com").unwrap();
+
+        assert_eq!(document["keyAgreement"], json!([format!("{did}#key-2")]));
+        assert_eq!(document["service"][0]["serviceEndpoint"][0]["accept"], json!(["didcomm/v2"]));
     }
 }

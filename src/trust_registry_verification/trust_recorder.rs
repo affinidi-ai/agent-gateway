@@ -14,9 +14,13 @@
 //! discovery + response.
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
 
 use async_trait::async_trait;
+use dashmap::DashMap;
+use sha2::{Digest, Sha256};
+use tokio::time::Instant;
 use tracing::{debug, info, warn};
 
 use super::authority_source::MissingAuthorities;
@@ -32,7 +36,7 @@ use crate::trust_registries::reference_fields::{
     ReferenceFieldPublisher, ReferenceFieldValue, authority_value_for_did, issuer_entity_value_for_did,
 };
 use crate::trust_registries::store::TrustRegistryStore;
-use crate::trust_registries::types::TrAdminRecordRequest;
+use crate::trust_registries::types::{TrAdminRecordRequest, TrqpQueryRequest};
 
 /// Template token operators can put in a `TrustRecorderEntry.authority_did`
 /// slot to have the recorder resolve the surface's Issuer DID at write
@@ -51,6 +55,7 @@ pub const SURFACE_ISSUER_DID_TEMPLATE: &str = "{{ surface.issuer_did }}";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecordOutcome {
     Created,
+    Updated,
     AlreadyExisted,
     Failed { reason: RecorderReason, detail: String },
 }
@@ -59,7 +64,7 @@ pub enum RecordOutcome {
 /// does not depend on which protocol the registry speaks.
 #[async_trait]
 pub trait RecordWriter: Send + Sync {
-    /// Write `record` to the stored registry `trust_registry_id`, over that
+    /// Make the stored registry `trust_registry_id` hold `record`, over that
     /// registry's own connection.
     async fn write_record(
         &self,
@@ -75,13 +80,128 @@ impl RecordWriter for TrustRegistryListenerManager {
         trust_registry_id: &str,
         record: &TrAdminRecordRequest,
     ) -> RecordOutcome {
-        match self
-            .create_record(RegistryAddress::Stored(trust_registry_id), record)
-            .await
-        {
-            Ok(_) => RecordOutcome::Created,
-            Err(e) => classify_write_error(&e),
+        let registry = RegistryAddress::Stored(trust_registry_id);
+        let written = match held(self, registry, record).await {
+            Ok(Held::Same) => return RecordOutcome::AlreadyExisted,
+            Ok(Held::Different) => self
+                .update_record(registry, record)
+                .await
+                .map(|_| RecordOutcome::Updated),
+            Ok(Held::Nothing) => self
+                .create_record(registry, record)
+                .await
+                .map(|_| RecordOutcome::Created),
+            Err(e) => Err(e),
+        };
+        written.unwrap_or_else(|e| classify_write_error(&e))
+    }
+}
+
+/// What a trust registry holds under a record's key.
+#[derive(Debug, PartialEq, Eq)]
+enum Held {
+    Same,
+    Different,
+    Nothing,
+}
+
+/// Reads what the registry holds under `record`'s key with a TRQP query.
+async fn held(
+    manager: &TrustRegistryListenerManager,
+    registry: RegistryAddress<'_>,
+    record: &TrAdminRecordRequest,
+) -> Result<Held, TrustRegistryError> {
+    let query = TrqpQueryRequest {
+        authority_id: record.authority_id.clone(),
+        entity_id: record.entity_id.clone(),
+        action: record.action.clone(),
+        resource: record.resource.clone(),
+    };
+    let answer = if record.record_type == "recognition" {
+        manager
+            .query_recognition(registry, &query)
+            .await?
+            .map(|answer| (answer.recognized, answer.record_type, answer.context))
+    } else {
+        manager
+            .query_authorization(registry, &query)
+            .await?
+            .map(|answer| (answer.authorized, answer.record_type, answer.context))
+    };
+    Ok(answer.map_or(Held::Nothing, |(holds, record_type, context)| {
+        compare(record, holds, record_type.as_deref(), context.as_ref())
+    }))
+}
+
+/// Compares a TRQP answer with `record`. The registry echoes the record type of
+/// a record it holds and none for a missing one; a type or context it does not
+/// echo is not compared, and an empty context is no context.
+fn compare(
+    record: &TrAdminRecordRequest,
+    holds: bool,
+    record_type: Option<&str>,
+    context: Option<&serde_json::Value>,
+) -> Held {
+    if !holds && record_type.is_none() {
+        return Held::Nothing;
+    }
+    let same_type = record_type.is_none_or(|t| t == record.record_type);
+    let same_context = context.is_none_or(|c| non_empty(Some(c)) == non_empty(record.context.as_ref()));
+    if holds && same_type && same_context {
+        Held::Same
+    } else {
+        Held::Different
+    }
+}
+
+fn non_empty(context: Option<&serde_json::Value>) -> Option<&serde_json::Value> {
+    context.filter(|c| {
+        c.as_object()
+            .is_none_or(|m| !m.is_empty())
+    })
+}
+
+/// How long a record a registry was seen to hold is neither read nor written again.
+const RECORD_KNOWN_FOR: Duration = Duration::from_secs(5 * 60);
+/// Size past which expired records are dropped before another is remembered.
+const KNOWN_RECORDS_PRUNE_AT: usize = 10_000;
+
+static KNOWN_RECORDS: LazyLock<KnownRecords> = LazyLock::new(KnownRecords::default);
+
+/// The records each trust registry was seen to hold, by the SHA-256 of the
+/// registry id and every field of the record, with when that knowledge expires.
+#[derive(Default)]
+struct KnownRecords(DashMap<[u8; 32], Instant>);
+
+impl KnownRecords {
+    /// `Debug` quotes and escapes every string, so no two field lists hash alike.
+    fn key(
+        trust_registry_id: &str,
+        record: &TrAdminRecordRequest,
+    ) -> [u8; 32] {
+        Sha256::digest(format!("{trust_registry_id:?}{record:?}")).into()
+    }
+
+    fn is_fresh(
+        &self,
+        key: &[u8; 32],
+    ) -> bool {
+        self.0
+            .get(key)
+            .is_some_and(|expires| *expires > Instant::now())
+    }
+
+    fn remember(
+        &self,
+        key: [u8; 32],
+    ) {
+        let now = Instant::now();
+        if self.0.len() >= KNOWN_RECORDS_PRUNE_AT {
+            self.0
+                .retain(|_, expires| *expires > now);
         }
+        self.0
+            .insert(key, now + RECORD_KNOWN_FOR);
     }
 }
 
@@ -97,7 +217,7 @@ fn classify_write_error(error: &TrustRegistryError) -> RecordOutcome {
     }
     let reason = match error {
         TrustRegistryError::Timeout(_) => RecorderReason::NoResponse,
-        TrustRegistryError::ProblemReport(..) => RecorderReason::Rejected,
+        TrustRegistryError::ProblemReport(..) | TrustRegistryError::MediatorRefusal(..) => RecorderReason::Rejected,
         _ => RecorderReason::Error,
     };
     RecordOutcome::Failed {
@@ -162,11 +282,12 @@ async fn resolve_entries<'a>(
     resolutions
 }
 
-/// Writes every record of every ready entry, sequentially, and returns one
-/// status per entry in configuration order. Skipped entries pass through;
-/// entries that declare no records are left out.
+/// Writes every record of every ready entry that `known` does not hold,
+/// sequentially, and returns one status per entry in configuration order.
+/// Skipped entries pass through; entries that declare no records are left out.
 async fn write_entries<W: RecordWriter + ?Sized>(
     writer: &W,
+    known: &KnownRecords,
     resolutions: &[Resolution<'_>],
     agent_did: &str,
     context: Option<&serde_json::Value>,
@@ -187,11 +308,19 @@ async fn write_entries<W: RecordWriter + ?Sized>(
         let (mut created, mut already_existed, mut failed) = (0, 0, 0);
         let mut first_failure = None;
         for record in &records {
-            match writer
+            let key = KnownRecords::key(&ready.entry.trust_registry_id, record);
+            if known.is_fresh(&key) {
+                already_existed += 1;
+                continue;
+            }
+            let outcome = writer
                 .write_record(&ready.entry.trust_registry_id, record)
-                .await
-            {
-                RecordOutcome::Created => {
+                .await;
+            if !matches!(outcome, RecordOutcome::Failed { .. }) {
+                known.remember(key);
+            }
+            match outcome {
+                RecordOutcome::Created | RecordOutcome::Updated => {
                     created += 1;
                     info!(
                         trust_registry_did = %ready.tr_did,
@@ -199,7 +328,8 @@ async fn write_entries<W: RecordWriter + ?Sized>(
                         entity = %record.entity_id,
                         action = %record.action,
                         resource = %record.resource,
-                        "Trust Recorder: record created"
+                        updated = matches!(outcome, RecordOutcome::Updated),
+                        "Trust Recorder: record written"
                     );
                 }
                 RecordOutcome::AlreadyExisted => {
@@ -271,7 +401,7 @@ pub async fn apply_trust_recorder(
     let resolutions =
         resolve_entries(cfg, resolved_issuer_did, tenant_id, tr_store.as_ref(), authorities.as_deref()).await;
     let context = display_name.map(record_context);
-    let statuses = write_entries(tr_manager.as_ref(), &resolutions, agent_did, context.as_ref()).await;
+    let statuses = write_entries(tr_manager.as_ref(), &KNOWN_RECORDS, &resolutions, agent_did, context.as_ref()).await;
 
     let targets: Vec<(&TrustRecorderEntry, String, String)> = resolutions
         .iter()
@@ -1036,7 +1166,8 @@ mod tests {
         let entry = entry_writing("tr-1", &["a", "b"]);
         let writer = ScriptedWriter::new(vec![RecordOutcome::Created, RecordOutcome::Created]);
 
-        let statuses = write_entries(&writer, &[ready(&entry)], "did:example:agent", None).await;
+        let statuses =
+            write_entries(&writer, &KnownRecords::default(), &[ready(&entry)], "did:example:agent", None).await;
 
         assert_eq!(statuses, vec![EntryStatus::from_counts("tr-1", 2, 0, 0, None)]);
         assert_eq!(
@@ -1050,7 +1181,8 @@ mod tests {
         let entry = entry_writing("tr-1", &["a"]);
         let writer = ScriptedWriter::new(vec![RecordOutcome::AlreadyExisted]);
 
-        let statuses = write_entries(&writer, &[ready(&entry)], "did:example:agent", None).await;
+        let statuses =
+            write_entries(&writer, &KnownRecords::default(), &[ready(&entry)], "did:example:agent", None).await;
 
         assert_eq!(statuses, vec![EntryStatus::from_counts("tr-1", 0, 1, 0, None)]);
         assert_eq!(statuses[0].state, RecorderState::Recorded);
@@ -1065,7 +1197,8 @@ mod tests {
             RecordOutcome::AlreadyExisted,
         ]);
 
-        let statuses = write_entries(&writer, &[ready(&entry)], "did:example:agent", None).await;
+        let statuses =
+            write_entries(&writer, &KnownRecords::default(), &[ready(&entry)], "did:example:agent", None).await;
 
         assert_eq!(statuses.len(), 1);
         assert_eq!(statuses[0].state, RecorderState::Partial);
@@ -1082,7 +1215,8 @@ mod tests {
             failure(RecorderReason::NoResponse, "Timeout"),
         ]);
 
-        let statuses = write_entries(&writer, &[ready(&entry)], "did:example:agent", None).await;
+        let statuses =
+            write_entries(&writer, &KnownRecords::default(), &[ready(&entry)], "did:example:agent", None).await;
 
         assert_eq!(statuses[0].state, RecorderState::Failed);
         assert_eq!(statuses[0].reason, Some(RecorderReason::Rejected));
@@ -1094,7 +1228,8 @@ mod tests {
         let entry = entry_writing("tr-1", &["a"]);
         let writer = ScriptedWriter::new(vec![failure(RecorderReason::Error, "internal host db.corp:5432 refused")]);
 
-        let statuses = write_entries(&writer, &[ready(&entry)], "did:example:agent", None).await;
+        let statuses =
+            write_entries(&writer, &KnownRecords::default(), &[ready(&entry)], "did:example:agent", None).await;
 
         let json = serde_json::to_string(&statuses).unwrap();
         assert!(!json.contains("db.corp"), "status leaked registry error text: {json}");
@@ -1112,7 +1247,7 @@ mod tests {
         ];
         let writer = ScriptedWriter::new(vec![]);
 
-        let statuses = write_entries(&writer, &resolutions, "did:example:agent", None).await;
+        let statuses = write_entries(&writer, &KnownRecords::default(), &resolutions, "did:example:agent", None).await;
 
         let order: Vec<(&str, RecorderState)> = statuses
             .iter()
@@ -1370,7 +1505,8 @@ mod tests {
             let status_store = &status_store;
             async move {
                 let writer = ScriptedWriter::new(vec![outcome]);
-                let statuses = write_entries(&writer, &[ready(entry)], "did:example:agent", None).await;
+                let statuses =
+                    write_entries(&writer, &KnownRecords::default(), &[ready(entry)], "did:example:agent", None).await;
                 status_store
                     .record("surface-1", "did:example:agent", statuses, at, at)
                     .await
@@ -1389,5 +1525,99 @@ mod tests {
             .unwrap();
         assert_eq!(status.state, RecorderState::Failed);
         assert_eq!(status.reason, Some(RecorderReason::NoResponse));
+    }
+
+    #[tokio::test]
+    async fn repeated_replies_do_not_write_a_record_the_registry_was_seen_to_hold() {
+        let entry = entry_writing("tr-1", &["ownedAgent"]);
+        let writer = ScriptedWriter::new(vec![]);
+        let known = KnownRecords::default();
+
+        write_entries(&writer, &known, &[ready(&entry)], "did:example:agent", None).await;
+        for _ in 0..10 {
+            let statuses = write_entries(&writer, &known, &[ready(&entry)], "did:example:agent", None).await;
+            assert_eq!(statuses, vec![EntryStatus::from_counts("tr-1", 0, 1, 0, None)]);
+        }
+
+        assert_eq!(writer.calls().len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_known_record_is_written_again_after_five_minutes() {
+        let entry = entry_writing("tr-1", &["ownedAgent"]);
+        let writer = ScriptedWriter::new(vec![]);
+        let known = KnownRecords::default();
+
+        write_entries(&writer, &known, &[ready(&entry)], "did:example:agent", None).await;
+        tokio::time::advance(RECORD_KNOWN_FOR - Duration::from_secs(1)).await;
+        write_entries(&writer, &known, &[ready(&entry)], "did:example:agent", None).await;
+        assert_eq!(writer.calls().len(), 1);
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        write_entries(&writer, &known, &[ready(&entry)], "did:example:agent", None).await;
+        assert_eq!(writer.calls().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_failed_write_is_tried_again_on_the_next_reply() {
+        let entry = entry_writing("tr-1", &["ownedAgent"]);
+        let writer = ScriptedWriter::new(vec![failure(RecorderReason::NoResponse, "Timeout")]);
+        let known = KnownRecords::default();
+
+        write_entries(&writer, &known, &[ready(&entry)], "did:example:agent", None).await;
+        write_entries(&writer, &known, &[ready(&entry)], "did:example:agent", None).await;
+        write_entries(&writer, &known, &[ready(&entry)], "did:example:agent", None).await;
+
+        assert_eq!(writer.calls().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_record_is_known_only_with_every_field_and_registry_alike() {
+        let entry = entry_writing("tr-1", &["ownedAgent"]);
+        let other_registry = entry_writing("tr-2", &["ownedAgent"]);
+        let writer = ScriptedWriter::new(vec![]);
+        let known = KnownRecords::default();
+        let context = serde_json::json!({ "displayName": "OXYGEN" });
+
+        write_entries(&writer, &known, &[ready(&entry)], "did:example:agent", None).await;
+        write_entries(&writer, &known, &[ready(&entry)], "did:example:agent", Some(&context)).await;
+        write_entries(&writer, &known, &[ready(&entry)], "did:example:other", None).await;
+        write_entries(&writer, &known, &[ready(&other_registry)], "did:example:agent", None).await;
+
+        assert_eq!(writer.calls().len(), 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_full_memory_drops_expired_records_before_remembering_another() {
+        let known = KnownRecords::default();
+        for n in 0..KNOWN_RECORDS_PRUNE_AT {
+            known.remember(Sha256::digest(n.to_be_bytes()).into());
+        }
+        tokio::time::advance(RECORD_KNOWN_FOR).await;
+
+        known.remember([0; 32]);
+
+        assert_eq!(known.0.len(), 1);
+        assert!(known.is_fresh(&[0; 32]));
+    }
+
+    #[test]
+    fn a_trqp_answer_tells_a_held_record_a_different_one_and_none_apart() {
+        let mut record =
+            build_records(&entry_writing("tr-1", &["ownedAgent"]), "did:example:agent", "did:example:authority", None)
+                .remove(0);
+        let gold = serde_json::json!({ "tier": "gold" });
+        let empty = serde_json::json!({});
+
+        assert_eq!(compare(&record, false, None, None), Held::Nothing);
+        assert_eq!(compare(&record, true, Some("recognition"), Some(&empty)), Held::Same);
+        assert_eq!(compare(&record, true, None, None), Held::Same, "what the registry does not echo is not compared");
+        assert_eq!(compare(&record, false, Some("recognition"), Some(&empty)), Held::Different);
+        assert_eq!(compare(&record, true, Some("authorization"), Some(&empty)), Held::Different);
+        assert_eq!(compare(&record, true, Some("recognition"), Some(&gold)), Held::Different);
+
+        record.context = Some(gold.clone());
+        assert_eq!(compare(&record, true, Some("recognition"), Some(&gold)), Held::Same);
+        assert_eq!(compare(&record, true, Some("recognition"), Some(&empty)), Held::Different);
     }
 }

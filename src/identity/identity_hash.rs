@@ -1,11 +1,10 @@
 //! Shared identity hash computation utilities
 //!
 //! This module provides canonical hash computation for agent identities.
-//! The same hash algorithm is used by:
-//! - `IdentitySelector` for A2A/outbound channel identity extraction
-//! - `onboard` handler for agent self-registration
-//!
-//! This ensures consistent identity hashing across both flows.
+//! Every identity hashed here gets the same hash from the same fields, whichever path produced
+//! it, so those fields name one identity across all of them. `POST /v1/identity/issue` hashes
+//! its fields with `filesystem::calculate_identity_hash` instead, and a transit token identity's
+//! hash also covers its surface's tenant.
 
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -59,6 +58,33 @@ pub fn compute_canonical_identity_hash(fields: &HashMap<String, serde_json::Valu
     let hash = hasher.finalize();
 
     format!("{:x}", hash)
+}
+
+/// The identity hash of a caller who supplied its own identity fields to a surface
+/// owned by `tenant_id`.
+///
+/// A payload identity is only a claim, so it must never resolve to a record that
+/// another tenant, or the appliance, owns: the tenant is part of the hash, so the
+/// same fields sent to two tenants' surfaces are two identities.
+pub fn scope_caller_hash_to_tenant(
+    payload_hash: &str,
+    tenant_id: &str,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"tenant-caller|");
+    hasher.update(tenant_id.as_bytes());
+    hasher.update(b"|");
+    hasher.update(payload_hash.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
+/// The identity hash of the same fields on an appliance surface, for a payload hash a tenant's
+/// surface already holds a record under: the two are different identities.
+pub fn scope_caller_hash_to_appliance(payload_hash: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"appliance-caller|");
+    hasher.update(payload_hash.as_bytes());
+    format!("{:x}", hasher.finalize())
 }
 
 /// Convert a JSON value to its string representation for hashing.
@@ -143,5 +169,17 @@ mod tests {
         assert_eq!(value_to_string(&json!(false)), "false");
         assert_eq!(value_to_string(&json!(PI)), "3.1415927");
         assert_eq!(value_to_string(&json!(3.12)), "3.12");
+    }
+    #[test]
+    fn a_caller_hash_differs_per_tenant_and_from_the_payload_hash() {
+        let payload = "abc";
+        let on_a = scope_caller_hash_to_tenant(payload, "tenant-a");
+        assert_eq!(on_a, scope_caller_hash_to_tenant(payload, "tenant-a"));
+        assert_ne!(on_a, scope_caller_hash_to_tenant(payload, "tenant-b"));
+        assert_ne!(on_a, payload);
+        assert_eq!(on_a.len(), 64);
+        let appliance = scope_caller_hash_to_appliance(payload);
+        assert_ne!(appliance, on_a);
+        assert_ne!(appliance, payload);
     }
 }

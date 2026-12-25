@@ -668,7 +668,7 @@ mod restart_support {
             .build()
             .expect("tokio runtime");
         rt.block_on(async {
-            let mut harness = MultiGatewayHarness::spawn(vec![GatewayPlan::new()], vec![None])
+            let mut harness = MultiGatewayHarness::spawn(vec![GatewayPlan::new()], vec![None], None)
                 .await
                 .expect("spawn one gateway");
             let before = harness

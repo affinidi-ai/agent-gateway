@@ -42,6 +42,8 @@ pub async fn generate_connection_point_identity_webvh(
     use crate::identity::didwebvh::create::{create_webvh_did, extract_public_jwk, strip_jwk_private_key};
     use affinidi_tdk_common::secrets_resolver::secrets::SecretMaterial;
 
+    // Read before the first await: a test override is per thread.
+    let signing_algorithm = crate::identity::didcomm_signing::configured();
     let cp_keys_path = storage_path.join(connection_point_id);
     tokio::fs::create_dir_all(&cp_keys_path).await?;
 
@@ -73,7 +75,7 @@ pub async fn generate_connection_point_identity_webvh(
     let p256_pub_jwk = extract_public_jwk(&p256_secret)?;
 
     // --- 4. Build DID document JSON with {SCID} placeholder ---
-    let did_document_json = serde_json::json!({
+    let mut did_document_json = serde_json::json!({
         "id": placeholder_did,
         "@context": ["https://www.w3.org/ns/did/v1"],
         "verificationMethod": [
@@ -112,6 +114,17 @@ pub async fn generate_connection_point_identity_webvh(
             }]
         }]
     });
+    let ml_dsa_87_secret = crate::identity::didcomm_signing::add_ml_dsa_87_key(
+        &mut did_document_json,
+        &placeholder_did,
+        signing_algorithm,
+    )?;
+    let mut ml_kem_secrets = crate::identity::key_agreement::add_ml_kem_keys(
+        &mut did_document_json,
+        &placeholder_did,
+        4,
+        crate::identity::key_agreement::configured(),
+    )?;
 
     // --- 5. Create DID:webvh via shared helper ---
     let base_url = crate::identity::didwebvh::base_url_for_domain(domain);
@@ -137,7 +150,13 @@ pub async fn generate_connection_point_identity_webvh(
     ed25519_secret.id = format!("{}#key-1", final_did);
     x25519_secret.id = format!("{}#key-2", final_did);
     p256_secret.id = format!("{}#key-3", final_did);
-    let secrets = vec![ed25519_secret, x25519_secret, p256_secret];
+    crate::identity::key_agreement::repoint(&mut ml_kem_secrets, &final_did);
+    let mut secrets = vec![ed25519_secret, x25519_secret, p256_secret];
+    secrets.append(&mut ml_kem_secrets);
+    if let Some(mut secret) = ml_dsa_87_secret {
+        secret.id = format!("{final_did}#{}", crate::identity::didcomm_signing::ML_DSA_87_FRAGMENT);
+        secrets.push(secret);
+    }
 
     for (i, secret) in secrets.iter().enumerate() {
         let secret_json = serde_json::to_string_pretty(secret)?;
@@ -245,6 +264,25 @@ pub async fn generate_connection_point_identity_web(
     storage_path: &std::path::Path,
     mediator_url: &str,
 ) -> Result<(String, Vec<Secret>, serde_json::Value)> {
+    generate_connection_point_identity_web_with(
+        connection_point_id,
+        domain,
+        storage_path,
+        mediator_url,
+        crate::identity::key_agreement::configured(),
+    )
+    .await
+}
+
+async fn generate_connection_point_identity_web_with(
+    connection_point_id: &str,
+    domain: &str,
+    storage_path: &std::path::Path,
+    mediator_url: &str,
+    key_agreement: crate::identity::key_agreement::KeyAgreementAlgorithm,
+) -> Result<(String, Vec<Secret>, serde_json::Value)> {
+    // Read before the first await: a test override is per thread.
+    let signing_algorithm = crate::identity::didcomm_signing::configured();
     let cp_keys_path = storage_path.join(connection_point_id);
     tokio::fs::create_dir_all(&cp_keys_path).await?;
 
@@ -263,9 +301,15 @@ pub async fn generate_connection_point_identity_web(
     e_key.id = format!("{}#key-2", did);
 
     // Build DID document
-    let did_document = build_did_web_document(&did, &[v_key.clone(), e_key.clone()], mediator_url)?;
+    let mut did_document = build_did_web_document(&did, &[v_key.clone(), e_key.clone()], mediator_url)?;
+    let ml_dsa_87_secret =
+        crate::identity::didcomm_signing::add_ml_dsa_87_key(&mut did_document, &did, signing_algorithm)?;
+    let mut ml_kem_secrets =
+        crate::identity::key_agreement::add_ml_kem_keys(&mut did_document, &did, 3, key_agreement)?;
 
-    let secrets = vec![v_key, e_key];
+    let mut secrets = vec![v_key, e_key];
+    secrets.append(&mut ml_kem_secrets);
+    secrets.extend(ml_dsa_87_secret);
 
     // Save secrets to disk
     for (i, secret) in secrets.iter().enumerate() {
@@ -1530,9 +1574,17 @@ async fn create_oob_invitation(
     info!("  Profile DID: {}", from_did);
 
     // Create ATM Profile with mediator
-    let profile = affinidi_messaging_sdk::profiles::ATMProfile::from_tdk_profile(&atm, &tdk_profile)
-        .await
-        .map_err(|e| format!("Failed to create ATM profile: {:?}", e))?;
+    let profile = match affinidi_messaging_sdk::profiles::ATMProfile::from_tdk_profile(&atm, &tdk_profile).await {
+        Ok(profile) => profile,
+        Err(e) => {
+            atm.graceful_shutdown().await;
+            return Err(format!("Failed to create ATM profile: {:?}", e));
+        }
+    };
+    if let Err(e) = crate::comm::didcomm::client::sign_login(&atm, &profile, from_did, tdk_profile.secrets()) {
+        atm.graceful_shutdown().await;
+        return Err(e);
+    }
 
     info!("ATM Profile created for DID: {}", from_did);
     // Add profile to ATM (this returns Arc<ATMProfile> and registers it properly)
@@ -2269,7 +2321,10 @@ pub async fn serve_connection_point_did_witness<P: ConnectionPointStore>(
 
 #[cfg(test)]
 mod tests {
-    use super::{generate_connection_point_identity_webvh, load_connection_point_secrets};
+    use super::{
+        generate_connection_point_identity_web_with, generate_connection_point_identity_webvh,
+        load_connection_point_secrets,
+    };
     use axum::http::StatusCode;
     use std::sync::Arc;
 
@@ -2459,6 +2514,38 @@ mod tests {
             let orig_material = serde_json::to_string(&orig.secret_material).unwrap();
             let loaded_material = serde_json::to_string(&loaded.secret_material).unwrap();
             assert_eq!(orig_material, loaded_material, "Secret {} material must round-trip through disk", i);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ml_kem_did_web_connection_point_publishes_and_reloads_its_ml_kem_keys() {
+        use crate::identity::key_agreement::{KeyAgreementAlgorithm, PQ_HYBRID_PROFILE};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cp_id = uuid::Uuid::new_v4().to_string();
+
+        let (did, secrets, doc) = generate_connection_point_identity_web_with(
+            &cp_id,
+            "example.com",
+            tmp.path(),
+            "https://mediator.example.com",
+            KeyAgreementAlgorithm::Mlkem1024,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            doc["keyAgreement"],
+            serde_json::json!([format!("{did}#key-2"), format!("{did}#key-3"), format!("{did}#key-4")])
+        );
+        assert_eq!(doc["service"][0]["serviceEndpoint"][0]["accept"][0], PQ_HYBRID_PROFILE);
+        let loaded = load_connection_point_secrets(&cp_id, tmp.path())
+            .await
+            .unwrap();
+        assert_eq!(loaded.len(), 4);
+        for (stored, reloaded) in secrets.iter().zip(&loaded) {
+            assert_eq!(stored.id, reloaded.id);
+            assert_eq!(stored.get_public_bytes(), reloaded.get_public_bytes());
         }
     }
 
@@ -2680,6 +2767,95 @@ mod tests {
             .resolve_log(&did, &jsonl_content, None)
             .await
             .expect("connection point did:webvh log must pass library validator");
+    }
+
+    /// Authentication and assertionMethod kids, every reloaded secret's key type and the last
+    /// reloaded secret's id, of a connection point minted under `algorithm` with `did_method`.
+    async fn minted_signing_layout(
+        algorithm: crate::identity::didcomm_signing::ControlKeyAlgorithm,
+        did_method: super::ConnectionPointDidMethod,
+    ) -> (String, serde_json::Value, Vec<affinidi_tdk_common::secrets_resolver::secrets::KeyType>, String) {
+        let _override = crate::identity::didcomm_signing::test_override::set(algorithm);
+        let tmp = tempfile::tempdir().unwrap();
+        let cp_id = uuid::Uuid::new_v4().to_string();
+        let (did, secrets, doc) = super::generate_connection_point_identity(
+            &cp_id,
+            "example.com",
+            tmp.path(),
+            "https://mediator.example.com",
+            &did_method,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let loaded = load_connection_point_secrets(&cp_id, tmp.path())
+            .await
+            .unwrap();
+        assert_eq!(loaded.len(), secrets.len());
+        for (stored, reloaded) in secrets.iter().zip(&loaded) {
+            assert_eq!(stored.id, reloaded.id);
+            assert_eq!(stored.get_public_bytes(), reloaded.get_public_bytes());
+        }
+        let relationships = serde_json::json!({
+            "authentication": doc["authentication"],
+            "assertionMethod": doc["assertionMethod"],
+        });
+        (
+            did,
+            relationships,
+            loaded
+                .iter()
+                .map(|s| s.get_key_type())
+                .collect(),
+            loaded
+                .last()
+                .map(|s| s.id.clone())
+                .unwrap_or_default(),
+        )
+    }
+
+    #[tokio::test]
+    async fn an_ml_dsa_87_gateway_mints_web_and_webvh_connection_points_with_an_ml_dsa_87_key() {
+        use crate::identity::didcomm_signing::{ControlKeyAlgorithm, ML_DSA_87_FRAGMENT};
+        use affinidi_tdk_common::secrets_resolver::secrets::KeyType;
+
+        for method in [super::ConnectionPointDidMethod::Web, super::ConnectionPointDidMethod::Webvh] {
+            let (did, relationships, key_types, last_id) =
+                minted_signing_layout(ControlKeyAlgorithm::MlDsa87, method).await;
+            assert_eq!(last_id, format!("{did}#{ML_DSA_87_FRAGMENT}"));
+            let listed = serde_json::json!([format!("{did}#key-1"), format!("{did}#{ML_DSA_87_FRAGMENT}")]);
+            assert_eq!(relationships, serde_json::json!({ "authentication": listed, "assertionMethod": listed }));
+            assert_eq!(key_types.last(), Some(&KeyType::MlDsa87), "{did}");
+            assert_eq!(key_types[0], KeyType::Ed25519, "{did}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_ed25519_gateway_mints_connection_points_with_ed25519_signing_keys_only() {
+        use crate::identity::didcomm_signing::ControlKeyAlgorithm;
+        use affinidi_tdk_common::secrets_resolver::secrets::KeyType;
+
+        for (method, expected) in [
+            (super::ConnectionPointDidMethod::Web, vec![KeyType::Ed25519, KeyType::X25519]),
+            (super::ConnectionPointDidMethod::Webvh, vec![KeyType::Ed25519, KeyType::X25519, KeyType::P256]),
+        ] {
+            let (did, relationships, key_types, _) = minted_signing_layout(ControlKeyAlgorithm::Ed25519, method).await;
+            let listed = serde_json::json!([format!("{did}#key-1")]);
+            assert_eq!(relationships, serde_json::json!({ "authentication": listed, "assertionMethod": listed }));
+            assert_eq!(key_types, expected, "{did}");
+        }
+    }
+
+    /// did:peer encodes its keys in the DID itself and stays Ed25519 on an ML-DSA-87 gateway.
+    #[tokio::test]
+    async fn an_ml_dsa_87_gateway_keeps_did_peer_connection_points_ed25519() {
+        use crate::identity::didcomm_signing::ControlKeyAlgorithm;
+        use affinidi_tdk_common::secrets_resolver::secrets::KeyType;
+
+        let (did, _, key_types, _) =
+            minted_signing_layout(ControlKeyAlgorithm::MlDsa87, super::ConnectionPointDidMethod::Peer).await;
+        assert_eq!(key_types, vec![KeyType::Ed25519, KeyType::X25519], "{did}");
     }
 
     /// A did:webvh connection point must also write did.json so that legacy did:web consumers

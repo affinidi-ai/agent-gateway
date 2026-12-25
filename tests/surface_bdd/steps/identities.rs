@@ -1,9 +1,11 @@
 use cucumber::{given, then, when};
 use serde_json::Value;
 
+use crate::bdd_support::admin_client::recorded_response;
 use crate::bdd_support::caller::post_json;
 use crate::bdd_support::json_rpc::{attach_agent_identity_payload, build_a2a_message_send_body};
 use crate::steps::given::tracked_surface_id;
+use crate::steps::management_routes::{self, Caller};
 use crate::steps::when::{ensure_admin_session, ensure_gateway_running, send_a2a_body_through_transit_point};
 use crate::world::SurfaceWorld;
 
@@ -503,6 +505,82 @@ fn single_identity_with_origin<'a>(
         dashboard_identities(world)
     );
     matching[0]
+}
+
+const AGENT_ONBOARDING_PATH: &str = "/agents-api/v1/onboard";
+
+fn agent_identity_fields() -> Value {
+    serde_json::json!({ "identity_fields": { "agentIdentity.role": "shopper" } })
+}
+
+#[when("a caller without a dashboard session onboards an agent")]
+async fn caller_without_session_onboards_an_agent(world: &mut SurfaceWorld) {
+    ensure_gateway_running(world).await;
+    let url = crate::steps::sign_in_browser::gateway_url(world, &format!("/api{AGENT_ONBOARDING_PATH}"));
+    let response = reqwest::Client::new()
+        .post(&url)
+        .json(&agent_identity_fields())
+        .send()
+        .await
+        .unwrap_or_else(|error| panic!("POST {url}: {error}"));
+    world.caller_response = Some(
+        recorded_response(response)
+            .await
+            .unwrap_or_else(|error| panic!("read the answer to POST {url}: {error}")),
+    );
+}
+
+#[when(expr = "operator {string} onboards an agent")]
+async fn operator_onboards_an_agent(
+    world: &mut SurfaceWorld,
+    operator: String,
+) {
+    let response = management_routes::send(
+        world,
+        Caller::Operator(&operator),
+        reqwest::Method::POST,
+        AGENT_ONBOARDING_PATH,
+        Some(&agent_identity_fields()),
+    )
+    .await;
+    world.admin_response = Some(response);
+}
+
+#[when("the personal access token onboards an agent")]
+async fn personal_access_token_onboards_an_agent(world: &mut SurfaceWorld) {
+    let response = management_routes::send(
+        world,
+        Caller::PersonalAccessToken,
+        reqwest::Method::POST,
+        AGENT_ONBOARDING_PATH,
+        Some(&agent_identity_fields()),
+    )
+    .await;
+    world.admin_response = Some(response);
+}
+
+#[then("the Identities dashboard lists the onboarded agent's DID")]
+async fn dashboard_lists_onboarded_did(world: &mut SurfaceWorld) {
+    let did = world
+        .admin_response
+        .as_ref()
+        .expect("an agent must have been onboarded")
+        .body["did"]
+        .as_str()
+        .expect("onboarding should return the agent's DID")
+        .to_owned();
+    operator_reads_identities_dashboard(world).await;
+    let listed: Vec<&str> = dashboard_identities(world)
+        .iter()
+        .filter_map(|identity| identity["did"].as_str())
+        .collect();
+    assert_eq!(listed, vec![did.as_str()], "the Identities dashboard should list the onboarded agent");
+}
+
+#[then("the Identities dashboard lists no identity")]
+async fn dashboard_lists_no_identity(world: &mut SurfaceWorld) {
+    operator_reads_identities_dashboard(world).await;
+    assert_eq!(dashboard_identities(world), &[] as &[Value], "no identity should have been issued");
 }
 
 #[then(expr = "the Identities dashboard shows a Managed Agent identity named {string}")]

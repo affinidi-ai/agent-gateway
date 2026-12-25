@@ -1842,6 +1842,56 @@ pub async fn surface_requires_caller_identity_issued_by_gateway(
         .unwrap_or_else(|error| panic!("attach identity issuer policy to surface '{surface_id}': {error:#}"));
 }
 
+/// The check asks a trust registry the gateway stores but never connected, so
+/// it gets no answer (`TRUST_REGISTRY_UNREACHABLE`).
+#[given(
+    regex = r#"^surface "([^"]+)" has a (caller|target)-leg Trust Check against a trust registry that is not connected$"#
+)]
+async fn surface_has_unanswered_trust_check(
+    world: &mut G2gWorld,
+    surface_name: String,
+    leg: String,
+) {
+    world.start().await;
+    let (gw_index, surface_id) = world.surface(&surface_name);
+    let admin = &world
+        .harness()
+        .gw(gw_index)
+        .admin;
+    let registry_name = format!("{surface_id}-{leg}-registry");
+    let created = admin
+        .create_trust_registry(&registry_name, "Unconnected registry", "http://127.0.0.1:1/unreachable")
+        .await;
+    let registry_id = admin
+        .list_trust_registries()
+        .await
+        .unwrap_or_else(|error| panic!("{error:#}"))
+        .into_iter()
+        .find(|registry| registry.name == registry_name)
+        .unwrap_or_else(|| panic!("trust registry '{registry_name}' was not stored: {created:?}"))
+        .id;
+    let element = if leg == "caller" {
+        "access_point"
+    } else {
+        "target"
+    };
+    admin
+        .patch_surface(
+            &surface_id,
+            &serde_json::json!({
+                "trust_check_split": true,
+                element: { "trust_check_list": [{
+                    "id": format!("{surface_id}-{leg}-recognition"),
+                    "trust_registry_id": registry_id,
+                    "query_type": "recognition",
+                    "query": { "authority_id": "did:example:authority", "entity_id": "did:web:example.com:agent" }
+                }] }
+            }),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("add a {leg}-leg Trust Check to surface '{surface_id}': {error:#}"));
+}
+
 #[given(expr = "surface {string} has a request policy that denies all requests")]
 async fn surface_has_deny_all_request_policy(
     world: &mut G2gWorld,

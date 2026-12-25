@@ -163,6 +163,7 @@ pub fn synthesize_metadata_gate_failures<'o>(
                     error_code: Some(TRUST_REGISTRY_METADATA_UNAVAILABLE),
                     error_detail: Some(&msg),
                     latency_ms: 0,
+                    refused_by_mediator: false,
                 });
                 synthesized.push(Some(result));
             }

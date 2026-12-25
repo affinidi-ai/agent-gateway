@@ -68,6 +68,17 @@ pub fn requires_several_mediators<'a>(tags: impl IntoIterator<Item = &'a String>
         .any(|tag| tag == MULTI_MEDIATOR_TAG)
 }
 
+/// Scenarios whose gateways pair through a mediator that runs inside the test
+/// process, over `did:webvh` Connection Points. The scenario's mediator is its
+/// own, so a run against deployed mediators still runs them. Not combinable
+/// with the managed-mediator or multi-mediator tags.
+pub const IN_PROCESS_MEDIATOR_TAG: &str = "in-process-mediator";
+
+pub fn uses_in_process_mediator<'a>(tags: impl IntoIterator<Item = &'a String>) -> bool {
+    tags.into_iter()
+        .any(|tag| tag == IN_PROCESS_MEDIATOR_TAG)
+}
+
 pub fn should_run_for_tags<'a>(
     tags: impl IntoIterator<Item = &'a String>,
     include_known_bugs: bool,
@@ -184,6 +195,12 @@ mod tests {
     fn multi_mediator_scenarios_are_recognised() {
         assert!(super::requires_several_mediators(&tags(&["multi-mediator"])));
         assert!(!super::requires_several_mediators(&tags(&["managed-mediator"])));
+    }
+
+    #[test]
+    fn in_process_mediator_scenarios_are_recognised() {
+        assert!(super::uses_in_process_mediator(&tags(&["in-process-mediator"])));
+        assert!(!super::uses_in_process_mediator(&tags(&["managed-mediator"])));
     }
 
     #[test]

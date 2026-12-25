@@ -990,6 +990,8 @@ fn audited_refusal_reason(refusal: &str) -> &'static str {
         "a path outside the Target base path" => "target_path_refused",
         "an unidentified caller's body with keys that read differently" => "invalid_request_shape",
         "a Target response that is not authenticated" => "target_response_auth_failed",
+        "a caller whose identity could not be resolved" => "caller_identity_unresolved",
+        "a request whose identity presentation could not be signed" => "identity_presentation_unavailable",
         other => panic!("no audited reason for the request refusal '{other}'"),
     }
 }
@@ -1153,6 +1155,18 @@ fn admin_api_response_status_is(
 ) {
     let response = get_admin_response(world);
     assert_status_with_body(response.status, expected, &response.body, "admin API response");
+}
+
+#[then(expr = "the admin API response body contains {string}")]
+fn admin_api_response_body_contains(
+    world: &mut SurfaceWorld,
+    text: String,
+) {
+    let body = &get_admin_response(world).body;
+    let body = body
+        .as_str()
+        .map_or_else(|| body.to_string(), str::to_string);
+    assert!(body.contains(&text), "the response body lacks {text:?}: {body}");
 }
 
 #[then(expr = "the surface lookup response status is {int}")]

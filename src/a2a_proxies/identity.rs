@@ -43,13 +43,16 @@ pub fn build_identity_fields(proxy: &A2aProxy) -> HashMap<String, JsonValue> {
     }
 }
 
-pub fn identity_hash(proxy: &A2aProxy) -> String {
-    let identity_fields = build_identity_fields(proxy);
-    if proxy
+fn is_entra_identity(proxy: &A2aProxy) -> bool {
+    proxy
         .agent_identity
         .as_ref()
         .is_some_and(|identity| matches!(identity.identity_type, A2aProxyAgentIdentityType::EntraAgent))
-    {
+}
+
+pub fn identity_hash(proxy: &A2aProxy) -> String {
+    let identity_fields = build_identity_fields(proxy);
+    if is_entra_identity(proxy) {
         crate::identity::compute_canonical_identity_hash(&identity_fields)
     } else {
         let subject = proxy
@@ -98,10 +101,21 @@ pub async fn resolve_synthetic_identity(
     }
 
     let identity_fields = build_identity_fields(proxy);
+    let mut hash = identity_hash(proxy);
+    if is_entra_identity(proxy) {
+        hash = vc_issuer
+            .scoped_payload_hash(
+                hash,
+                crate::identity::IdentityOrigin::Managed,
+                surface.tenant_id.as_deref(),
+                Some(&surface.surface_id),
+            )
+            .await?;
+    }
     let response = vc_issuer
         .issue_or_get_managed_credential(
             identity_fields.clone(),
-            Some(identity_hash(proxy)),
+            Some(hash),
             Some(surface.surface_id.clone()),
             surface.issuer_id.clone(),
             crate::identity::filesystem::ManagedIdentitySource::protected(),
@@ -265,6 +279,38 @@ mod tests {
                 crate::identity::display_name::DisplayName::parse("Copilot Worker Surface").unwrap()
             ))
         );
+    }
+
+    async fn entra_did(
+        issuer: &std::sync::Arc<crate::identity::VCIssuer>,
+        surface: &crate::config::agent_surface::AgentSurface,
+    ) -> String {
+        match resolve_synthetic_identity(&entra_proxy(), surface, Some(issuer))
+            .await
+            .unwrap()
+        {
+            Some(ProtectedAgentIdentity::Managed { did, .. }) => did,
+            other => panic!("expected a managed identity, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tenant_surface_does_not_take_the_did_of_the_appliance_proxy_with_the_same_entra_fields() {
+        let appliance = crate::config::agent_surface::AgentSurface {
+            surface_id: "global-surface".to_string(),
+            ..Default::default()
+        };
+        let tenant = crate::config::agent_surface::AgentSurface {
+            surface_id: "tenant-surface".to_string(),
+            tenant_id: Some("tenant-a".to_string()),
+            ..Default::default()
+        };
+        let (issuer, _issuer_dir, _surface_dir) = issuer_with_surface(&appliance).await;
+        let appliance_did = entra_did(&issuer, &appliance).await;
+        let tenant_did = entra_did(&issuer, &tenant).await;
+        assert_ne!(tenant_did, appliance_did);
+        assert_eq!(entra_did(&issuer, &tenant).await, tenant_did);
+        assert_eq!(entra_did(&issuer, &appliance).await, appliance_did);
     }
 
     #[tokio::test]

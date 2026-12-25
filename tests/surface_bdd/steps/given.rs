@@ -26,9 +26,9 @@ use crate::bdd_support::policies::{
 };
 use crate::world::{
     ApiKeyProviderSourceAuthConfig, ApiKeySourceAuthConfig, CallerKeyFixture, CredentialProviderKind,
-    DelegatedCredentialInjection, JwtSourceAuthConfig, MIRROR_COLLABORATOR_KEY, RequestPolicyFixture,
-    SurfaceCredentialDelegationConfig, SurfaceSourceAuthConfig, SurfaceTargetAuthConfig, SurfaceTransitPointConfig,
-    SurfaceWorld, TransitPointHeaderMetadataMappingRow, TransitPointManagedIdentityConfig,
+    DelegatedCredentialInjection, DidAuthSourceAuthConfig, JwtSourceAuthConfig, MIRROR_COLLABORATOR_KEY,
+    RequestPolicyFixture, SurfaceCredentialDelegationConfig, SurfaceSourceAuthConfig, SurfaceTargetAuthConfig,
+    SurfaceTransitPointConfig, SurfaceWorld, TransitPointHeaderMetadataMappingRow, TransitPointManagedIdentityConfig,
     mcp_identity_schema_with_field, select_identity_schema_field,
 };
 use tracing::log::Level;
@@ -725,6 +725,64 @@ fn caller_has_did(
     world.caller_did = Some(caller_did);
 }
 
+/// Stores a trust registry the gateway cannot connect to and points the surface's
+/// Trust Checks naming `name` at it, so they reach the gateway's connection code
+/// and get no answer.
+#[given(expr = "trust registry {string} is stored but cannot be reached")]
+async fn trust_registry_is_stored_but_cannot_be_reached(
+    world: &mut SurfaceWorld,
+    name: String,
+) {
+    let trust_registry_id = create_unconnected_trust_registry(world).await;
+    let surface_id = world
+        .surface_under_test_id
+        .clone()
+        .unwrap_or_else(|| crate::bdd_support::config::single_surface_fixture::SEEDED_SURFACE_ID.to_string());
+    let client = world
+        .admin_client
+        .as_ref()
+        .expect("admin session");
+    let path = format!("/v1/surfaces/{surface_id}");
+    let mut surface: serde_json::Value = client
+        .send_json::<(), _>(reqwest::Method::GET, &path, None)
+        .await
+        .expect("read surface");
+    assert!(
+        rename_trust_registry(&mut surface, &name, &trust_registry_id),
+        "the surface has no Trust Check for trust registry {name:?}"
+    );
+    surface["trust_check_split"] = serde_json::json!(true);
+    let _: serde_json::Value = client
+        .send_json(reqwest::Method::PUT, &path, Some(&surface))
+        .await
+        .expect("point the surface's Trust Checks at the stored trust registry");
+}
+
+fn rename_trust_registry(
+    value: &mut serde_json::Value,
+    from: &str,
+    to: &str,
+) -> bool {
+    match value {
+        serde_json::Value::Object(fields) => {
+            let mut renamed = false;
+            for (key, field) in fields.iter_mut() {
+                if key == "trust_registry_id" && field == from {
+                    *field = serde_json::json!(to);
+                    renamed = true;
+                } else {
+                    renamed |= rename_trust_registry(field, from, to);
+                }
+            }
+            renamed
+        }
+        serde_json::Value::Array(items) => items
+            .iter_mut()
+            .fold(false, |renamed, item| rename_trust_registry(item, from, to) | renamed),
+        _ => false,
+    }
+}
+
 #[given(
     expr = "the surface has a caller-leg Trust Check for trust registry {string} of type {string} with entity template {string}"
 )]
@@ -908,6 +966,65 @@ allow if {
         .request_policy = Some(PolicyDefinitionFixture::new(
         policy_id,
         "BDD surface policy: deny unless every caller Trust Check succeeded",
+        rego,
+    ));
+}
+
+#[given(
+    expr = "the surface has a policy that denies unless every caller Trust Check succeeded, with deny reason {string}"
+)]
+fn surface_has_policy_denying_unless_caller_trust_checks_ok_with_reason(
+    world: &mut SurfaceWorld,
+    reason: String,
+) {
+    let policy_id = format!("bdd-trust-check-deny-with-reason-{}", uuid::Uuid::new_v4());
+    let rego = format!(
+        r#"package surface.policy
+
+default allow := false
+
+allow if {{
+    count([r | r := input.trust_check_results.caller[_]; r.ok == false]) == 0
+}}
+
+deny_reason := {reason:?} if not allow
+"#
+    );
+    world
+        .surface_config
+        .request_policy = Some(PolicyDefinitionFixture::new(
+        policy_id,
+        "BDD surface policy: deny with a reason unless every caller Trust Check succeeded",
+        &rego,
+    ));
+}
+
+#[given(
+    "the surface has a policy that lets a request through when a caller Trust Check got no answer from its trust registry"
+)]
+fn surface_has_policy_allowing_unanswered_caller_trust_checks(world: &mut SurfaceWorld) {
+    let policy_id = format!("bdd-trust-check-continue-on-error-{}", uuid::Uuid::new_v4());
+    let rego = r#"package surface.policy
+
+default allow := false
+
+unanswered := {"TRUST_REGISTRY_UNREACHABLE", "QUERY_FAILED", "QUERY_TIMEOUT"}
+
+passes(r) if r.ok
+
+passes(r) if r.error.code in unanswered
+
+allow if {
+    every r in input.trust_check_results.caller {
+        passes(r)
+    }
+}
+"#;
+    world
+        .surface_config
+        .request_policy = Some(PolicyDefinitionFixture::new(
+        policy_id,
+        "BDD surface policy: let a request through when its trust registry did not answer",
         rego,
     ));
 }
@@ -1691,6 +1808,31 @@ fn transit_point_has_policy_denying_unless_trust_checks_ok(
     transit_point: String,
     leg: String,
 ) {
+    transit_point_policy_on_trust_checks(
+        world,
+        &transit_point,
+        &leg,
+        "deny_reason := \"Calling agent is not recognised\" if not allow",
+    );
+}
+
+#[given(
+    regex = r#"^transit point "([^"]+)" has a policy that denies unless every (target|managed-agent) Trust Check succeeded, with no deny reason$"#
+)]
+fn transit_point_has_policy_denying_unless_trust_checks_ok_without_reason(
+    world: &mut SurfaceWorld,
+    transit_point: String,
+    leg: String,
+) {
+    transit_point_policy_on_trust_checks(world, &transit_point, &leg, "");
+}
+
+fn transit_point_policy_on_trust_checks(
+    world: &mut SurfaceWorld,
+    transit_point: &str,
+    leg: &str,
+    deny_reason_rule: &str,
+) {
     let results = leg.replace('-', "_");
     let policy_id = format!("bdd-trust-check-deny-on-{leg}-failure-{}", uuid::Uuid::new_v4());
     let rego = format!(
@@ -1702,10 +1844,10 @@ allow if {{
     count([r | r := input.trust_check_results.{results}[_]; r.ok == false]) == 0
 }}
 
-deny_reason := "Calling agent is not recognised" if not allow
+{deny_reason_rule}
 "#
     );
-    transit_point_config_mut(world, &transit_point).policy = Some(PolicyDefinitionFixture::new(
+    transit_point_config_mut(world, transit_point).policy = Some(PolicyDefinitionFixture::new(
         policy_id,
         format!("BDD Transit Point policy: deny unless every {leg} Trust Check succeeded"),
         &rego,
@@ -2923,6 +3065,9 @@ fn source_auth_fixture(auth_type: &str) -> SurfaceSourceAuthConfig {
             client_id: "bdd-client".to_string(),
             valid_key: "bdd-valid-api-key".to_string(),
         }),
+        "DID Auth" => SurfaceSourceAuthConfig::DidAuth(DidAuthSourceAuthConfig {
+            header_name: "X-DID-Session".to_string(),
+        }),
         other => panic!("unsupported auth type: {}", other),
     }
 }
@@ -2935,6 +3080,23 @@ fn surface_requires_source_auth(
     world
         .surface_config
         .source_auth = Some(source_auth_fixture(&auth_type));
+}
+
+#[given(expr = "the surface requires {string} source authentication in header {string}")]
+fn surface_requires_source_auth_in_header(
+    world: &mut SurfaceWorld,
+    auth_type: String,
+    header: String,
+) {
+    let mut source_auth = source_auth_fixture(&auth_type);
+    match &mut source_auth {
+        SurfaceSourceAuthConfig::ApiKey(config) => config.header_name = header,
+        SurfaceSourceAuthConfig::ApiKeyProvider(config) => config.header_name = header,
+        _ => panic!("{auth_type} source authentication takes no API key header"),
+    }
+    world
+        .surface_config
+        .source_auth = Some(source_auth);
 }
 
 #[given("the surface is stored as a legacy surface")]

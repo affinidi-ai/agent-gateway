@@ -172,16 +172,20 @@ fn map_authorization_outcome(
 }
 
 fn map_error(err: TrustRegistryError) -> TrqpClientError {
+    let relayed = err.relays_registry_verdict();
     match err {
-        TrustRegistryError::NotFound(msg)
-        | TrustRegistryError::NoConnection(msg)
+        TrustRegistryError::NotFound(msg) => TrqpClientError::UnknownRegistry(msg),
+        TrustRegistryError::NoConnection(msg)
         | TrustRegistryError::StaleConnection(msg)
         | TrustRegistryError::ConnectionError(msg) => TrqpClientError::Unreachable(msg),
-        TrustRegistryError::SendError(msg)
-        | TrustRegistryError::Timeout(msg)
-        | TrustRegistryError::Unsupported(msg) => TrqpClientError::QueryFailed(msg),
+        TrustRegistryError::SendError(msg) | TrustRegistryError::Timeout(msg) => TrqpClientError::QueryFailed(msg),
+        TrustRegistryError::Unsupported(msg) => TrqpClientError::UnsupportedQuery(msg),
         TrustRegistryError::ParseError(msg) => TrqpClientError::ParseError(msg),
         TrustRegistryError::ProblemReport(code, message) => TrqpClientError::ProblemReport { code, message },
+        TrustRegistryError::MediatorRefusal(code, message) if relayed => {
+            TrqpClientError::ProblemReport { code, message }
+        }
+        TrustRegistryError::MediatorRefusal(code, message) => TrqpClientError::MediatorRefusal { code, message },
     }
 }
 
@@ -191,7 +195,6 @@ mod tests {
 
     #[test]
     fn map_error_partitions_connection_failures_as_unreachable() {
-        assert!(matches!(map_error(TrustRegistryError::NotFound("x".into())), TrqpClientError::Unreachable(_)));
         assert!(matches!(map_error(TrustRegistryError::NoConnection("x".into())), TrqpClientError::Unreachable(_)));
         assert!(matches!(map_error(TrustRegistryError::StaleConnection("x".into())), TrqpClientError::Unreachable(_)));
         assert!(matches!(map_error(TrustRegistryError::ConnectionError("x".into())), TrqpClientError::Unreachable(_)));
@@ -201,7 +204,12 @@ mod tests {
     fn map_error_partitions_transport_failures_as_query_failed() {
         assert!(matches!(map_error(TrustRegistryError::SendError("x".into())), TrqpClientError::QueryFailed(_)));
         assert!(matches!(map_error(TrustRegistryError::Timeout("x".into())), TrqpClientError::QueryFailed(_)));
-        assert!(matches!(map_error(TrustRegistryError::Unsupported("x".into())), TrqpClientError::QueryFailed(_)));
+    }
+
+    #[test]
+    fn map_error_keeps_a_registry_that_was_never_queried_apart() {
+        assert!(matches!(map_error(TrustRegistryError::NotFound("x".into())), TrqpClientError::UnknownRegistry(_)));
+        assert!(matches!(map_error(TrustRegistryError::Unsupported("x".into())), TrqpClientError::UnsupportedQuery(_)));
     }
 
     #[test]
@@ -209,6 +217,28 @@ mod tests {
         match map_error(TrustRegistryError::ParseError("bad json".into())) {
             TrqpClientError::ParseError(msg) => assert_eq!(msg, "bad json"),
             other => panic!("expected ParseError, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn map_error_keeps_a_mediator_refusal_apart_from_the_registrys() {
+        match map_error(TrustRegistryError::MediatorRefusal("w.m.me.res.storage.busy".into(), "later".into())) {
+            TrqpClientError::MediatorRefusal { code, message } => {
+                assert_eq!(code, "w.m.me.res.storage.busy");
+                assert_eq!(message, "later");
+            }
+            other => panic!("expected MediatorRefusal, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn map_error_reads_a_permission_denied_the_mediator_relayed_as_the_registrys() {
+        match map_error(TrustRegistryError::MediatorRefusal("permissionDenied".into(), "not listed".into())) {
+            TrqpClientError::ProblemReport { code, message } => {
+                assert_eq!(code, "permissionDenied");
+                assert_eq!(message, "not listed");
+            }
+            other => panic!("expected ProblemReport, got {:?}", other),
         }
     }
 

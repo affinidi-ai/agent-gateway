@@ -52,7 +52,6 @@ const PUBLIC_PATH_PREFIXES: &[&str] = &[
     "/didcomm",                  // DIDComm protocol endpoints
     "/onboard/",                 // Agent onboarding (external access)
     "/agents-api/v1/verify-jwt", // JWT verification is read-only and safe to expose
-    "/agents-api/v1/onboard",    // Agent onboarding (self-registration)
     "/.well-known/",             // DID resolution / well-known
     "/connection-points/",       // DID web resolution for connection points
     "/dids/",                    // DID:webvh log serving
@@ -787,6 +786,19 @@ pub(crate) async fn deny_unguarded_request(
     (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response()
 }
 
+/// Refuses a request from an access token scoped to a tenant, a resource pattern or required
+/// headers. For routes that act on records of every tenant, which such a token does not own.
+pub(crate) async fn require_appliance_wide(
+    request: Request,
+    next: Next,
+) -> Response {
+    if crate::delegation_vault::read_scope::VaultReader::from_extensions(request.extensions()).is_appliance_wide() {
+        next.run(request).await
+    } else {
+        (StatusCode::FORBIDDEN, Json(serde_json::json!({"error": "forbidden"}))).into_response()
+    }
+}
+
 /// Gates a `MethodRouter` on `feature` when an `RbacGuard` is supplied, and
 /// denies every request when it is `None`.
 pub fn maybe_gate<S>(
@@ -814,6 +826,56 @@ mod tests {
     use std::sync::Arc;
     use tempfile::tempdir;
     use tower::ServiceExt;
+
+    async fn status_through_appliance_wide_gate(extension: impl FnOnce(&mut axum::http::Extensions)) -> StatusCode {
+        let app = Router::new()
+            .route("/v1/identities", get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn(require_appliance_wide));
+        let mut request = axum::http::Request::builder()
+            .uri("/v1/identities")
+            .body(Body::empty())
+            .unwrap();
+        extension(request.extensions_mut());
+        app.oneshot(request)
+            .await
+            .unwrap()
+            .status()
+    }
+
+    #[tokio::test]
+    async fn the_appliance_wide_gate_admits_a_session_or_an_unscoped_token() {
+        assert_eq!(status_through_appliance_wide_gate(|_| {}).await, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn the_appliance_wide_gate_refuses_a_tenant_token() {
+        let status = status_through_appliance_wide_gate(|extensions| {
+            extensions.insert(crate::tenancy::PatTenantContext {
+                token_id: "token".to_string(),
+                tenant_id: "tenant-a".to_string(),
+            });
+        })
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn the_appliance_wide_gate_refuses_a_token_scoped_by_a_resource_pattern_or_required_headers() {
+        let by_pattern = status_through_appliance_wide_gate(|extensions| {
+            extensions.insert(crate::auth_manager::pat::PatResourceScope(Arc::new(regex::Regex::new("^a$").unwrap())));
+        })
+        .await;
+        assert_eq!(by_pattern, StatusCode::FORBIDDEN);
+        let by_headers = status_through_appliance_wide_gate(|extensions| {
+            extensions.insert(crate::auth_manager::pat::PatDelegationContext {
+                token_id: "token".to_string(),
+                delegation_depth: 0,
+                resource_scoped: true,
+            });
+        })
+        .await;
+        assert_eq!(by_headers, StatusCode::FORBIDDEN);
+    }
 
     /// Dummy handler that returns 200 OK — used to verify middleware behaviour.
     async fn ok_handler() -> &'static str {
@@ -864,6 +926,7 @@ mod tests {
             .route("/v1/onboard/create-temp-surface", get(ok_handler))
             .route("/v1/gateway/config", get(ok_handler))
             .route("/agents-api/v1/sign-jwt", get(ok_handler))
+            .route("/agents-api/v1/onboard", get(ok_handler))
             // Public routes
             .route("/auth/register/start", get(ok_handler))
             .route("/auth/login/start", get(ok_handler))
@@ -890,7 +953,6 @@ mod tests {
             .route("/didcomm/ws", get(ok_handler))
             .route("/internal/test-support/auth/login", get(ok_handler))
             .route("/onboard/uuid1/rpc", get(ok_handler))
-            .route("/agents-api/v1/onboard", get(ok_handler))
             .route("/agents-api/v1/verify-jwt", get(ok_handler))
             .route("/.well-known/did.json", get(ok_handler))
             .route("/connection-points/cp1/did.json", get(ok_handler))
@@ -1081,6 +1143,7 @@ mod tests {
             "/v1/onboard/create-temp-surface",
             "/v1/gateway/config",
             "/agents-api/v1/sign-jwt",
+            "/agents-api/v1/onboard",
         ];
 
         for path in &protected_paths {
@@ -1176,7 +1239,6 @@ mod tests {
             "/didcomm/ws",
             "/internal/test-support/auth/login",
             "/onboard/uuid1/rpc",
-            "/agents-api/v1/onboard",
             "/agents-api/v1/verify-jwt",
             "/.well-known/did.json",
             "/connection-points/cp1/did.json",

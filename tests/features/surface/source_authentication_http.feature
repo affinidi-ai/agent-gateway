@@ -63,6 +63,33 @@ Feature: HTTP surface source authentication
       | API Key          |
       | API Key Provider |
 
+  Scenario Outline: An API key sent as a Bearer token is accepted
+    Given an A2A surface targeting managed agent "bravo"
+    And the surface requires "<auth type>" source authentication in header "Authorization"
+    When the caller sends a request to the surface with a valid API key in the "<scheme>" scheme
+    Then the response status is 200
+    And managed agent "bravo" received the forwarded request
+    And managed agent "bravo" did not receive header "authorization"
+
+    Examples:
+      | auth type        | scheme |
+      | API Key          | Bearer |
+      | API Key          | bearer |
+      | API Key Provider | Bearer |
+      | API Key Provider | bearer |
+
+  Scenario Outline: An API key sent in another scheme is refused
+    Given an A2A surface targeting managed agent "bravo"
+    And the surface requires "<auth type>" source authentication in header "Authorization"
+    When the caller sends a request to the surface with a valid API key in the "Basic" scheme
+    Then the response status is 401
+    And managed agent "bravo" was not called
+
+    Examples:
+      | auth type        |
+      | API Key          |
+      | API Key Provider |
+
   # A2A / several source authentication methods
 
   Scenario Outline: A surface accepting JWT Bearer and API Key authenticates each caller by the credential it presents

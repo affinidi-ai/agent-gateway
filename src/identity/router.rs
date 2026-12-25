@@ -404,7 +404,7 @@ pub async fn create_identity_api_router(
                 .map(|oidc| oidc.storage.clone())
         });
 
-    // Reuse trust registry listener manager for agents-api onboarding
+    // The trust registry listener manager, shared with the agents-api routes and the issuer routes.
     let agents_api_listener_manager = trust_registry_listener_manager.clone();
 
     // Create gateway channel cache
@@ -421,7 +421,8 @@ pub async fn create_identity_api_router(
         )
         .route("/v1/dashboard/metrics/hierarchical", get(crate::observability::get_hierarchical_metrics))
         .route("/v1/dashboard/system-metrics", get(crate::observability::get_system_metrics))
-        .route("/v1/identities/by-hash/{identity_hash}/rotations", get(crate::observability::get_identity_rotations));
+        .route("/v1/identities/by-hash/{identity_hash}/rotations", get(crate::observability::get_identity_rotations))
+        .route_layer(axum::middleware::from_fn(crate::auth_manager::middleware::require_appliance_wide));
 
     // Add WebSocket routes conditionally based on auth requirement
     info!(
@@ -495,10 +496,9 @@ pub async fn create_identity_api_router(
         .route("/onboard/{uuid}/rpc", post(handlers::handle_onboarding_message))
         .route("/onboard/{uuid}/", post(handlers::handle_onboarding_message))
         .route("/onboard/{uuid}", post(handlers::handle_onboarding_message))
-        // Agents API routes (for local agents to onboard and verify JWTs).
-        // NOTE: /agents-api/v1/sign-jwt is admin-only and registered on the
-        // RBAC-gated `auth_manager_router` below, not here.
-        .route("/agents-api/v1/onboard", post(crate::agents_api::handlers::onboard))
+        // Agents API: verify-jwt is public. /agents-api/v1/onboard needs identity.issue and is
+        // registered on `rbac_identity_router`; /agents-api/v1/sign-jwt is admin-only and is
+        // registered on the RBAC-gated `auth_manager_router`.
         .route("/agents-api/v1/verify-jwt", post(crate::agents_api::handlers::verify_jwt))
         .layer(Extension(agents_api_listener_manager.clone()))
         .with_state(state.clone());
@@ -603,6 +603,7 @@ pub async fn create_identity_api_router(
                             .route("/saml/acs", post(crate::auth::saml::saml_acs))
                             .route("/saml/metadata", get(crate::auth::saml::saml_metadata))
                             .route("/saml/logout", post(crate::auth::saml::saml_logout))
+                            .layer(axum::extract::DefaultBodyLimit::max(crate::auth::saml::MAX_SAML_BODY_BYTES))
                             .layer(Extension(metric_store.clone()))
                             .with_state(saml_state_arc.clone()),
                     )
@@ -843,6 +844,14 @@ pub async fn create_identity_api_router(
             .route(
                 "/v1/identity/issue",
                 post(handlers::issue_credential).layer(require_feature(s.clone(), r.clone(), Feature::IdentityIssue)),
+            )
+            .route(
+                "/agents-api/v1/onboard",
+                post(crate::agents_api::handlers::onboard).layer(require_feature(
+                    s.clone(),
+                    r.clone(),
+                    Feature::IdentityIssue,
+                )),
             )
             // H5 — config reload (reads disk and reapplies)
             .route(
@@ -1385,6 +1394,13 @@ pub async fn create_identity_api_router(
                 "/v1/gateways/{id}",
                 peer_gate(
                     put(crate::gateways::handlers::update_gateway::<crate::gateways::FileSystemGatewayStore>),
+                    Feature::GatewaysEdit,
+                ),
+            )
+            .route(
+                "/v1/gateways/{id}/didcomm/ml-kem",
+                peer_gate(
+                    post(crate::gateways::handlers::add_gateway_ml_kem_keys::<crate::gateways::FileSystemGatewayStore>),
                     Feature::GatewaysEdit,
                 ),
             )
@@ -3475,6 +3491,8 @@ pub fn create_didwebvh_router(
             .route("/v1/identities/{id}/policy", put(crate::identity::didwebvh::update_policy_config))
             .route("/v1/identities/{id}/policy", get(crate::identity::didwebvh::get_policy_config));
 
+        let management =
+            management.layer(axum::middleware::from_fn(crate::auth_manager::middleware::require_appliance_wide));
         let management = match rbac {
             Some((storage, rbac_config)) => management.layer(crate::auth_manager::middleware::require_feature(
                 storage,

@@ -442,6 +442,13 @@ async fn start_gateway_if_needed(world: &mut SurfaceWorld) {
         );
     }
 
+    crate::steps::remote_gateway_seed::seed_remote_gateways(
+        &temp_dir
+            .path()
+            .join("_storage"),
+        &world.seeded_remote_gateways,
+    );
+
     if world.affinidi_cache_seeded {
         let cache_dir = temp_dir
             .path()
@@ -817,7 +824,7 @@ pub(crate) async fn build_new_surface_payload(
     payload
 }
 
-fn record_caller_response(
+pub(crate) fn record_caller_response(
     world: &mut SurfaceWorld,
     response: RecordedHttpResponse,
 ) {
@@ -942,7 +949,7 @@ pub(crate) fn build_request_body(protocol: &str) -> serde_json::Value {
     }
 }
 
-async fn send_json_request_to_path_and_record(
+pub(crate) async fn send_json_request_to_path_and_record(
     world: &mut SurfaceWorld,
     path_and_query: &str,
     body: serde_json::Value,
@@ -1013,7 +1020,7 @@ async fn send_raw_string_request_with_headers_and_record(
     record_replacement_mock_observation(world).await;
 }
 
-async fn send_request_to_path_and_record(
+pub(crate) async fn send_request_to_path_and_record(
     world: &mut SurfaceWorld,
     path_and_query: &str,
     headers: Vec<(String, String)>,
@@ -1031,7 +1038,7 @@ pub(crate) async fn send_json_request_and_record(
     send_json_request_to_path_and_record(world, &path, body, headers).await;
 }
 
-fn build_a2a_message_send_body_with_parts(parts: Vec<serde_json::Value>) -> serde_json::Value {
+pub(crate) fn build_a2a_message_send_body_with_parts(parts: Vec<serde_json::Value>) -> serde_json::Value {
     serde_json::json!({
         "jsonrpc": "2.0",
         "id": "bdd-a2a-proxy-request",
@@ -2920,7 +2927,7 @@ fn api_key_source_auth(world: &SurfaceWorld) -> (String, String) {
             SurfaceSourceAuthConfig::ApiKeyProvider(config) => {
                 Some((config.header_name.clone(), config.valid_key.clone()))
             }
-            SurfaceSourceAuthConfig::JwtBearer(_) => None,
+            SurfaceSourceAuthConfig::JwtBearer(_) | SurfaceSourceAuthConfig::DidAuth(_) => None,
         })
         .expect("api key source_auth must be configured")
 }
@@ -2948,10 +2955,24 @@ async fn request_with_invalid_api_key(world: &mut SurfaceWorld) {
     send_request_and_record(world, vec![header]).await;
 }
 
+#[given("the caller has sent a request to the surface with a valid API key")]
+async fn caller_has_sent_request_with_valid_api_key(world: &mut SurfaceWorld) {
+    request_with_valid_api_key(world).await;
+}
+
 #[when("the caller sends a request to the surface with a valid API key")]
 async fn request_with_valid_api_key(world: &mut SurfaceWorld) {
     let header = build_valid_api_key_source_auth_header(world);
     send_request_and_record(world, vec![header]).await;
+}
+
+#[when(expr = "the caller sends a request to the surface with a valid API key in the {string} scheme")]
+async fn request_with_valid_api_key_in_scheme(
+    world: &mut SurfaceWorld,
+    scheme: String,
+) {
+    let (header, key) = build_valid_api_key_source_auth_header(world);
+    send_request_and_record(world, vec![(header, format!("{scheme} {key}"))]).await;
 }
 
 const AGENT_IDENTITY_BINDING_URI: &str = "https://fabric.affinidi.io/extensions/agent-identity-binding/v1";

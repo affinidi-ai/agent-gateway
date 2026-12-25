@@ -6,7 +6,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio::sync::RwLock;
 
 use crate::storage::filesystem::{
@@ -109,30 +109,33 @@ impl<'a> SessionView<'a> {
     }
 }
 
-/// Pending challenge before authentication
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
-pub struct PendingChallenge {
-    /// The challenge string
-    pub challenge: String,
-
-    /// The DID that requested the challenge
-    pub did: String,
-
-    /// When the challenge was created
-    pub created_at: chrono::DateTime<chrono::Utc>,
-
-    /// When the challenge expires
-    pub expires_at: chrono::DateTime<chrono::Utc>,
-}
+/// Answered challenges held before expired ones are dropped on the next answer.
+const PRUNE_ANSWERED_AT: usize = 1024;
 
 /// Session store for DID Auth with filesystem persistence
 pub struct DidAuthSessionStore {
     /// Session storage (in-memory or filesystem-backed)
     storage: Box<dyn StorageBackend<DidAuthSession>>,
 
-    /// Map of challenge -> PendingChallenge (always in-memory only)
-    pending_challenges: Arc<RwLock<HashMap<String, PendingChallenge>>>,
+    /// Challenges that have been answered, by nonce, until they would have expired
+    /// (always in-memory only). A challenge is only recorded once its answer verified.
+    answered_challenges: Arc<Mutex<HashMap<String, chrono::DateTime<chrono::Utc>>>>,
+
+    /// Size of `answered_challenges` at which the next answer sweeps out expired entries. It
+    /// follows the size left by the last sweep, so the sweeps are spread over the answers.
+    answered_sweep_at: std::sync::atomic::AtomicUsize,
+
+    /// Limits how fast one client address asks for challenges.
+    challenge_throttle: crate::sts::throttle::TokenEndpointThrottle,
+
+    /// Limits how fast one client address answers them. Each answer costs a DID resolution.
+    answer_throttle: crate::sts::throttle::TokenEndpointThrottle,
+}
+
+fn challenge_throttle_from(
+    cfg: &crate::config::types::LoginThrottleConfig
+) -> crate::sts::throttle::TokenEndpointThrottle {
+    crate::sts::throttle::TokenEndpointThrottle::per_client_ip(cfg)
 }
 
 impl DidAuthSessionStore {
@@ -140,7 +143,10 @@ impl DidAuthSessionStore {
     pub fn new() -> Self {
         Self {
             storage: in_memory_storage_with_timeout(60),
-            pending_challenges: Arc::new(RwLock::new(HashMap::new())),
+            answered_challenges: Arc::new(Mutex::new(HashMap::new())),
+            answered_sweep_at: std::sync::atomic::AtomicUsize::new(PRUNE_ANSWERED_AT),
+            challenge_throttle: challenge_throttle_from(&crate::config::types::LoginThrottleConfig::default()),
+            answer_throttle: challenge_throttle_from(&crate::config::types::LoginThrottleConfig::default()),
         }
     }
 
@@ -206,7 +212,10 @@ impl DidAuthSessionStore {
 
         Ok(Self {
             storage,
-            pending_challenges: Arc::new(RwLock::new(HashMap::new())),
+            answered_challenges: Arc::new(Mutex::new(HashMap::new())),
+            answered_sweep_at: std::sync::atomic::AtomicUsize::new(PRUNE_ANSWERED_AT),
+            challenge_throttle: challenge_throttle_from(&crate::config::types::LoginThrottleConfig::default()),
+            answer_throttle: challenge_throttle_from(&crate::config::types::LoginThrottleConfig::default()),
         })
     }
 
@@ -237,111 +246,71 @@ impl DidAuthSessionStore {
             );
     }
 
-    /// Create a new challenge for a DID
-    pub async fn create_challenge(
-        &self,
-        did: String,
-        ttl_seconds: u64,
-    ) -> String {
-        let challenge = uuid::Uuid::new_v4().to_string();
-        let now = chrono::Utc::now();
-
-        let pending = PendingChallenge {
-            challenge: challenge.clone(),
-            did,
-            created_at: now,
-            expires_at: now + chrono::Duration::seconds(ttl_seconds as i64),
-        };
-
-        self.pending_challenges
-            .write()
-            .await
-            .insert(challenge.clone(), pending);
-
-        challenge
+    /// Set how fast one client address may ask for challenges and, separately, answer them.
+    pub fn with_throttle(
+        mut self,
+        cfg: &crate::config::types::LoginThrottleConfig,
+    ) -> Self {
+        self.challenge_throttle = challenge_throttle_from(cfg);
+        self.answer_throttle = challenge_throttle_from(cfg);
+        self
     }
 
-    /// Verify a challenge and consume it.
-    ///
-    /// Retained for use by tests + JSON-API callers that already know the
-    /// challenge string (`GET /v1/didauth/challenges/{id}` style). Session
-    /// minting on the surface hot path uses [`take_pending_challenge`]
-    /// instead so the client does not have to re-send the challenge in the
-    /// authenticate body (the JWS payload carries it).
-    #[allow(dead_code)]
-    pub async fn verify_challenge(
+    /// How long `client_ip` must wait before answering another challenge, or `None` when it
+    /// may answer now. Counts the attempt.
+    pub fn answer_retry_after(
         &self,
-        challenge: &str,
-        expected_did: &str,
-    ) -> Result<(), String> {
-        let mut challenges = self
-            .pending_challenges
-            .write()
-            .await;
+        client_ip: Option<std::net::IpAddr>,
+    ) -> Option<u64> {
+        self.answer_throttle
+            .record_client_attempt(client_ip)
+    }
 
-        if let Some(pending) = challenges.remove(challenge) {
-            // Check if expired
-            if chrono::Utc::now() > pending.expires_at {
-                return Err("Challenge expired".to_string());
-            }
+    /// How long `client_ip` must wait before asking for another challenge, or `None` when it
+    /// may ask now. Counts the attempt.
+    pub fn challenge_retry_after(
+        &self,
+        client_ip: Option<std::net::IpAddr>,
+    ) -> Option<u64> {
+        self.challenge_throttle
+            .record_client_attempt(client_ip)
+    }
 
-            // Check if DID matches
-            if pending.did != expected_did {
-                return Err("DID mismatch".to_string());
-            }
-
-            Ok(())
-        } else {
-            Err("Challenge not found or already used".to_string())
+    /// Record that the challenge `nonce` was answered. Returns whether it was the first
+    /// answer: of two concurrent answers to one challenge only one wins, and a replay of an
+    /// answered challenge loses. Call it only for a verified answer, so a request that does
+    /// not hold the DID's key can neither use up its challenge nor grow this set.
+    pub fn answer_challenge(
+        &self,
+        nonce: &str,
+        expires_at: chrono::DateTime<chrono::Utc>,
+    ) -> bool {
+        let mut answered = self
+            .answered_challenges
+            .lock()
+            .expect("answered challenges lock");
+        if answered.len()
+            >= self
+                .answered_sweep_at
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            let now = chrono::Utc::now();
+            answered.retain(|_, expires| *expires > now);
+            self.answered_sweep_at.store(
+                PRUNE_ANSWERED_AT.max(
+                    answered
+                        .len()
+                        .saturating_mul(2),
+                ),
+                std::sync::atomic::Ordering::Relaxed,
+            );
         }
-    }
-
-    /// [`Self::take_pending_challenge`] for an answer that may wait before it is checked: the
-    /// challenge is only held, and goes back to the store unless the answer uses it up
-    /// ([`HeldChallenge`]).
-    pub async fn hold_pending_challenge(
-        &self,
-        did: &str,
-    ) -> Option<HeldChallenge> {
-        let pending = self
-            .take_pending_challenge(did)
-            .await?;
-        Some(HeldChallenge {
-            pending: Some(pending),
-            pending_challenges: Arc::clone(&self.pending_challenges),
-        })
-    }
-
-    /// Consume the most recently issued pending challenge for `did`. Returns
-    /// the pending challenge on hit (removing it from the pending set) or
-    /// `None` when no challenge is pending. Newer challenges shadow older
-    /// ones — the one with the latest `created_at` wins so a client that
-    /// re-issued a challenge does not accidentally reuse a stale one. Older
-    /// pending challenges for the same DID are dropped on the same call
-    /// (single-use semantics per DID) so a caller cannot bank a pool of
-    /// challenges.
-    pub async fn take_pending_challenge(
-        &self,
-        did: &str,
-    ) -> Option<PendingChallenge> {
-        let mut challenges = self
-            .pending_challenges
-            .write()
-            .await;
-        let matching: Vec<String> = challenges
-            .iter()
-            .filter(|(_, p)| p.did == did)
-            .map(|(k, _)| k.clone())
-            .collect();
-        if matching.is_empty() {
-            return None;
+        if expires_at <= chrono::Utc::now() {
+            return false;
         }
-        let mut pending: Vec<PendingChallenge> = matching
-            .iter()
-            .filter_map(|k| challenges.remove(k))
-            .collect();
-        pending.sort_by_key(|p| p.created_at);
-        pending.pop()
+        answered
+            .insert(nonce.to_string(), expires_at)
+            .is_none()
     }
 
     /// Create a new session bound to the view it was minted on. Returns the session
@@ -429,14 +398,10 @@ impl DidAuthSessionStore {
             tracing::info!("Cleaned up {} expired DID auth session(s)", expired_ids.len());
         }
 
-        // Clean up challenges (in-memory only)
-        {
-            let mut challenges = self
-                .pending_challenges
-                .write()
-                .await;
-            challenges.retain(|_, challenge| now <= challenge.expires_at);
-        }
+        self.answered_challenges
+            .lock()
+            .expect("answered challenges lock")
+            .retain(|_, expires| *expires > now);
     }
 
     /// Get session count (for monitoring)
@@ -448,96 +413,14 @@ impl DidAuthSessionStore {
             .len()
     }
 
-    /// Get pending challenge count (for monitoring)
+    /// Get answered challenge count (for monitoring)
     #[allow(dead_code)]
-    pub async fn pending_challenge_count(&self) -> usize {
-        self.pending_challenges
-            .read()
-            .await
+    pub fn answered_challenge_count(&self) -> usize {
+        self.answered_challenges
+            .lock()
+            .expect("answered challenges lock")
             .len()
     }
-}
-
-/// A pending challenge an answer took ([`DidAuthSessionStore::hold_pending_challenge`]) and has not
-/// been checked against yet. Dropped before [`Self::use_up`], because the answer was refused before
-/// it was checked or its request ended while it waited, such as when its client disconnected, the
-/// challenge goes back to the store unless it has expired, so the same signed answer can be sent
-/// again. An answer that is checked uses the challenge up first, so it cannot be sent twice.
-#[must_use = "a held challenge goes back to the store when it is dropped"]
-pub struct HeldChallenge {
-    /// `None` only once the challenge is used up or given back.
-    pending: Option<PendingChallenge>,
-    pending_challenges: Arc<RwLock<HashMap<String, PendingChallenge>>>,
-}
-
-impl HeldChallenge {
-    /// The challenge held.
-    pub fn pending(&self) -> &PendingChallenge {
-        self.pending
-            .as_ref()
-            .expect("a challenge is held until it is used up or given back")
-    }
-
-    /// Use the challenge up, for an answer that is checked now: whatever the outcome, it does not
-    /// go back to the store.
-    pub fn use_up(mut self) -> PendingChallenge {
-        self.pending
-            .take()
-            .expect("a challenge is held until it is used up or given back")
-    }
-
-    /// Give the challenge back now, for an answer refused before it was checked, waiting for the
-    /// store while another request uses it. The challenge stays held until the store is free, so
-    /// it still goes back if the wait ends early.
-    pub async fn give_back(mut self) {
-        let mut challenges = self
-            .pending_challenges
-            .write()
-            .await;
-        if let Some(pending) = self.pending.take() {
-            put_back(&mut challenges, pending);
-        }
-    }
-}
-
-impl Drop for HeldChallenge {
-    fn drop(&mut self) {
-        let Some(pending) = self.pending.take() else {
-            return;
-        };
-        // A drop cannot wait for the store: the challenge goes back at once when the store is
-        // free, else from a task as soon as it is.
-        match self
-            .pending_challenges
-            .try_write()
-        {
-            Ok(mut challenges) => put_back(&mut challenges, pending),
-            Err(_) => {
-                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                    let pending_challenges = Arc::clone(&self.pending_challenges);
-                    runtime.spawn(async move {
-                        put_back(
-                            &mut *pending_challenges
-                                .write()
-                                .await,
-                            pending,
-                        );
-                    });
-                }
-            }
-        }
-    }
-}
-
-/// Put `pending` back among `challenges`, unless it has expired.
-fn put_back(
-    challenges: &mut HashMap<String, PendingChallenge>,
-    pending: PendingChallenge,
-) {
-    if chrono::Utc::now() > pending.expires_at {
-        return;
-    }
-    challenges.insert(pending.challenge.clone(), pending);
 }
 
 impl Default for DidAuthSessionStore {
@@ -823,243 +706,152 @@ mod tests {
         assert!(!text.contains(dashboard_token), "{text}");
     }
 
-    #[tokio::test]
-    async fn take_pending_challenge_returns_none_when_no_challenge() {
-        let store = DidAuthSessionStore::new();
-        assert!(
-            store
-                .take_pending_challenge("did:example:none")
-                .await
-                .is_none()
-        );
+    impl DidAuthSessionStore {
+        fn record_answered(
+            &self,
+            nonce: &str,
+            expires_at: chrono::DateTime<chrono::Utc>,
+        ) {
+            self.answered_challenges
+                .lock()
+                .expect("answered challenges lock")
+                .insert(nonce.to_string(), expires_at);
+        }
     }
 
-    #[tokio::test]
-    async fn take_pending_challenge_removes_challenge_after_consume() {
+    #[test]
+    fn an_answer_to_a_challenge_that_has_expired_is_refused() {
         let store = DidAuthSessionStore::new();
-        let did = "did:example:alice".to_string();
-        store
-            .create_challenge(did.clone(), 60)
-            .await;
+        let past = chrono::Utc::now() - chrono::Duration::seconds(1);
+        assert!(!store.answer_challenge("late", past));
+        assert_eq!(store.answered_challenge_count(), 0);
+    }
+
+    #[test]
+    fn a_challenge_is_answered_once() {
+        let store = DidAuthSessionStore::new();
+        let expires = chrono::Utc::now() + chrono::Duration::seconds(60);
+        assert!(store.answer_challenge("nonce-a", expires));
+        assert!(!store.answer_challenge("nonce-a", expires), "a replay must lose");
+        assert!(store.answer_challenge("nonce-b", expires));
+        assert_eq!(store.answered_challenge_count(), 2);
+    }
+
+    #[test]
+    fn answered_challenges_are_dropped_once_they_would_have_expired() {
+        let store = DidAuthSessionStore::new();
+        let past = chrono::Utc::now() - chrono::Duration::seconds(1);
+        for index in 0..PRUNE_ANSWERED_AT {
+            store.record_answered(&format!("n{index}"), past);
+        }
+        let expires = chrono::Utc::now() + chrono::Duration::seconds(60);
+        assert!(store.answer_challenge("fresh", expires));
+        assert_eq!(store.answered_challenge_count(), 1);
+    }
+
+    #[test]
+    fn a_full_set_of_live_answers_is_not_swept_again_until_it_doubles() {
+        let store = DidAuthSessionStore::new();
+        let expires = chrono::Utc::now() + chrono::Duration::seconds(60);
+        for index in 0..PRUNE_ANSWERED_AT {
+            assert!(store.answer_challenge(&format!("n{index}"), expires));
+        }
+        assert!(store.answer_challenge("sweeps-and-keeps-all", expires));
+        let sweep_at = store
+            .answered_sweep_at
+            .load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(sweep_at, 2 * PRUNE_ANSWERED_AT);
+        let past = chrono::Utc::now() - chrono::Duration::seconds(1);
+        for index in 0..(sweep_at - PRUNE_ANSWERED_AT - 1) {
+            store.record_answered(&format!("late{index}"), past);
+        }
+        assert_eq!(store.answered_challenge_count(), sweep_at);
+    }
+
+    #[test]
+    fn answers_are_counted_apart_from_challenge_requests() {
+        let cfg = crate::config::types::LoginThrottleConfig {
+            enabled: true,
+            per_ip: crate::config::types::RateLimitConfig {
+                requests: 2,
+                window_secs: 60,
+                burst: None,
+            },
+        };
+        let store = DidAuthSessionStore::new().with_throttle(&cfg);
+        let ip: Option<std::net::IpAddr> = Some("203.0.113.9".parse().unwrap());
+        for _ in 0..2 {
+            assert!(
+                store
+                    .challenge_retry_after(ip)
+                    .is_none()
+            );
+        }
         assert!(
             store
-                .take_pending_challenge(&did)
-                .await
+                .challenge_retry_after(ip)
                 .is_some()
         );
-        assert!(
-            store
-                .take_pending_challenge(&did)
-                .await
-                .is_none(),
-            "second take must find nothing"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_held_challenge_goes_back_when_given_back_or_dropped_and_not_once_used_up() {
-        let store = DidAuthSessionStore::new();
-        let did = "did:example:carol".to_string();
-        let challenge = store
-            .create_challenge(did.clone(), 60)
-            .await;
-
-        let held = store
-            .hold_pending_challenge(&did)
-            .await
-            .unwrap();
-        assert_eq!(held.pending().challenge, challenge);
-        assert_eq!(
-            store
-                .pending_challenge_count()
-                .await,
-            0,
-            "a held challenge is out of the store"
-        );
-        held.give_back().await;
-        assert_eq!(
-            store
-                .pending_challenge_count()
-                .await,
-            1,
-            "a given back challenge is in the store"
-        );
-
-        drop(
-            store
-                .hold_pending_challenge(&did)
-                .await
-                .unwrap(),
-        );
-        assert_eq!(
-            store
-                .pending_challenge_count()
-                .await,
-            1,
-            "a dropped hold gives its challenge back"
-        );
-
-        let used = store
-            .hold_pending_challenge(&did)
-            .await
-            .unwrap()
-            .use_up();
-        assert_eq!(used.challenge, challenge);
-        assert_eq!(
-            store
-                .pending_challenge_count()
-                .await,
-            0,
-            "a used up challenge does not go back"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_hold_dropped_while_the_store_is_busy_gives_its_challenge_back_once_it_is_free() {
-        let store = DidAuthSessionStore::new();
-        let did = "did:example:dave".to_string();
-        store
-            .create_challenge(did.clone(), 60)
-            .await;
-        let held = store
-            .hold_pending_challenge(&did)
-            .await
-            .unwrap();
-
-        let busy = store
-            .pending_challenges
-            .write()
-            .await;
-        drop(held);
-        drop(busy);
-        for _ in 0..10 {
-            tokio::task::yield_now().await;
-        }
-
-        assert_eq!(
-            store
-                .pending_challenge_count()
-                .await,
-            1
-        );
-    }
-
-    #[tokio::test]
-    async fn a_give_back_that_ends_while_the_store_is_busy_still_gives_the_challenge_back() {
-        let store = DidAuthSessionStore::new();
-        let did = "did:example:frank".to_string();
-        store
-            .create_challenge(did.clone(), 60)
-            .await;
-        let held = store
-            .hold_pending_challenge(&did)
-            .await
-            .unwrap();
-        let busy = store
-            .pending_challenges
-            .write()
-            .await;
-
-        let giving_back = tokio::spawn(held.give_back());
-        for _ in 0..10 {
-            tokio::task::yield_now().await;
-        }
-        giving_back.abort();
-        assert!(
-            giving_back
-                .await
-                .unwrap_err()
-                .is_cancelled()
-        );
-        drop(busy);
-        for _ in 0..10 {
-            tokio::task::yield_now().await;
-        }
-
-        assert_eq!(
-            store
-                .pending_challenge_count()
-                .await,
-            1
-        );
-    }
-
-    #[tokio::test]
-    async fn an_expired_held_challenge_does_not_go_back() {
-        let store = DidAuthSessionStore::new();
-        let did = "did:example:erin".to_string();
-        for give_back in [true, false] {
-            store
-                .create_challenge(did.clone(), 60)
-                .await;
-            let mut held = store
-                .hold_pending_challenge(&did)
-                .await
-                .unwrap();
-            if let Some(pending) = held.pending.as_mut() {
-                pending.expires_at = chrono::Utc::now() - chrono::Duration::seconds(1);
-            }
-
-            if give_back {
-                held.give_back().await;
-            } else {
-                drop(held);
-            }
-
-            assert_eq!(
+        for _ in 0..2 {
+            assert!(
                 store
-                    .pending_challenge_count()
-                    .await,
-                0,
-                "given back: {give_back}"
+                    .answer_retry_after(ip)
+                    .is_none()
+            );
+        }
+        assert!(
+            store
+                .answer_retry_after(ip)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn challenge_requests_are_unlimited_until_a_throttle_is_enabled() {
+        let store = DidAuthSessionStore::new();
+        let ip: Option<std::net::IpAddr> = Some("203.0.113.9".parse().unwrap());
+        for _ in 0..200 {
+            assert!(
+                store
+                    .challenge_retry_after(ip)
+                    .is_none()
             );
         }
     }
 
-    #[tokio::test]
-    async fn take_pending_challenge_picks_newest_and_drops_older() {
-        let store = DidAuthSessionStore::new();
-        let did = "did:example:bob".to_string();
-        let first = store
-            .create_challenge(did.clone(), 60)
-            .await;
-        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-        let second = store
-            .create_challenge(did.clone(), 60)
-            .await;
-        let taken = store
-            .take_pending_challenge(&did)
-            .await
-            .unwrap();
-        assert_eq!(taken.challenge, second, "must pick the newest challenge");
-        assert_ne!(taken.challenge, first);
+    #[test]
+    fn an_enabled_throttle_limits_one_client_address_to_its_per_ip_limit() {
+        let cfg = crate::config::types::LoginThrottleConfig {
+            enabled: true,
+            per_ip: crate::config::types::RateLimitConfig {
+                requests: 3,
+                window_secs: 60,
+                burst: None,
+            },
+        };
+        let store = DidAuthSessionStore::new().with_throttle(&cfg);
+        let ip: Option<std::net::IpAddr> = Some("203.0.113.9".parse().unwrap());
+        let other: Option<std::net::IpAddr> = Some(
+            "203.0.113.10"
+                .parse()
+                .unwrap(),
+        );
+        for _ in 0..3 {
+            assert!(
+                store
+                    .challenge_retry_after(ip)
+                    .is_none()
+            );
+        }
         assert!(
             store
-                .take_pending_challenge(&did)
-                .await
-                .is_none(),
-            "older challenge must be dropped on the same call"
+                .challenge_retry_after(ip)
+                .is_some()
         );
-    }
-
-    #[tokio::test]
-    async fn take_pending_challenge_scopes_by_did() {
-        let store = DidAuthSessionStore::new();
-        store
-            .create_challenge("did:example:alice".to_string(), 60)
-            .await;
-        store
-            .create_challenge("did:example:bob".to_string(), 60)
-            .await;
-        let alice = store
-            .take_pending_challenge("did:example:alice")
-            .await
-            .unwrap();
-        assert_eq!(alice.did, "did:example:alice");
-        let bob = store
-            .take_pending_challenge("did:example:bob")
-            .await
-            .unwrap();
-        assert_eq!(bob.did, "did:example:bob");
+        assert!(
+            store
+                .challenge_retry_after(other)
+                .is_none()
+        );
     }
 }
