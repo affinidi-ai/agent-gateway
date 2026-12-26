@@ -1,0 +1,20 @@
+branch: fix/transit-response-policy-reads-streams
+changes:
+  added: []
+  changed: []
+  fixed: []
+  removed: []
+  security:
+    - timestamp: '2026-12-26T11:05:13Z'
+      title: Read event stream answers in a Transit Point's response policy
+      description: >-
+        A Transit Point's response policy saw no body when its Target answered with an event
+        stream, so a rule on the answer's content never matched it. The policy is now evaluated on
+        each event of a buffered event stream, with the event's JSON as input.response.body, as a
+        surface's response policy reads a stream received over Fabric, and the answer gets one
+        decision: the first deny or one allow. The managed agent then gets only the stream's data
+        and event lines; comments, id, retry and any other line are dropped. A stream with an
+        event that is not a JSON object, or a stream that is not UTF-8, is refused with 403 and
+        recorded as unreadable_event_stream. A Transit Point without a response policy relays the
+        answer unchanged, and a modern MCP response is checked as before.
+  breaking: []

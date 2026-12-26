@@ -4017,7 +4017,7 @@ pub(crate) fn transit_point_path(
 
 /// The URL managed agent `agent_name` calls Transit Point `transit_point` at,
 /// once the gateway's outbound listener is ready.
-async fn transit_point_url(
+pub(crate) async fn transit_point_url(
     world: &mut SurfaceWorld,
     agent_name: &str,
     transit_point: &str,

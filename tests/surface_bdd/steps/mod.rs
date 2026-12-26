@@ -51,6 +51,7 @@ pub mod then;
 pub mod trace_context;
 pub mod traffic_mirroring;
 pub mod transit_point_identity;
+pub mod transit_point_response_policy;
 pub mod trust_agent_connection_key_rotation;
 pub mod trust_agent_context_did;
 pub mod trust_agent_control_key_rotation;

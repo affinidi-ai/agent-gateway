@@ -5001,12 +5001,58 @@ async fn transit_response_policy_attestation(
     }
 }
 
+/// What a Transit Point's response policy reads of a buffered Target answer
+/// with `status`, `content_type` and `body`, and the body the managed agent
+/// gets when the policy allows it. A JSON answer and an empty one are read
+/// whole and go on as sent. An answer framed as an event stream is cut down to
+/// the lines a caller receives and read event by event, each event's JSON as
+/// the body, as on an Access Point
+/// ([`crate::proxy::response_policy::answer_contexts`]), under the content
+/// type the Target sent; a stream with no data event is read once, with no
+/// body. `Err` is the reason a stream that cannot be read is refused with.
+fn transit_answer_for_response_policy(
+    status: StatusCode,
+    content_type: Option<&str>,
+    body: &Bytes,
+) -> Result<(Vec<crate::proxy::response_policy::ResponseContext>, Bytes), &'static str> {
+    use crate::proxy::response_policy::{ResponseContext, UNREADABLE_EVENT_REASON, answer_contexts};
+
+    let whole = |body: Option<serde_json::Value>| ResponseContext {
+        status_code: status.as_u16(),
+        body,
+        content_type: content_type.map(str::to_string),
+        is_error: status.is_client_error() || status.is_server_error(),
+        method: None,
+    };
+    let json = if body.is_empty() {
+        None
+    } else {
+        serde_json::from_slice::<serde_json::Value>(body).ok()
+    };
+    if body.is_empty() || json.is_some() || !content_type.is_some_and(crate::mcp::sse_transport::is_sse_content_type) {
+        return Ok((vec![whole(json)], body.clone()));
+    }
+    let mut stream = std::str::from_utf8(body)
+        .map_err(|_| UNREADABLE_EVENT_REASON)?
+        .to_string();
+    let mut events = answer_contexts(status.as_u16(), &mut stream, content_type).ok_or(UNREADABLE_EVENT_REASON)?;
+    for event in &mut events {
+        event.content_type = content_type.map(str::to_string);
+    }
+    if events.is_empty() {
+        events.push(whole(None));
+    }
+    Ok((events, Bytes::from(stream)))
+}
+
 /// Per-Transit-Point Response OPA Policy.
 ///
 /// Evaluated against the upstream's response after `step_forward_request`
-/// returns. Engine key: `response:transit:{config_id}:{alias}`. Allows by
-/// default when no policy is configured. Fail-closed (denies) on any
-/// engine/serialization error.
+/// returns, on each part [`transit_answer_for_response_policy`] gives, with one
+/// decision recorded for the answer. Engine key:
+/// `response:transit:{config_id}:{alias}`. Allows by default when no policy is
+/// configured. Fail-closed (denies) on any engine/serialization error and on
+/// an answer it cannot read. Returns the body the managed agent gets.
 fn step_transit_point_response_policy(
     state: &OutboundProxyState,
     ctx: &mut OutboundPipelineContext,
@@ -5014,14 +5060,14 @@ fn step_transit_point_response_policy(
     body_bytes: &Bytes,
     headers: &reqwest::header::HeaderMap,
     response_policy: &crate::policies::PolicyAttestation,
-) -> Result<(), OutboundPipelineError> {
+) -> Result<Bytes, OutboundPipelineError> {
     let Some(def_id) = ctx
         .virtual_channel
         .response_policy
         .as_ref()
         .map(|p| &p.policy_definition_id)
     else {
-        return Ok(());
+        return Ok(body_bytes.clone());
     };
 
     let Some(pm) = state.policy_manager.as_ref() else {
@@ -5049,51 +5095,35 @@ fn step_transit_point_response_policy(
     }
 
     use crate::proxy::response_policy::{
-        CallerContext as RpCallerContext, ResponseContext, ResponsePolicyInput, SurfaceContext,
+        CallerContext as RpCallerContext, ResponsePolicyDecision, ResponsePolicyInput, SurfaceContext,
         evaluate_response_policy,
     };
 
-    let body_json: Option<serde_json::Value> = if body_bytes.is_empty() {
-        None
-    } else {
-        serde_json::from_slice(body_bytes).ok()
-    };
     let content_type = headers
         .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
+        .and_then(|v| v.to_str().ok());
+    let answer = transit_answer_for_response_policy(status, content_type, body_bytes);
 
-    let input = ResponsePolicyInput::new(
-        ResponseContext {
-            status_code: status.as_u16(),
-            body: body_json,
-            content_type,
-            is_error: status.is_client_error() || status.is_server_error(),
-            method: None,
+    let policy_caller = RpCallerContext {
+        did: match &ctx.resolved_identity {
+            ProtectedAgentIdentity::Managed { did, .. } => Some(did.clone()),
+            ProtectedAgentIdentity::Anonymous => None,
         },
-        RpCallerContext {
-            did: match &ctx.resolved_identity {
-                ProtectedAgentIdentity::Managed { did, .. } => Some(did.clone()),
-                ProtectedAgentIdentity::Anonymous => None,
-            },
-            identity_source: None,
-            dna_uai: None,
-        },
-        SurfaceContext {
-            id: config_id.to_string(),
-            name: ctx.surface.name.clone(),
-            protocol: format!("{:?}", ctx.surface.channel_protocol()).to_lowercase(),
-        },
-    )
-    .for_transit_point(
-        outbound_transit_context(ctx),
-        ctx.authenticated_identity
-            .as_ref()
-            .map(crate::surface_context::SourceAuthContext::from),
-        outbound_extension_identity(ctx),
-    );
+        identity_source: None,
+        dna_uai: None,
+    };
+    let policy_surface = SurfaceContext {
+        id: config_id.to_string(),
+        name: ctx.surface.name.clone(),
+        protocol: format!("{:?}", ctx.surface.channel_protocol()).to_lowercase(),
+    };
+    let transit = outbound_transit_context(ctx);
+    let source_auth = ctx
+        .authenticated_identity
+        .as_ref()
+        .map(crate::surface_context::SourceAuthContext::from);
+    let extension_identity = outbound_extension_identity(ctx);
 
-    let decision = evaluate_response_policy(pm.as_ref(), &policy_key, input);
     let caller = outbound_caller(ctx);
     let audit = OutboundPolicyAudit {
         scope: crate::observability::PolicyScope::Response,
@@ -5115,6 +5145,32 @@ fn step_transit_point_response_policy(
             .as_deref(),
         caller: caller.as_ref(),
     };
+    let (responses, relayed) = match answer {
+        Ok(answer) => answer,
+        Err(reason) => {
+            audit.record(false, Some(reason));
+            warn!(
+                request_id = %ctx.trace_id,
+                alias = %ctx.virtual_channel.alias,
+                reason,
+                "Per-transit-point response OPA policy cannot read the response — blocking response"
+            );
+            return Err(OutboundPipelineError::TransitPointResponsePolicyDenied);
+        }
+    };
+    let mut decision = ResponsePolicyDecision {
+        allow: false,
+        reason: None,
+        error: Some(crate::observability::PolicyEvaluationError::EvaluationError),
+    };
+    for response in responses {
+        let input = ResponsePolicyInput::new(response, policy_caller.clone(), policy_surface.clone())
+            .for_transit_point(transit.clone(), source_auth.clone(), extension_identity.clone());
+        decision = evaluate_response_policy(pm.as_ref(), &policy_key, input);
+        if !decision.allow {
+            break;
+        }
+    }
     if !decision.allow {
         match decision.error {
             Some(error) => audit.record_error(error),
@@ -5134,7 +5190,7 @@ fn step_transit_point_response_policy(
         alias = %ctx.virtual_channel.alias,
         "Per-transit-point response OPA policy allowed"
     );
-    Ok(())
+    Ok(relayed)
 }
 
 /// `input.transit` for a Transit Point call. `caller` is the end user the
@@ -8714,7 +8770,8 @@ fn process_outbound_response_body(
     // Per-Transit-Point Response OPA Policy.
     // Independent of the inbound `target.response_policy`: filters the
     // response from THIS specific transit point before forwarding it back.
-    step_transit_point_response_policy(state, ctx, status, &body_bytes, &upstream_headers, response_policy)?;
+    let body_bytes =
+        step_transit_point_response_policy(state, ctx, status, &body_bytes, &upstream_headers, response_policy)?;
 
     // Per-Transit-Point MCP Tool Gating (tools/list leg). Hide the tools this
     // TP's firewall denies before the managed agent sees them — parity with
@@ -18282,6 +18339,205 @@ mod tests {
         );
         assert!(decide(&mut resource_caller, only_tenant), "the verified client's claims reach the response policy");
         assert!(!decide(&mut anonymous, only_tenant));
+    }
+
+    const DENY_A_SECRET: &str = "default allow := true\n\nallow := false if input.response.body.result.secret";
+
+    /// What the managed agent gets of a Target answer with `content_type` and
+    /// `body` on a Transit Point of `protocol`, under the response policy with
+    /// the rules `rego` or under none.
+    async fn transit_answer(
+        protocol: &str,
+        rego: Option<&str>,
+        content_type: Option<&str>,
+        body: &[u8],
+    ) -> Result<Bytes, OutboundPipelineError> {
+        let mut ctx = test_pipeline_context();
+        ctx.virtual_channel.protocol = serde_json::from_value(json!(protocol)).unwrap();
+        let mut state = test_outbound_state();
+        if let Some(rego) = rego {
+            ctx.virtual_channel
+                .response_policy = Some(serde_json::from_value(json!({"policy_definition_id": "response"})).unwrap());
+            let manager = crate::policies::SurfacePolicyManager::new();
+            let key = format!(
+                "response:transit:{}:{}",
+                ctx.surface
+                    .config_id()
+                    .unwrap_or("unknown"),
+                ctx.virtual_channel.alias
+            );
+            manager
+                .load_policy_text(&key, &format!("package surface.policy\n\n{rego}\n"))
+                .unwrap();
+            state.policy_manager = Some(Arc::new(manager));
+        }
+        let mut headers = reqwest::header::HeaderMap::new();
+        if let Some(content_type) = content_type {
+            headers.insert("content-type", content_type.parse().unwrap());
+        }
+        let response = process_outbound_response_body(
+            &state,
+            &mut ctx,
+            StatusCode::OK,
+            headers,
+            Bytes::copy_from_slice(body),
+            &crate::policies::PolicyAttestation::default(),
+        )?;
+        Ok(axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap())
+    }
+
+    fn refused_by_the_response_policy(answer: &Result<Bytes, OutboundPipelineError>) -> bool {
+        matches!(answer, Err(OutboundPipelineError::TransitPointResponsePolicyDenied))
+    }
+
+    /// A Transit Point's response policy reads an answer framed as an event
+    /// stream event by event, so a rule on a field of one event refuses the
+    /// answer, on every protocol and however the content type is written.
+    #[tokio::test]
+    async fn a_transit_point_response_policy_reads_each_event_of_a_streamed_answer() {
+        let working = r#"data: {"jsonrpc":"2.0","id":1,"result":{"kind":"status-update"}}"#;
+        let secret = r#"data: {"jsonrpc":"2.0","id":1,"result":{"kind":"message","secret":"s3cr3t"}}"#;
+        let message = r#"data: {"jsonrpc":"2.0","id":1,"result":{"kind":"message"}}"#;
+        for protocol in ["a2a", "ap2", "mcp", "http"] {
+            for content_type in ["text/event-stream", "text/event-stream; charset=utf-8", "Text/Event-Stream"] {
+                let refused = transit_answer(
+                    protocol,
+                    Some(DENY_A_SECRET),
+                    Some(content_type),
+                    format!("{working}\n\n{secret}\n\n").as_bytes(),
+                )
+                .await;
+                assert!(refused_by_the_response_policy(&refused), "{protocol} {content_type}: {refused:?}");
+
+                let stream = format!("{working}\n\n{message}\n\n");
+                let passed = transit_answer(protocol, Some(DENY_A_SECRET), Some(content_type), stream.as_bytes()).await;
+                assert_eq!(passed.unwrap(), stream, "{protocol} {content_type}");
+            }
+        }
+        let split = "data: {\"result\":\r\ndata: {\"secret\": \"s3cr3t\"}}\r\n\r\n";
+        let refused = transit_answer("a2a", Some(DENY_A_SECRET), Some("text/event-stream"), split.as_bytes()).await;
+        assert!(refused_by_the_response_policy(&refused), "an event's data lines are read as one: {refused:?}");
+    }
+
+    /// Each event reaches the response policy as an answer of its own: the
+    /// event's JSON as the body, beside the Target's status and content type
+    /// and the caller of the call, and as an error answer when it carries a
+    /// JSON-RPC error.
+    #[tokio::test]
+    async fn a_transit_point_response_policy_sees_an_event_as_an_answer_of_its_own() {
+        let only_this_answer = "default allow := false\n\nallow if {\n    \
+                                input.response.body.result.kind == \"message\"\n    \
+                                input.response.status_code == 200\n    \
+                                input.response.content_type == \"text/event-stream; charset=utf-8\"\n    \
+                                input.response.is_error == false\n    \
+                                input.transit.caller.verification == \"anonymous\"\n}";
+        let message = "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"kind\":\"message\"}}\n\n";
+        let passed =
+            transit_answer("a2a", Some(only_this_answer), Some("text/event-stream; charset=utf-8"), message.as_bytes())
+                .await;
+        assert_eq!(passed.unwrap(), message);
+
+        let refuse_errors = "default allow := true\n\nallow := false if input.response.is_error";
+        let error = "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32001,\"message\":\"no\"}}\n\n";
+        let refused = transit_answer("a2a", Some(refuse_errors), Some("text/event-stream"), error.as_bytes()).await;
+        assert!(refused_by_the_response_policy(&refused), "{refused:?}");
+    }
+
+    /// Under a response policy the managed agent gets only the lines of a
+    /// streamed answer the policy read: its `data` and `event` fields and the
+    /// blank lines that end its events.
+    #[tokio::test]
+    async fn a_transit_point_response_policy_hands_on_only_the_stream_lines_it_read() {
+        let stream = ": note\r\nid: 7\r\nretry: 100\r\nevent: message\r\n\
+                      data: {\"result\":{\"kind\":\"message\"}}\r\n\r\n";
+        let passed = transit_answer("a2a", Some(DENY_A_SECRET), Some("text/event-stream"), stream.as_bytes()).await;
+        assert_eq!(passed.unwrap(), "event: message\ndata: {\"result\":{\"kind\":\"message\"}}\n\n");
+    }
+
+    /// A streamed answer a response policy cannot read is refused: an event
+    /// whose data is not a JSON object, a stream that is not UTF-8, and a body
+    /// that holds no event. A stream of keep-alives alone still meets the
+    /// policy, which reads no body.
+    #[tokio::test]
+    async fn a_transit_point_response_policy_refuses_a_stream_it_cannot_read() {
+        let allow_all = "default allow := true";
+        let unreadable: &[&[u8]] = &[
+            b"data: not json\n\n",
+            b"data: [1, 2]\n\n",
+            b"data: \"text\"\n\n",
+            b"data: {\"result\":{}}\n\ndata: not json\n\n",
+            b"data: {\"result\":{}}\n\n\xff\xfe\n\n",
+            b"<html>not a stream</html>",
+        ];
+        for body in unreadable {
+            let refused = transit_answer("a2a", Some(allow_all), Some("text/event-stream"), body).await;
+            assert!(refused_by_the_response_policy(&refused), "{:?}: {refused:?}", String::from_utf8_lossy(body));
+        }
+
+        let keep_alive = b": keep-alive\n\n";
+        let passed = transit_answer("a2a", Some(allow_all), Some("text/event-stream"), keep_alive).await;
+        assert_eq!(passed.unwrap(), "\n");
+        let only_bodies = "default allow := false\n\nallow if input.response.body";
+        let refused = transit_answer("a2a", Some(only_bodies), Some("text/event-stream"), keep_alive).await;
+        assert!(refused_by_the_response_policy(&refused), "{refused:?}");
+    }
+
+    /// A JSON answer reaches the response policy whole and goes on unchanged,
+    /// whatever content type the Target gives it, and an empty answer reaches
+    /// it with no body.
+    #[tokio::test]
+    async fn a_transit_point_response_policy_reads_a_json_answer_whole() {
+        let secret = br#"{"jsonrpc":"2.0","id":1,"result":{"kind":"message","secret":"s3cr3t"}}"#;
+        let message = br#"{ "jsonrpc": "2.0", "id": 1, "result": { "kind": "message" } }"#;
+        for protocol in ["a2a", "mcp", "http"] {
+            for content_type in [
+                Some("application/json"),
+                Some("application/json; charset=utf-8"),
+                Some("text/event-stream"),
+                Some("text/plain"),
+                None,
+            ] {
+                let refused = transit_answer(protocol, Some(DENY_A_SECRET), content_type, secret).await;
+                assert!(refused_by_the_response_policy(&refused), "{protocol} {content_type:?}: {refused:?}");
+                let passed = transit_answer(protocol, Some(DENY_A_SECRET), content_type, message).await;
+                assert_eq!(passed.unwrap(), &message[..], "{protocol} {content_type:?}");
+            }
+        }
+
+        let only_without_a_body = "default allow := false\n\nallow if not input.response.body";
+        let passed = transit_answer("a2a", Some(only_without_a_body), None, b"").await;
+        assert_eq!(passed.unwrap(), "");
+        let refused = transit_answer("a2a", Some(only_without_a_body), Some("application/json"), message).await;
+        assert!(refused_by_the_response_policy(&refused), "{refused:?}");
+    }
+
+    /// Without a response policy a Transit Point hands on whatever its Target
+    /// sent, byte for byte: a stream with its comments and ids, a stream whose
+    /// events are not JSON, and a body that is neither JSON nor a stream.
+    #[tokio::test]
+    async fn a_transit_point_without_a_response_policy_hands_on_any_answer_unchanged() {
+        let answers: &[(Option<&str>, &[u8])] = &[
+            (
+                Some("text/event-stream"),
+                b": note\r\nid: 7\r\nretry: 100\r\nevent: message\r\ndata: {\"result\":{\"secret\":\"s3cr3t\"}}\r\n\r\n\
+                  data: not json\n\n",
+            ),
+            (Some("text/event-stream"), b": keep-alive\n\n"),
+            (Some("application/json"), b"{\"result\":{\"secret\":\"s3cr3t\"}}"),
+            (Some("application/json"), b"not json"),
+            (Some("text/plain"), b"plain text"),
+            (Some("application/octet-stream"), b"\xff\xfe\x00binary"),
+            (None, b"no content type"),
+            (None, b""),
+        ];
+        for protocol in ["a2a", "mcp", "http"] {
+            for (content_type, body) in answers {
+                let passed = transit_answer(protocol, None, *content_type, body).await;
+                assert_eq!(passed.unwrap(), *body, "{protocol} {content_type:?}");
+            }
+        }
     }
 
     #[test]
