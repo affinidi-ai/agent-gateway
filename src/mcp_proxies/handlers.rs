@@ -465,7 +465,7 @@ async fn parsed_catalogs(proxy: &McpProxy) -> Result<RegisteredCatalogs, String>
         .get_or_try_init(|| {
             let proxy = proxy.clone();
             async move {
-                tokio::task::spawn_blocking(move || parse_catalogs(&proxy))
+                super::spec_parse::on_a_parse_slot(move || parse_catalogs(&proxy))
                     .await
                     .map_err(|error| format!("Failed to parse OpenAPI spec: {error}"))?
             }
@@ -1769,7 +1769,7 @@ pub async fn validate_openapi_spec(
 ) -> Result<Json<ValidateSpecResponse>, (StatusCode, String)> {
     // Try to parse the YAML
     let spec = request.openapi_spec;
-    let parsed = tokio::task::spawn_blocking(move || super::spec_parse::parse_spec(&spec))
+    let parsed = super::spec_parse::on_a_parse_slot(move || super::spec_parse::parse_spec(&spec))
         .await
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Failed to parse OpenAPI spec".to_string()))?;
     let openapi_json: serde_json::Value = match parsed {

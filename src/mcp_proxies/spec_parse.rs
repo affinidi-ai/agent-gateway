@@ -7,6 +7,7 @@ use std::fmt;
 use serde::Deserialize;
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value};
+use tokio::sync::Semaphore;
 
 /// The largest spec parsed, in bytes: the management API's request body limit.
 const MAX_SPEC_BYTES: usize = 2 * 1024 * 1024;
@@ -38,9 +39,57 @@ impl fmt::Display for SpecParseError {
 /// Parses `spec` as YAML, JSON included, into the JSON value `serde_yaml` would give, or refuses
 /// it when it is over [`MAX_SPEC_BYTES`] or its parsed form would hold more than
 /// [`MAX_SPEC_NODES`] values and keys or [`MAX_SPEC_TEXT_BYTES`] of text. The parse stops at the
-/// first value past the budget. It runs on the calling thread: call it on the blocking pool.
+/// first value past the budget. It runs on the calling thread: call it through
+/// [`on_a_parse_slot`].
 pub(super) fn parse_spec(spec: &str) -> Result<Value, SpecParseError> {
     parse_within(spec, Limits::SPEC)
+}
+
+/// The most spec parses that run at once, across the process. The budget bounds each parse on
+/// its own (on the order of 100 MB at the most); this bounds them together, so many requests
+/// at once cannot add up past what the host has.
+const MAX_CONCURRENT_PARSES: usize = 4;
+
+/// One slot for each spec parse running now: [`on_a_parse_slot`] holds one while it parses.
+static PARSE_SLOTS: Semaphore = Semaphore::const_new(MAX_CONCURRENT_PARSES);
+
+/// A spec parse that did not run to its end: its task panicked or was cancelled.
+#[derive(Debug)]
+pub(super) struct ParseNotRun;
+
+impl fmt::Display for ParseNotRun {
+    fn fmt(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+    ) -> fmt::Result {
+        f.write_str("the parse did not run to its end")
+    }
+}
+
+/// Runs `parse`, work that parses a spec, on the blocking pool once one of the
+/// [`MAX_CONCURRENT_PARSES`] parse slots is free, and keeps the slot until `parse` returns. A
+/// caller waits for a slot rather than being refused; meanwhile it holds only its request,
+/// which the management API's body limit bounds.
+pub(super) async fn on_a_parse_slot<T: Send + 'static>(
+    parse: impl FnOnce() -> T + Send + 'static
+) -> Result<T, ParseNotRun> {
+    on_a_slot(&PARSE_SLOTS, parse).await
+}
+
+async fn on_a_slot<T: Send + 'static>(
+    slots: &'static Semaphore,
+    parse: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, ParseNotRun> {
+    let slot = slots
+        .acquire()
+        .await
+        .map_err(|_| ParseNotRun)?;
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        parse()
+    })
+    .await
+    .map_err(|_| ParseNotRun)
 }
 
 #[derive(Clone, Copy)]
@@ -289,10 +338,42 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        Limits, MAX_SPEC_BYTES, MAX_SPEC_NODES, MAX_SPEC_TEXT_BYTES, SpecParseError, parse_spec, parse_within,
+        Limits, MAX_SPEC_BYTES, MAX_SPEC_NODES, MAX_SPEC_TEXT_BYTES, SpecParseError, on_a_slot, parse_spec,
+        parse_within,
     };
     use crate::mcp_proxies::handlers::{McpServerManager, ValidateSpecRequest, validate_openapi_spec};
     use crate::mcp_proxies::types::McpProxy;
+
+    /// Parses started together run at most as many at a time as there are slots, and each
+    /// one runs.
+    #[tokio::test]
+    async fn parses_beyond_the_free_slots_wait_for_one() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let slots: &'static tokio::sync::Semaphore = Box::leak(Box::new(tokio::sync::Semaphore::new(2)));
+        let running = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        let parses: Vec<_> = (0..8)
+            .map(|_| {
+                let (running, most) = (running.clone(), most.clone());
+                tokio::spawn(on_a_slot(slots, move || {
+                    let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                    most.fetch_max(now, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    running.fetch_sub(1, Ordering::SeqCst);
+                }))
+            })
+            .collect();
+        for parse in parses {
+            parse
+                .await
+                .expect("the task joins")
+                .expect("the parse ran");
+        }
+        assert_eq!(most.load(Ordering::SeqCst), 2);
+        assert_eq!(slots.available_permits(), 2);
+    }
 
     const WEATHER_SPEC: &str = include_str!("../../tests/bdd_support/fixtures/weather-openapi.yaml");
     const BASE_URL: &str = "https://203.0.113.10";

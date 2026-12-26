@@ -14,5 +14,6 @@ changes:
         does not load a stored proxy whose spec is past these limits (it logs
         a warning). The refusal says only that the spec is too large or too
         complex. The validate route now parses the spec on the blocking pool,
-        as create and update already did.
+        as create and update already did, and at most four specs are parsed
+        at a time across the gateway; a request beyond that waits for a slot.
   breaking: []

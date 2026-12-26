@@ -1214,7 +1214,8 @@ An MCP proxy's OpenAPI spec, YAML or JSON, is at most 2 MiB, and its parsed form
 holds at most 1,000,000 values and mapping keys and 8 MiB of text. Validate,
 create and update refuse a spec past these limits as too large or too complex,
 and the gateway does not load a stored proxy whose spec is past them (it logs a
-warning). The spec is parsed on the blocking pool.
+warning). The spec is parsed on the blocking pool, at most four specs at a time
+across the gateway; a request beyond that waits for a free slot.
 
 In the dashboard, the Add MCP Proxy wizard and the proxy's Routing tab carry an
 "Also serve on its own route (no sign-in)" switch (on by default, matching the
