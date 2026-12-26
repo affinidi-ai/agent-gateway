@@ -1,0 +1,18 @@
+branch: roland/fix/bound-mcp-proxy-spec-parsing
+changes:
+  added: []
+  changed: []
+  fixed: []
+  removed: []
+  security:
+    - timestamp: '2026-12-26T22:39:00Z'
+      title: Bound the work of parsing an MCP Proxy's OpenAPI spec
+      description: >-
+        The gateway now refuses an MCP Proxy's OpenAPI spec over 2 MiB, or one
+        whose parsed form would hold more than 1,000,000 values and keys or
+        8 MiB of text, when it validates, creates or updates the proxy, and
+        does not load a stored proxy whose spec is past these limits (it logs
+        a warning). The refusal says only that the spec is too large or too
+        complex. The validate route now parses the spec on the blocking pool,
+        as create and update already did.
+  breaking: []

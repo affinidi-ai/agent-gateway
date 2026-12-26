@@ -541,8 +541,8 @@ fn parse_catalogs(proxy: &McpProxy) -> Result<RegisteredCatalogs, String> {
             .entry(proxy.id.clone())
             .or_default() += 1;
     }
-    let openapi_json: serde_json::Value =
-        serde_yaml::from_str(&proxy.openapi_spec).map_err(|e| format!("Failed to parse OpenAPI spec: {}", e))?;
+    let openapi_json: serde_json::Value = super::spec_parse::parse_spec(&proxy.openapi_spec)
+        .map_err(|e| format!("Failed to parse OpenAPI spec: {}", e))?;
     let base_url = Url::parse(&proxy.base_url).map_err(|e| format!("Invalid base URL: {}", e))?;
     let mut server = McpServer::builder()
         .openapi_spec(openapi_json)
@@ -1768,7 +1768,11 @@ pub async fn validate_openapi_spec(
     Json(request): Json<ValidateSpecRequest>
 ) -> Result<Json<ValidateSpecResponse>, (StatusCode, String)> {
     // Try to parse the YAML
-    let openapi_json: serde_json::Value = match serde_yaml::from_str(&request.openapi_spec) {
+    let spec = request.openapi_spec;
+    let parsed = tokio::task::spawn_blocking(move || super::spec_parse::parse_spec(&spec))
+        .await
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Failed to parse OpenAPI spec".to_string()))?;
+    let openapi_json: serde_json::Value = match parsed {
         Ok(json) => json,
         Err(e) => {
             return Ok(Json(ValidateSpecResponse {
