@@ -693,7 +693,7 @@ Read when `auth_mode = "saml"`. Ignored otherwise.
 | Identity provider | `idp_entity_id`, `idp_sso_url`, `idp_cert_path` |
 | Service provider | `sp_entity_id`, `sp_acs_url`, `sp_key_path`, `sp_cert_path` |
 | Security | `sign_requests` |
-| Sign-in throttle | `login_throttle`: `enabled` (default `false`) and `per_ip` `{requests, window_secs}` (default 20 per 60 seconds) per client IP for `/saml/login`. Behind a load balancer, set `client_ip.trusted_proxies` in `gateway.json` first. `/saml/login` answers only a page the person opens: a request whose `Sec-Fetch-Dest` header is present and not `document`, such as an image or frame another site embeds, and a speculative load whose `Sec-Purpose` or `Purpose` header names `prefetch` or `prerender`, get a readable `400` page, logged at debug level with the reason `not_navigation`, before they count against this limit, so another site cannot spend a visitor's budget. A browser that sends none of these headers is served. |
+| Sign-in throttle | `login_throttle`: `enabled` and `per_ip` `{requests, window_secs}` (default 20 per 60 seconds) per client IP for `/saml/login`, and with a separate budget for `/saml/acs`. Left out, the throttle is on exactly when `client_ip.trusted_proxies` in `gateway.json` is set, and off otherwise with a startup warning. Behind a load balancer, set `client_ip.trusted_proxies` first. `/saml/login` answers only a page the person opens: a request whose `Sec-Fetch-Dest` header is present and not `document`, such as an image or frame another site embeds, and a speculative load whose `Sec-Purpose` or `Purpose` header names `prefetch` or `prerender`, get a readable `400` page, logged at debug level with the reason `not_navigation`, before they count against this limit, so another site cannot spend a visitor's budget. A browser that sends none of these headers is served. |
 | Claims | `attribute_mapping` from SAML claim URI to user field |
 | Roles | `role_mapping` from identity-provider role to gateway role (`administrator`, `poweruser` or `user`), and an optional `default_role` for a role with no mapping |
 | Directory | `graph_api` for Microsoft Entra ID group and profile lookup. With `fetch_avatar`, a sign-in fetches the user's profile photo after it has saved the user, raised its user events and opened the session, and before it answers the browser; each Microsoft Graph call gives up after 30 seconds, and a failure is logged and never refuses the sign-in. |
@@ -710,6 +710,13 @@ That signature must be the first in the response, sit directly in the `Response`
 and canonicalization transforms. A response carrying another `Response`, an `Assertion` below
 the top level, or the same `ID` twice is refused, so an element the identity provider signed
 for another purpose, such as an error response, can't be wrapped around a forged assertion.
+
+A response must answer a sign-in the gateway started within the last five minutes and has not
+yet completed, named in its `InResponseTo`: an `InResponseTo` in the assertion's
+`SubjectConfirmationData` must name the same sign-in, and must be there when only the
+`Assertion` is signed, because that signature does not cover the `Response`'s own. A response
+with more than 10,000 elements, more than 32 attributes on one element or more than 32
+namespace declarations in scope is refused before its signature is checked.
 
 `role_mapping` decides what an authenticated user may do. A mapping that sends an
 unexpected identity-provider role to `administrator` grants full management access, so

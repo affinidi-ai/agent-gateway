@@ -1,6 +1,6 @@
 use axum::{
     Extension, Form, Json,
-    extract::{Query, State},
+    extract::{FromRequest, Query, Request, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Redirect, Response},
 };
@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tracing::{error, info, warn};
 
-use super::service::{SamlService, TooManyPendingAuthnRequests};
+use super::service::{SamlService, SamlVerificationBusy};
 use super::user_provisioning::{
     AmbiguousAttribute, RoleRefused, UserNotApproved, UsernameTaken, fetch_avatar, provision_user_from_saml,
 };
@@ -44,6 +44,10 @@ pub struct SamlState {
 
     /// Per-client-IP limit on starting a sign-in, built from `saml.json` `login_throttle`.
     pub login_throttle: Arc<TokenEndpointThrottle>,
+
+    /// Per-client-IP limit on posting a response to the ACS: the `login_throttle` settings, with
+    /// a budget of its own.
+    pub acs_throttle: Arc<TokenEndpointThrottle>,
 }
 
 /// SAML login request (POST form from Azure AD)
@@ -97,9 +101,8 @@ pub struct SamlLoginQuery {
 /// counts against the login limit. A client IP over its login limit gets 429 before any
 /// AuthnRequest is recorded. The IP is resolved from the connection by
 /// [`crate::source_auth::client_ip`], which trusts forwarded headers only from
-/// `client_auth.trusted_proxies`. When the cap on outstanding sign-ins is reached the answer is
-/// 503, since a request the gateway cannot record would be rejected at the ACS anyway. Every
-/// answer is a readable page.
+/// `client_auth.trusted_proxies`. When too many sign-ins are outstanding the oldest is dropped to
+/// record this one. Every answer is a readable page.
 pub async fn saml_login(
     State(saml_state): State<Arc<SamlState>>,
     client_ip: Option<Extension<ClientIp>>,
@@ -129,14 +132,6 @@ pub async fn saml_login(
         .create_authn_request(return_target)
     {
         Ok(authn_request) => Redirect::to(&authn_request).into_response(),
-        Err(e) if e.is::<TooManyPendingAuthnRequests>() => {
-            warn!("Refusing SAML login: {}", e);
-            sign_in_error_page(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Sign-in busy",
-                "Too many sign-ins are in progress. Please try again in a few minutes.",
-            )
-        }
         Err(e) => {
             error!("Failed to create SAML authn request: {}", e);
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
@@ -158,25 +153,79 @@ fn acs_return_target(
 
 /// Assertion Consumer Service - receives SAML response from Azure AD
 /// POST /saml/acs
+///
+/// The identity provider sends the browser here with a form the page opens, so a post that is
+/// not a page the browser opens, such as another site's hidden frame or background request, is
+/// refused ([`not_navigation`]) before it counts against the ACS limit. A client IP over its ACS
+/// limit gets 429. Both answers are given before any of the request body is read. The form is
+/// read after them, within the body limit of the SAML routes, so a post that is not a readable
+/// form counts against the ACS limit too: a form over the body limit gets a 413 page, any other
+/// unreadable post a 400 page.
+/// While every signature verification slot stays taken the answer is a 503 page, which is not
+/// counted as a failed sign-in.
 pub async fn saml_acs(
     Extension(metric_store): Extension<Option<Arc<MetricsStore>>>,
     State(saml_state): State<Arc<SamlState>>,
-    Form(form): Form<SamlLoginForm>,
+    client_ip: Option<Extension<ClientIp>>,
+    request: Request,
 ) -> Result<Response, SessionFinalizationError> {
+    if let Some(refusal) = not_navigation(request.headers(), "SAML") {
+        return Ok(refusal);
+    }
     info!("Processing SAML response at ACS endpoint");
 
+    if let Some(retry_after) = saml_state
+        .acs_throttle
+        .record_client_attempt(client_ip.map(|Extension(ClientIp(ip))| ip))
+    {
+        warn!("Throttling SAML responses from a source over its limit");
+        return Ok(throttled_sign_in_page(retry_after));
+    }
+
+    let form = match Form::<SamlLoginForm>::from_request(request, &()).await {
+        Ok(Form(form)) => form,
+        Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            warn!("Refusing a SAML response post larger than the gateway reads");
+            return Ok(sign_in_error_page(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Sign-in failed",
+                "The identity provider's answer is too large to read. Please contact your administrator.",
+            ));
+        }
+        Err(_) => {
+            warn!("Refusing a SAML response post that is not a readable form");
+            return Ok(sign_in_error_page(
+                StatusCode::BAD_REQUEST,
+                "Sign-in failed",
+                "The identity provider's answer could not be read. Please sign in again.",
+            ));
+        }
+    };
+
     // Validate SAML response and extract assertion
-    let assertion = saml_state
+    let assertion = match saml_state
         .saml_service
         .validate_response(&form.saml_response)
-        .map_err(|e| {
+        .await
+    {
+        Ok(assertion) => assertion,
+        Err(e) if e.is::<SamlVerificationBusy>() => {
+            warn!("Refusing SAML response: {}", e);
+            return Ok(sign_in_error_page(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Sign-in busy",
+                "Too many sign-ins are being checked. Please try again in a moment.",
+            ));
+        }
+        Err(e) => {
             error!("SAML response validation failed: {}", e);
             crate::integrations::trigger_user_login_failed(
                 crate::integrations::LoginMethod::Saml,
                 crate::integrations::LoginFailure::SamlRejected,
             );
-            StatusCode::UNAUTHORIZED
-        })?;
+            return Err(StatusCode::UNAUTHORIZED.into());
+        }
+    };
 
     // Extract user attributes
     let attributes = saml_state
@@ -465,6 +514,7 @@ mod tests {
             avatars_storage_path: avatars,
             terms_manager: Arc::new(crate::terms::TermsManager::disabled()),
             login_throttle: Arc::new(TokenEndpointThrottle::per_client_ip(&login_throttle)),
+            acs_throttle: Arc::new(TokenEndpointThrottle::per_client_ip(&login_throttle)),
         })
     }
 
@@ -616,25 +666,276 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn saml_login_answers_503_when_too_many_sign_ins_are_outstanding() {
+    async fn saml_login_starts_a_sign_in_while_the_store_of_outstanding_ones_is_full() {
         let dir = tempfile::tempdir().unwrap();
         let state = saml_state(dir.path()).await;
         let pending = state
             .saml_service
             .pending_requests();
+        let now = chrono::Utc::now();
         for index in 0..super::super::pending_requests::MAX_PENDING_AUTHN_REQUESTS {
-            assert!(pending.register(format!("req-{index}"), chrono::Utc::now()));
+            pending.register(format!("req-{index}"), now);
         }
 
         let response = login_from(&state, None).await;
 
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(
             response
                 .headers()
                 .get(LOCATION)
-                .is_none()
+                .is_some(),
+            "{}",
+            response.status()
         );
+        assert_eq!(pending.len(), super::super::pending_requests::MAX_PENDING_AUTHN_REQUESTS);
+        assert!(!pending.is_outstanding("req-0", now));
+    }
+
+    /// Posts `saml_response` to the ACS from a TCP connection at `peer`, through the client IP
+    /// layer.
+    async fn acs_post(
+        state: &Arc<SamlState>,
+        peer: &str,
+        saml_response: &str,
+    ) -> Response {
+        let form = format!("SAMLResponse={}", urlencoding::encode(saml_response));
+        acs_post_with(state, peer, &[(header::CONTENT_TYPE.as_str(), "application/x-www-form-urlencoded")], form).await
+    }
+
+    /// Posts `body` with `headers` to the ACS from a TCP connection at `peer`, through the client
+    /// IP layer and the body limit of the SAML routes.
+    async fn acs_post_with(
+        state: &Arc<SamlState>,
+        peer: &str,
+        headers: &[(&str, &str)],
+        body: impl Into<axum::body::Body>,
+    ) -> Response {
+        use tower::ServiceExt;
+
+        let router = axum::Router::new()
+            .route("/saml/acs", axum::routing::post(saml_acs))
+            .with_state(state.clone())
+            .layer(axum::extract::DefaultBodyLimit::max(crate::auth::saml::MAX_SAML_BODY_BYTES))
+            .layer(Extension(None::<Arc<MetricsStore>>))
+            .layer(axum::middleware::from_fn_with_state(
+                Arc::new(crate::config::types::ClientIpConfig {
+                    trusted_proxies: vec![
+                        TRUSTED_PROXY_CIDR
+                            .parse()
+                            .unwrap(),
+                    ],
+                }),
+                crate::source_auth::client_ip::resolve_client_ip_layer,
+            ));
+        let mut request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/saml/acs");
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let mut request = request
+            .body(body.into())
+            .unwrap();
+        request
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo::<std::net::SocketAddr>(
+                format!("{peer}:40000")
+                    .parse()
+                    .unwrap(),
+            ));
+        router
+            .oneshot(request)
+            .await
+            .unwrap()
+    }
+
+    const FORM_CONTENT_TYPE: (&str, &str) = ("content-type", "application/x-www-form-urlencoded");
+
+    /// A form of `bytes` bytes in all, holding one `SAMLResponse`.
+    fn form_of(bytes: usize) -> String {
+        const FIELD: &str = "SAMLResponse=";
+        format!("{FIELD}{}", "A".repeat(bytes - FIELD.len()))
+    }
+
+    /// A form body that sets `read` once the gateway asks for any of it.
+    fn form_that_records_a_read(read: &Arc<std::sync::atomic::AtomicBool>) -> axum::body::Body {
+        let read = read.clone();
+        axum::body::Body::from_stream(futures::stream::once(async move {
+            read.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok::<_, std::io::Error>("SAMLResponse=not-a-saml-response")
+        }))
+    }
+
+    #[tokio::test]
+    async fn the_acs_answers_429_with_retry_after_for_a_source_over_its_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = saml_state_with_throttle(dir.path(), throttle_of(true, 1)).await;
+
+        let first = acs_post(&state, "198.51.100.7", "not-a-saml-response").await;
+        let second = acs_post(&state, "198.51.100.7", "not-a-saml-response").await;
+
+        assert_eq!(first.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(
+            second
+                .headers()
+                .contains_key(header::RETRY_AFTER)
+        );
+    }
+
+    #[tokio::test]
+    async fn the_acs_limit_is_counted_apart_from_the_login_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = saml_state_with_throttle(dir.path(), throttle_of(true, 1)).await;
+
+        let login = login_from(&state, Some("198.51.100.7")).await;
+        let acs = acs_post(&state, "198.51.100.7", "not-a-saml-response").await;
+
+        assert_ne!(login.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(acs.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn an_acs_post_from_another_sites_frame_or_script_is_refused_and_spends_no_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = saml_state_with_throttle(dir.path(), throttle_of(true, 1)).await;
+        let form = format!("SAMLResponse={}", urlencoding::encode("not-a-saml-response"));
+
+        for destination in ["iframe", "empty", "image"] {
+            let refused = acs_post_with(
+                &state,
+                "198.51.100.7",
+                &[
+                    (header::CONTENT_TYPE.as_str(), "application/x-www-form-urlencoded"),
+                    ("sec-fetch-dest", destination),
+                    ("sec-fetch-site", "cross-site"),
+                ],
+                form.clone(),
+            )
+            .await;
+
+            assert_eq!(refused.status(), StatusCode::BAD_REQUEST, "{destination}");
+            assert!(
+                page_text(refused)
+                    .await
+                    .contains("Open the sign-in page to sign in.")
+            );
+        }
+
+        let page = acs_post_with(
+            &state,
+            "198.51.100.7",
+            &[(header::CONTENT_TYPE.as_str(), "application/x-www-form-urlencoded"), ("sec-fetch-dest", "document")],
+            form,
+        )
+        .await;
+        let over = acs_post(&state, "198.51.100.7", "not-a-saml-response").await;
+
+        assert_eq!(page.status(), StatusCode::UNAUTHORIZED, "the client's one response in the window is still unspent");
+        assert_eq!(over.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn an_acs_post_from_another_sites_frame_is_refused_before_its_body_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = saml_state(dir.path()).await;
+        let read = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let refused = acs_post_with(
+            &state,
+            "198.51.100.7",
+            &[FORM_CONTENT_TYPE, ("sec-fetch-dest", "iframe"), ("sec-fetch-site", "cross-site")],
+            form_that_records_a_read(&read),
+        )
+        .await;
+
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        assert!(!read.load(std::sync::atomic::Ordering::SeqCst), "the body of a refused post is not read");
+    }
+
+    #[tokio::test]
+    async fn the_acs_answers_429_to_a_source_over_its_limit_whatever_its_body_and_before_reading_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = saml_state_with_throttle(dir.path(), throttle_of(true, 1)).await;
+        let read = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let within = acs_post(&state, "198.51.100.7", "not-a-saml-response").await;
+
+        let oversized = acs_post_with(
+            &state,
+            "198.51.100.7",
+            &[FORM_CONTENT_TYPE],
+            form_of(crate::auth::saml::MAX_SAML_BODY_BYTES + 1),
+        )
+        .await;
+        let not_a_form = acs_post_with(&state, "198.51.100.7", &[("content-type", "text/plain")], "junk").await;
+        let unread = acs_post_with(&state, "198.51.100.7", &[FORM_CONTENT_TYPE], form_that_records_a_read(&read)).await;
+
+        assert_eq!(within.status(), StatusCode::UNAUTHORIZED);
+        for over in [oversized, not_a_form, unread] {
+            assert_eq!(over.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert!(
+                over.headers()
+                    .contains_key(header::RETRY_AFTER)
+            );
+        }
+        assert!(!read.load(std::sync::atomic::Ordering::SeqCst), "the body of a post over the limit is not read");
+    }
+
+    #[tokio::test]
+    async fn an_acs_form_over_the_body_limit_gets_a_413_page_and_counts_against_the_acs_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = saml_state_with_throttle(dir.path(), throttle_of(true, 2)).await;
+        let limit = crate::auth::saml::MAX_SAML_BODY_BYTES;
+
+        let at_the_limit = acs_post_with(&state, "198.51.100.7", &[FORM_CONTENT_TYPE], form_of(limit)).await;
+        let over_the_limit = acs_post_with(&state, "198.51.100.7", &[FORM_CONTENT_TYPE], form_of(limit + 1)).await;
+        let next = acs_post(&state, "198.51.100.7", "not-a-saml-response").await;
+
+        assert_eq!(
+            at_the_limit.status(),
+            StatusCode::UNAUTHORIZED,
+            "a form at the limit is read and its response refused"
+        );
+        assert_eq!(over_the_limit.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(
+            page_text(over_the_limit)
+                .await
+                .contains("The identity provider's answer is too large to read.")
+        );
+        assert_eq!(next.status(), StatusCode::TOO_MANY_REQUESTS, "the oversized form spent the second of two posts");
+    }
+
+    #[tokio::test]
+    async fn an_acs_post_that_is_not_a_readable_form_counts_against_the_acs_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = saml_state_with_throttle(dir.path(), throttle_of(true, 1)).await;
+
+        for (peer, content_type, body) in [
+            ("198.51.100.7", ("content-type", "text/plain"), "junk"),
+            ("198.51.100.8", FORM_CONTENT_TYPE, "RelayState=a-form-without-a-response"),
+        ] {
+            let unreadable = acs_post_with(&state, peer, &[content_type], body).await;
+            let next = acs_post(&state, peer, "not-a-saml-response").await;
+
+            assert_eq!(unreadable.status(), StatusCode::BAD_REQUEST, "{body}");
+            assert!(
+                page_text(unreadable)
+                    .await
+                    .contains("The identity provider's answer could not be read.")
+            );
+            assert_eq!(next.status(), StatusCode::TOO_MANY_REQUESTS, "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_acs_is_not_limited_while_the_throttle_is_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = saml_state_with_throttle(dir.path(), throttle_of(false, 1)).await;
+
+        for _ in 0..3 {
+            let response = acs_post(&state, "198.51.100.7", "not-a-saml-response").await;
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
     }
 
     #[tokio::test]
@@ -900,22 +1201,10 @@ mod tests {
         let state = saml_state(dir.path()).await;
         let unsigned = r#"<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion"><saml:Assertion><saml:Subject><saml:NameID>mallory@example.test</saml:NameID></saml:Subject></saml:Assertion></samlp:Response>"#;
 
-        let response = saml_acs(
-            Extension(None),
-            State(state),
-            Form(SamlLoginForm {
-                saml_response: base64::engine::general_purpose::STANDARD.encode(unsigned),
-                relay_state: None,
-            }),
-        )
-        .await;
+        let response =
+            acs_post(&state, "198.51.100.7", &base64::engine::general_purpose::STANDARD.encode(unsigned)).await;
 
-        assert_eq!(
-            response
-                .map(|response| response.status())
-                .unwrap_or_else(|error| error.into_response().status()),
-            StatusCode::UNAUTHORIZED
-        );
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         let raised = crate::integrations::delivery::dispatch::dispatched::values_of(
             "user.login_failed",
             "FAILURE_REASON",

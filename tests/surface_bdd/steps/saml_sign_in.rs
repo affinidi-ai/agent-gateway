@@ -54,6 +54,48 @@ async fn another_site_has_loaded_saml_login_as_image(
     }
 }
 
+/// A SAML response posted to the gateway from a hidden frame another site's page embeds.
+async fn post_saml_response_from_a_hidden_frame(world: &mut SurfaceWorld) -> reqwest::Response {
+    ensure_gateway_running(world).await;
+    browser()
+        .post(gateway_url(world, SAML_ACS))
+        .header("sec-fetch-dest", "iframe")
+        .header("sec-fetch-site", "cross-site")
+        .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body("SAMLResponse=PHNhbWxwOlJlc3BvbnNlLz4%3D")
+        .send()
+        .await
+        .expect("the SAML response address")
+}
+
+#[when("another site posts a SAML response to the gateway from a hidden frame")]
+async fn another_site_posts_saml_response_from_hidden_frame(world: &mut SurfaceWorld) {
+    let response = post_saml_response_from_a_hidden_frame(world).await;
+    record_sign_in_link_answer(world, response).await;
+}
+
+#[given(expr = "another site has posted a SAML response to the gateway from a hidden frame {int} times")]
+async fn another_site_has_posted_saml_responses_from_hidden_frame(
+    world: &mut SurfaceWorld,
+    times: u32,
+) {
+    for attempt in 1..=times {
+        let response = post_saml_response_from_a_hidden_frame(world).await;
+        assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST, "post {attempt} is refused");
+    }
+}
+
+#[given("a SAML response the identity provider did not sign has been posted to the gateway")]
+async fn unsigned_saml_response_has_been_posted(world: &mut SurfaceWorld) {
+    crate::steps::sign_in_events::post_unsigned_saml_response(world).await;
+    let status = world
+        .caller_response
+        .as_ref()
+        .expect("the gateway answered")
+        .status;
+    assert_eq!(status, 401, "the unsigned response is refused within the budget");
+}
+
 #[when("the browser opens the SAML sign-in address")]
 async fn browser_opens_saml_login(world: &mut SurfaceWorld) {
     ensure_gateway_running(world).await;

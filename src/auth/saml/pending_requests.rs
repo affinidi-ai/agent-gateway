@@ -1,17 +1,17 @@
 //! IDs of outstanding SP-initiated AuthnRequests, so a response's `InResponseTo` can be matched
 //! once against a request this service actually sent.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use chrono::{DateTime, Utc};
 
 use super::service::AUTHN_REQUEST_TTL;
 
-/// Caps memory held by AuthnRequests whose response never came back. An entry is an id and a
-/// timestamp, so the cap is about 10 MB. It is set high enough that the per-source login throttle
-/// (20 a minute, so about 100 entries per source over the 5-minute lifetime) stops one source long
-/// before the cap, and filling it takes about 1000 sources.
+/// Caps memory held by AuthnRequests whose response never came back, at about 20 MB. A full store
+/// drops its oldest request to take a new one, so a client flooding `/saml/login` cannot stop
+/// sign-ins: to push out a real person's request it has to start this many others while that
+/// person is at the identity provider.
 pub(super) const MAX_PENDING_AUTHN_REQUESTS: usize = 100_000;
 
 /// Lets a store sweep out expired entries at most once per second, so a burst of inserts does not
@@ -39,10 +39,45 @@ impl SweepGate {
     }
 }
 
+/// Where an entry sits in expiry order; the sequence number keeps equal expiries apart.
+type Age = (DateTime<Utc>, u64);
+
 #[derive(Default)]
 struct Entries {
-    expiries: HashMap<String, DateTime<Utc>>,
+    ages: HashMap<String, Age>,
+    by_age: BTreeMap<Age, String>,
+    next_sequence: u64,
     sweep: SweepGate,
+}
+
+impl Entries {
+    fn remove(
+        &mut self,
+        request_id: &str,
+    ) -> Option<DateTime<Utc>> {
+        let age = self.ages.remove(request_id)?;
+        self.by_age.remove(&age);
+        Some(age.0)
+    }
+
+    fn remove_oldest(&mut self) {
+        if let Some((_, request_id)) = self.by_age.pop_first() {
+            self.ages.remove(&request_id);
+        }
+    }
+
+    fn remove_expired(
+        &mut self,
+        now: DateTime<Utc>,
+    ) {
+        while let Some(entry) = self.by_age.first_entry() {
+            if entry.key().0 > now {
+                break;
+            }
+            let request_id = entry.remove();
+            self.ages.remove(&request_id);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -52,25 +87,41 @@ pub(super) struct PendingRequests {
 
 impl PendingRequests {
     /// Records a request that expires after [`AUTHN_REQUEST_TTL`]. Expired requests are swept out
-    /// at most once per second, and `false` is returned when the store is full.
+    /// at most once per second. A full store drops its oldest request first.
     pub(super) fn register(
         &self,
         request_id: String,
         now: DateTime<Utc>,
-    ) -> bool {
+    ) {
         let mut entries = self.lock();
         if entries.sweep.due(now) {
-            entries
-                .expiries
-                .retain(|_, expiry| *expiry > now);
+            entries.remove_expired(now);
         }
-        if entries.expiries.len() >= MAX_PENDING_AUTHN_REQUESTS {
-            return false;
+        entries.remove(&request_id);
+        while entries.ages.len() >= MAX_PENDING_AUTHN_REQUESTS {
+            entries.remove_oldest();
         }
+        let age = (now + AUTHN_REQUEST_TTL, entries.next_sequence);
+        entries.next_sequence += 1;
         entries
-            .expiries
-            .insert(request_id, now + AUTHN_REQUEST_TTL);
-        true
+            .by_age
+            .insert(age, request_id.clone());
+        entries
+            .ages
+            .insert(request_id, age);
+    }
+
+    /// Whether the request is held and has not expired. Unlike [`Self::consume`] it leaves the
+    /// request in place, so a response that later fails verification cannot use it up.
+    pub(super) fn is_outstanding(
+        &self,
+        request_id: &str,
+        now: DateTime<Utc>,
+    ) -> bool {
+        self.lock()
+            .ages
+            .get(request_id)
+            .is_some_and(|(expiry, _)| *expiry > now)
     }
 
     /// Removes the request, so it matches once, and returns its expiry.
@@ -78,15 +129,13 @@ impl PendingRequests {
         &self,
         request_id: &str,
     ) -> Option<DateTime<Utc>> {
-        self.lock()
-            .expiries
-            .remove(request_id)
+        self.lock().remove(request_id)
     }
 
     /// How many requests are held, expired ones included until the next sweep.
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
-        self.lock().expiries.len()
+        self.lock().ages.len()
     }
 
     fn lock(&self) -> MutexGuard<'_, Entries> {
@@ -106,7 +155,7 @@ mod tests {
         now: DateTime<Utc>,
     ) {
         for index in 0..MAX_PENDING_AUTHN_REQUESTS {
-            assert!(pending.register(format!("req-{index}"), now));
+            pending.register(format!("req-{index}"), now);
         }
     }
 
@@ -114,20 +163,69 @@ mod tests {
     fn a_request_is_consumed_once() {
         let pending = PendingRequests::default();
         let now = Utc::now();
-        assert!(pending.register("req-1".to_string(), now));
+        pending.register("req-1".to_string(), now);
 
         assert_eq!(pending.consume("req-1"), Some(now + AUTHN_REQUEST_TTL));
         assert_eq!(pending.consume("req-1"), None);
     }
 
     #[test]
-    fn register_refuses_new_requests_at_the_cap() {
+    fn a_full_store_drops_its_oldest_request_to_take_a_new_one() {
         let pending = PendingRequests::default();
         let now = Utc::now();
         fill(&pending, now);
 
-        assert!(!pending.register("req-extra".to_string(), now));
+        pending.register("req-extra".to_string(), now);
+
         assert_eq!(pending.len(), MAX_PENDING_AUTHN_REQUESTS);
+        assert_eq!(pending.consume("req-0"), None);
+        assert!(
+            pending
+                .consume("req-1")
+                .is_some()
+        );
+        assert!(
+            pending
+                .consume("req-extra")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn checking_a_request_leaves_it_to_be_consumed() {
+        let pending = PendingRequests::default();
+        let now = Utc::now();
+        pending.register("req-1".to_string(), now);
+
+        assert!(pending.is_outstanding("req-1", now));
+        assert!(pending.is_outstanding("req-1", now));
+        assert!(
+            pending
+                .consume("req-1")
+                .is_some()
+        );
+        assert!(!pending.is_outstanding("req-1", now));
+    }
+
+    #[test]
+    fn an_unknown_or_expired_request_is_not_outstanding() {
+        let pending = PendingRequests::default();
+        let now = Utc::now();
+        pending.register("req-1".to_string(), now);
+
+        assert!(!pending.is_outstanding("req-unknown", now));
+        assert!(!pending.is_outstanding("req-1", now + AUTHN_REQUEST_TTL));
+    }
+
+    #[test]
+    fn registering_an_id_again_keeps_one_entry() {
+        let pending = PendingRequests::default();
+        let now = Utc::now();
+        pending.register("req-1".to_string(), now);
+        pending.register("req-1".to_string(), now + Duration::seconds(1));
+
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending.consume("req-1"), Some(now + Duration::seconds(1) + AUTHN_REQUEST_TTL));
     }
 
     #[test]
@@ -136,7 +234,7 @@ mod tests {
         let now = Utc::now();
         fill(&pending, now);
 
-        assert!(pending.register("req-later".to_string(), now + AUTHN_REQUEST_TTL));
+        pending.register("req-later".to_string(), now + AUTHN_REQUEST_TTL);
         assert_eq!(pending.len(), 1);
     }
 
@@ -144,12 +242,12 @@ mod tests {
     fn expired_requests_are_swept_at_most_once_per_second() {
         let pending = PendingRequests::default();
         let now = Utc::now();
-        assert!(pending.register("first".to_string(), now));
-        assert!(pending.register("already-expired".to_string(), now - AUTHN_REQUEST_TTL));
+        pending.register("first".to_string(), now);
+        pending.register("already-expired".to_string(), now - AUTHN_REQUEST_TTL);
 
-        assert!(pending.register("same-second".to_string(), now));
+        pending.register("same-second".to_string(), now);
         assert_eq!(pending.len(), 3);
-        assert!(pending.register("next-second".to_string(), now + Duration::seconds(1)));
+        pending.register("next-second".to_string(), now + Duration::seconds(1));
         assert_eq!(pending.len(), 3);
         assert_eq!(pending.consume("already-expired"), None);
     }
@@ -160,28 +258,23 @@ mod tests {
         let pending = PendingRequests::default();
         let now = Utc::now();
         for index in 0..(MAX_PENDING_AUTHN_REQUESTS - 1) {
-            assert!(pending.register(format!("req-{index}"), now));
+            pending.register(format!("req-{index}"), now);
         }
 
         let barrier = std::sync::Barrier::new(CONCURRENT_REGISTERS);
-        let registered = std::thread::scope(|scope| {
-            let handles: Vec<_> = (0..CONCURRENT_REGISTERS)
-                .map(|index| {
-                    let (barrier, pending) = (&barrier, &pending);
-                    scope.spawn(move || {
-                        barrier.wait();
-                        pending.register(format!("burst-{index}"), now)
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|handle| handle.join().unwrap())
-                .filter(|registered| *registered)
-                .count()
+        std::thread::scope(|scope| {
+            for index in 0..CONCURRENT_REGISTERS {
+                let (barrier, pending) = (&barrier, &pending);
+                scope.spawn(move || {
+                    barrier.wait();
+                    pending.register(format!("burst-{index}"), now);
+                });
+            }
         });
 
-        assert_eq!(registered, 1);
         assert_eq!(pending.len(), MAX_PENDING_AUTHN_REQUESTS);
+        for index in 0..CONCURRENT_REGISTERS {
+            assert!(pending.is_outstanding(&format!("burst-{index}"), now));
+        }
     }
 }
