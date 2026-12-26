@@ -1182,6 +1182,10 @@ surface's response policy sees `text/event-stream`, so a rule for both legs matc
 `input.response.is_error` is true for an event that carries a non-null `error` and for a status
 of `400` or above; on an answer read whole it follows the status alone. The stream is cut down
 only on a Transit Point with a response policy; without one the answer is relayed as received.
+An answer whose body is neither JSON nor an event stream, such as plain text, a web page or a
+file, cannot be read: on a Transit Point with a response policy it is refused whatever its
+status and recorded as `unreadable_body`, so a Transit Point whose Target answers in another
+format on purpose, or sends error pages its agent must see, should have no response policy.
 A denied or unreadable answer is refused with `403` (`Response blocked by transit-point
 policy`). On a modern MCP response the policy checks the complete result only, as on an Access
 Point.

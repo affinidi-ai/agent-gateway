@@ -5009,13 +5009,17 @@ async fn transit_response_policy_attestation(
 /// the body, as on an Access Point
 /// ([`crate::proxy::response_policy::answer_contexts`]), under the content
 /// type the Target sent; a stream with no data event is read once, with no
-/// body. `Err` is the reason a stream that cannot be read is refused with.
+/// body. `Err` is the reason an answer that cannot be read is refused with: a
+/// stream with an event that is not a JSON object, or any other body that is
+/// not JSON.
 fn transit_answer_for_response_policy(
     status: StatusCode,
     content_type: Option<&str>,
     body: &Bytes,
 ) -> Result<(Vec<crate::proxy::response_policy::ResponseContext>, Bytes), &'static str> {
-    use crate::proxy::response_policy::{ResponseContext, UNREADABLE_EVENT_REASON, answer_contexts};
+    use crate::proxy::response_policy::{
+        ResponseContext, UNREADABLE_BODY_REASON, UNREADABLE_EVENT_REASON, answer_contexts,
+    };
 
     let whole = |body: Option<serde_json::Value>| ResponseContext {
         status_code: status.as_u16(),
@@ -5029,8 +5033,11 @@ fn transit_answer_for_response_policy(
     } else {
         serde_json::from_slice::<serde_json::Value>(body).ok()
     };
-    if body.is_empty() || json.is_some() || !content_type.is_some_and(crate::mcp::sse_transport::is_sse_content_type) {
+    if body.is_empty() || json.is_some() {
         return Ok((vec![whole(json)], body.clone()));
+    }
+    if !content_type.is_some_and(crate::mcp::sse_transport::is_sse_content_type) {
+        return Err(UNREADABLE_BODY_REASON);
     }
     let mut stream = std::str::from_utf8(body)
         .map_err(|_| UNREADABLE_EVENT_REASON)?
@@ -18482,6 +18489,27 @@ mod tests {
         let only_bodies = "default allow := false\n\nallow if input.response.body";
         let refused = transit_answer("a2a", Some(only_bodies), Some("text/event-stream"), keep_alive).await;
         assert!(refused_by_the_response_policy(&refused), "{refused:?}");
+    }
+
+    /// An answer a response policy cannot read, with a body that is neither
+    /// JSON nor an event stream, is refused whatever the policy allows.
+    #[tokio::test]
+    async fn a_transit_point_response_policy_refuses_a_body_it_cannot_read() {
+        let allow_all = "default allow := true";
+        let unreadable: &[(Option<&str>, &[u8])] = &[
+            (Some("text/plain"), b"plain text"),
+            (Some("text/html"), b"<html>a page</html>"),
+            (Some("application/json"), b"not json"),
+            (Some("application/octet-stream"), b"\xff\xfe\x00binary"),
+            (Some("text/plain"), b"data: {\"result\":{}}\n\n"),
+            (None, b"no content type"),
+        ];
+        for protocol in ["a2a", "mcp", "http"] {
+            for (content_type, body) in unreadable {
+                let refused = transit_answer(protocol, Some(allow_all), *content_type, body).await;
+                assert!(refused_by_the_response_policy(&refused), "{protocol} {content_type:?}: {refused:?}");
+            }
+        }
     }
 
     /// A JSON answer reaches the response policy whole and goes on unchanged,
