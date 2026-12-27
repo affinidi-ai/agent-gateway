@@ -29,6 +29,7 @@
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::config::vta::ContextDidMethod;
 use crate::vta::VtaError;
 use crate::vta::connections::{VtaConnection, VtaConnectionStatus};
 use crate::vta::onboarding::{GrantScope, grant_command_with_provisioning};
@@ -157,6 +158,7 @@ pub const REQUESTED_ROLE: &str = "initiator";
 pub fn begin_pairing(
     connection: &VtaConnection,
     control_did: &str,
+    context_did_method: ContextDidMethod,
     now: DateTime<Utc>,
 ) -> Result<(PairingPayload, PairingRecord), VtaError> {
     if control_did.trim().is_empty() {
@@ -185,7 +187,7 @@ pub fn begin_pairing(
         context_id: context_id.clone(),
         requested_role: REQUESTED_ROLE,
         expires_at,
-        grant_command: grant_command_with_provisioning(control_did, context_for_command),
+        grant_command: grant_command_with_provisioning(control_did, context_for_command, context_did_method),
     };
 
     let record = PairingRecord {
@@ -217,6 +219,7 @@ pub fn apply_verification(
     connection: &VtaConnection,
     previous: &PairingRecord,
     outcome: &VerificationOutcome,
+    context_did_method: ContextDidMethod,
     now: DateTime<Utc>,
 ) -> PairingRecord {
     if previous.state == PairingState::Revoked {
@@ -260,7 +263,8 @@ pub fn apply_verification(
                     connection
                         .default_context_id
                         .as_deref()
-                        .unwrap_or("<context>")
+                        .unwrap_or("<context>"),
+                    context_did_method,
                 )
             ),
         );
@@ -410,7 +414,8 @@ mod tests {
     }
 
     fn paired(connection: &VtaConnection) -> PairingRecord {
-        let (_, record) = begin_pairing(connection, "did:key:zGateway", Utc::now()).expect("begin");
+        let (_, record) =
+            begin_pairing(connection, "did:key:zGateway", ContextDidMethod::DidKey, Utc::now()).expect("begin");
         apply_verification(
             connection,
             &record,
@@ -418,6 +423,7 @@ mod tests {
                 observed_vta_did: connection.vta_did.clone(),
                 scope: scope(REQUESTED_ROLE, &["ctx"]),
             },
+            ContextDidMethod::DidKey,
             Utc::now(),
         )
     }
@@ -428,7 +434,8 @@ mod tests {
     fn the_payload_binds_the_grant_to_one_connection_and_expires() {
         let connection = connection(Some("ctx"));
         let now = Utc::now();
-        let (payload, record) = begin_pairing(&connection, "did:key:zGateway", now).expect("begin");
+        let (payload, record) =
+            begin_pairing(&connection, "did:key:zGateway", ContextDidMethod::DidKey, now).expect("begin");
 
         // Binding to the connection id is what stops a payload being replayed
         // against a different connection.
@@ -453,7 +460,7 @@ mod tests {
 
     #[test]
     fn pairing_without_a_context_is_refused_rather_than_asking_for_an_unbounded_grant() {
-        let err = begin_pairing(&connection(None), "did:key:zGateway", Utc::now())
+        let err = begin_pairing(&connection(None), "did:key:zGateway", ContextDidMethod::DidKey, Utc::now())
             .expect_err("there is nothing to scope the grant to");
         assert!(
             err.log_detail()
@@ -465,7 +472,8 @@ mod tests {
 
     #[test]
     fn pairing_without_a_control_key_is_refused() {
-        let err = begin_pairing(&connection(Some("ctx")), "  ", Utc::now()).expect_err("no key to pair with");
+        let err = begin_pairing(&connection(Some("ctx")), "  ", ContextDidMethod::DidKey, Utc::now())
+            .expect_err("no key to pair with");
         assert!(
             err.log_detail()
                 .contains("control key"),
@@ -508,7 +516,8 @@ mod tests {
     #[test]
     fn an_over_privileged_grant_is_surfaced_not_accepted() {
         let connection = connection(Some("ctx"));
-        let (_, started) = begin_pairing(&connection, "did:key:zGateway", Utc::now()).unwrap();
+        let (_, started) =
+            begin_pairing(&connection, "did:key:zGateway", ContextDidMethod::DidKey, Utc::now()).unwrap();
 
         for bad in [scope("admin", &["ctx"]), scope(REQUESTED_ROLE, &[]), scope(REQUESTED_ROLE, &["ctx", "other"])] {
             let record = apply_verification(
@@ -518,6 +527,7 @@ mod tests {
                     observed_vta_did: connection.vta_did.clone(),
                     scope: bad.clone(),
                 },
+                ContextDidMethod::DidWebvh,
                 Utc::now(),
             );
             assert_ne!(record.state, PairingState::Connected, "accepted {bad:?}");
@@ -528,6 +538,7 @@ mod tests {
             // The corrective command must be one the operator can run: `pnm`,
             // since `vta` is the trust agent's own server binary.
             assert!(err.contains("pnm acl create"), "the error must be actionable: {err}");
+            assert!(err.contains("service-owner,context-did-create"), "it names what a did:webvh gateway needs: {err}");
             // What was actually granted is recorded so the operator can see it.
             assert_eq!(record.granted_role.as_deref(), Some(bad.role.as_str()));
         }
@@ -545,6 +556,7 @@ mod tests {
                 observed_vta_did: "did:webvh:impostor.example".to_string(),
                 scope: scope(REQUESTED_ROLE, &["ctx"]),
             },
+            ContextDidMethod::DidKey,
             Utc::now(),
         );
 
@@ -566,7 +578,8 @@ mod tests {
     #[test]
     fn a_grant_that_misses_the_configured_context_is_rejected() {
         let connection = connection(Some("ctx"));
-        let (_, started) = begin_pairing(&connection, "did:key:zGateway", Utc::now()).unwrap();
+        let (_, started) =
+            begin_pairing(&connection, "did:key:zGateway", ContextDidMethod::DidKey, Utc::now()).unwrap();
 
         let record = apply_verification(
             &connection,
@@ -575,6 +588,7 @@ mod tests {
                 observed_vta_did: connection.vta_did.clone(),
                 scope: scope(REQUESTED_ROLE, &["some-other-context"]),
             },
+            ContextDidMethod::DidKey,
             Utc::now(),
         );
 
@@ -595,6 +609,7 @@ mod tests {
                 observed_vta_did: connection.vta_did.clone(),
                 scope: scope(REQUESTED_ROLE, &["ctx"]),
             },
+            ContextDidMethod::DidKey,
             Utc::now(),
         );
 
@@ -607,7 +622,8 @@ mod tests {
     fn beginning_pairing_again_issues_a_fresh_payload_without_losing_the_pin() {
         let connection = connection(Some("ctx"));
         let connected = paired(&connection);
-        let (payload, _) = begin_pairing(&connection, "did:key:zGateway2", Utc::now()).expect("re-pair");
+        let (payload, _) =
+            begin_pairing(&connection, "did:key:zGateway2", ContextDidMethod::DidKey, Utc::now()).expect("re-pair");
 
         // A re-pair is deliberate, so a new payload is issued — but the caller
         // keeps the existing record until verification succeeds, so a working
@@ -632,7 +648,8 @@ mod tests {
     #[test]
     fn a_failure_before_the_first_connect_stays_awaiting_grant() {
         let connection = connection(Some("ctx"));
-        let (_, started) = begin_pairing(&connection, "did:key:zGateway", Utc::now()).unwrap();
+        let (_, started) =
+            begin_pairing(&connection, "did:key:zGateway", ContextDidMethod::DidKey, Utc::now()).unwrap();
         let record = apply_failure(&started, "the VTA did not respond");
 
         // Calling it "degraded" would suggest it once worked.
@@ -643,7 +660,8 @@ mod tests {
     #[test]
     fn revocation_is_immediate_and_drops_any_live_payload() {
         let connection = connection(Some("ctx"));
-        let (_, started) = begin_pairing(&connection, "did:key:zGateway", Utc::now()).unwrap();
+        let (_, started) =
+            begin_pairing(&connection, "did:key:zGateway", ContextDidMethod::DidKey, Utc::now()).unwrap();
         let revoked = revoke(&started);
 
         assert_eq!(revoked.state, PairingState::Revoked);
@@ -674,6 +692,7 @@ mod tests {
                 observed_vta_did: connection.vta_did.clone(),
                 scope: scope(REQUESTED_ROLE, &["ctx"]),
             },
+            ContextDidMethod::DidKey,
             Utc::now(),
         );
         assert_eq!(after, revoked, "only pairing again brings it back");
@@ -694,7 +713,8 @@ mod tests {
         assert_usable(&connection, &connected).expect("connected and enabled");
 
         // Not connected → refused, with the state named.
-        let (_, awaiting) = begin_pairing(&connection, "did:key:zGateway", Utc::now()).unwrap();
+        let (_, awaiting) =
+            begin_pairing(&connection, "did:key:zGateway", ContextDidMethod::DidKey, Utc::now()).unwrap();
         let err = assert_usable(&connection, &awaiting).expect_err("an unpaired connection cannot sign");
         assert!(
             err.log_detail()

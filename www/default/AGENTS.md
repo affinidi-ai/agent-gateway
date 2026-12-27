@@ -3465,7 +3465,10 @@ with the shared navigation test ids (`wizard-next`, `wizard-back`, `wizard-cance
    first releases with `context-create`. It grants the `initiator` role in that one context with four capabilities, never
    administration, and the copy names them: `context-create`, `key-mint`, `sign-jws` and
    `sign-document`. No copy calls the grant "sign-only": Verify says it checks the grant covers
-   one context without administration, and an over-privileged grant is told to re-grant the
+   one context without administration. When the command names `context-did-create`, as a gateway
+   creating `did:webvh` contexts prints it, the copy names six capabilities, adding `service-owner`
+   and `context-did-create`, says what those two allow, and asks for `pnm` later than 0.91.0 and a
+   VTA later than 0.112.0. An over-privileged grant is told to re-grant the
    `initiator` role in exactly one context. An expired command offers a new one; **Finish later**
    leaves with the connection saved.
 3. **Verify** (`wizard-step-verify`) checks the grant; a refusal shows its reason and a retry. A

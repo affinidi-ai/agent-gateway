@@ -1,0 +1,16 @@
+branch: feat/webvh-context-did-create
+changes:
+  added: []
+  changed: []
+  fixed:
+    - timestamp: '2026-12-27T12:00:00Z'
+      title: Ask for the grant that new did:webvh contexts need
+      description: >-
+        With context_did_method = "did_webvh" the printed trust agent grant now also names
+        service-owner and context-did-create. A trust agent from 0.112.0 on refuses to let
+        the gateway set a context's DID without them, and releases up to 0.112.0 do not know them.
+        A refusal now says which capabilities to grant instead of only HTTP 403.
+        A gateway granted before runs the new command once.
+  removed: []
+  security: []
+  breaking: []

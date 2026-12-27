@@ -1,8 +1,11 @@
 use cucumber::{given, then, when};
+use reqwest::Method;
 
 use crate::bdd_support::admin_client::RecordedResponse;
 use crate::bdd_support::http::collect_headers;
+use crate::steps::trust_agent_signing::connection_id;
 use crate::steps::when::ensure_gateway_running;
+use crate::support::send;
 use crate::world::SurfaceWorld;
 
 /// The hosting token of the context whose `did:webvh` log the gateway published.
@@ -134,6 +137,26 @@ async fn status_reports_method_and_hosting(
     let body = admin_body(world);
     assert_eq!(body["context_did_method"], method.as_str());
     assert_eq!(body["context_did_hosting"], hosting.as_str());
+}
+
+#[when(expr = "the operator asks for the grant command of the trust agent connection {string}")]
+async fn operator_asks_for_the_grant_command(
+    world: &mut SurfaceWorld,
+    name: String,
+) {
+    let path = format!("/v1/vta/connections/{}/pair", connection_id(world, &name));
+    world.admin_response = Some(send(world, Method::POST, &path, None).await);
+}
+
+#[then(expr = "the grant command asks for the capabilities {string}")]
+async fn grant_command_names_the_capabilities(
+    world: &mut SurfaceWorld,
+    capabilities: String,
+) {
+    let command = admin_body(world)["grant_command"]
+        .as_str()
+        .expect("a grant command");
+    assert!(command.contains(&format!("--capabilities {capabilities} ")), "{command}");
 }
 
 #[then(expr = "the key inventory says new contexts sign as {string}")]

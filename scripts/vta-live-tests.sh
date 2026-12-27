@@ -6,7 +6,10 @@
 # whatever it has checked out), sets up a throwaway trust agent in a temporary
 # directory, grants the live tests' control DID the grant the gateway prints,
 # gives the granted context a did:key, starts it on VTA_PORT and runs
-# `vta::context_creator::live_tests`. Everything is removed afterwards.
+# `vta::context_creator::live_tests`. Where the VTA knows `context-did-create`
+# it then swaps the grant for the did:webvh one, under which a context cannot
+# take a did:key, and runs the rotation test of `vta::context_did::live_tests`.
+# Everything is removed afterwards.
 #
 #   VTA_REPO=~/src/verifiable-trust-infrastructure make test-vta-live
 #
@@ -55,10 +58,11 @@ vta="${vta_repo}/target/debug/vta"
 "${vta}" --version
 
 cd "${gateway_dir}"
-control_did=$(cargo test --quiet --bin agent-gateway \
-  vta::context_creator::live_tests::print_live_control_dids -- --ignored --nocapture 2>/dev/null |
-  sed -n 's/^LIVE_CONTROL_DID=//p')
-if [[ -z "${control_did}" ]]; then
+live_dids=$(cargo test --quiet --bin agent-gateway \
+  vta::context_creator::live_tests::print_live_control_dids -- --ignored --nocapture 2>/dev/null)
+control_did=$(sed -n 's/^LIVE_CONTROL_DID=//p' <<<"${live_dids}")
+operator_did=$(sed -n 's/^LIVE_ADMIN_DID=//p' <<<"${live_dids}")
+if [[ -z "${control_did}" || -z "${operator_did}" ]]; then
   echo "could not read the live tests' control DID" >&2
   exit 1
 fi
@@ -94,18 +98,22 @@ vta_cli() { "${vta}" -c "${work}/config.toml" "$@" >>"${work}/setup.log" 2>&1; }
 vta_cli contexts create --id "${context}" --name "${context}"
 vta_cli acl create --did "${control_did}" --role initiator --contexts "${context}" \
   --capabilities "${capabilities}" --label agent-gateway
+vta_cli acl create --did "${operator_did}" --role admin --contexts "${context}" --label live-operator
 "${vta}" -c "${work}/config.toml" create-did-key --context "${context}" --label gateway-issuer >"${work}/did-key.log" 2>&1
 context_did=$(grep -oE 'did:key:z[1-9A-HJ-NP-Za-km-z]+' "${work}/did-key.log" | head -1)
 vta_cli contexts update "${context}" --did "${context_did}"
 vta_did=$(sed -nE 's/^[[:space:]]*vta_did[[:space:]]*=[[:space:]]*"(did:[^"]+)".*/\1/p' "${work}/config.toml" | head -1)
 
-"${vta}" -c "${work}/config.toml" >"${work}/server.log" 2>&1 &
-vta_pid=$!
-if ! curl -fsS --retry 30 --retry-connrefused --retry-delay 1 -o /dev/null "http://127.0.0.1:${port}/health"; then
-  echo "the trust agent did not start; its log:" >&2
-  tail -20 "${work}/server.log" >&2
-  exit 1
-fi
+start_vta() {
+  "${vta}" -c "${work}/config.toml" >>"${work}/server.log" 2>&1 &
+  vta_pid=$!
+  if ! curl -fsS --retry 30 --retry-connrefused --retry-delay 1 -o /dev/null "http://127.0.0.1:${port}/health"; then
+    echo "the trust agent did not start; its log:" >&2
+    tail -20 "${work}/server.log" >&2
+    exit 1
+  fi
+}
+start_vta
 
 VTA_LIVE_URL="http://127.0.0.1:${port}" \
   VTA_LIVE_DID="${vta_did}" \
@@ -114,3 +122,20 @@ VTA_LIVE_URL="http://127.0.0.1:${port}" \
   --ignored --test-threads=1 \
   --skip print_live_control_dids \
   --skip live_the_gateway_may_name_only_a_did_its_context_controls
+
+if grep -qs "ContextDidCreate" "${vta_repo}/vti-common/src/acl/mod.rs"; then
+  # The offline CLI needs the store the running server holds.
+  kill "${vta_pid}"
+  wait "${vta_pid}" || true
+  vta_cli acl update "${control_did}" --capabilities "${capabilities},service-owner,context-did-create"
+  start_vta
+  VTA_LIVE_URL="http://127.0.0.1:${port}" \
+    VTA_LIVE_DID="${vta_did}" \
+    VTA_LIVE_PARENT_CONTEXT="${context}" \
+    VTA_LIVE_OPERATOR=1 \
+    cargo test --bin agent-gateway \
+    vta::context_did::live_tests::live_a_did_webvh_context_signs_is_verified_and_keeps_its_did_across_a_rotation -- \
+    --ignored --exact --nocapture
+else
+  echo "Skipping the did:webvh context test: this VTA has no context-did-create"
+fi

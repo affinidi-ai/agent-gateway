@@ -242,9 +242,10 @@ management editors a warning line, **Rotate key to be PQC safe**, while the gate
 `control_key_algorithm` other than `mldsa87`; it opens the rotate confirmation and rotates with
 `{"algorithm": "mldsa87"}`. **Revoke** needs `vta_connections.delete`: the
 first click arms it with a toast, the next sends it, and a `409` naming what stops signing needs
-one more click to acknowledge. The connect wizard's grant step names the four capabilities the
-grant gives, never "sign-only", and says to run its `pnm acl create` command with `pnm` 0.58.0 or
-later against a VTA at 0.79.0 or later; its **Done** waits for the signing key to be minted. The
+one more click to acknowledge. The connect wizard's grant step names the capabilities the
+grant gives, never "sign-only", and the releases to run its `pnm acl create` command with: four
+capabilities, `pnm` 0.58.0 or later and a VTA at 0.79.0 or later, or, when the gateway creates
+`did:webvh` contexts, six, `pnm` later than 0.91.0 and a VTA later than 0.112.0; its **Done** waits for the signing key to be minted. The
 gateway-wide default is **Settings → Security → Gateway signing**, editable only with both
 `settings.edit` and `key_management.edit`, follows the `[vta]` configuration block while that is
 enabled and nothing is chosen, and is saved only after a confirmation dialog that lists what

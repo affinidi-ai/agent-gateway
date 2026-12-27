@@ -1075,6 +1075,10 @@ pub(crate) mod mock {
         pub key_tasks: Vec<String>,
         /// Every `webvh/dids/create` request, as sent.
         pub webvh_requests: Vec<Value>,
+        /// Answer `webvh/dids/create` with a `403`, after giving the context
+        /// `raced_did` as another gateway process would.
+        pub refuse_webvh: bool,
+        pub raced_did: Option<String>,
         /// The `type` of every `keys/sign-document` request.
         pub sign_tasks: Vec<String>,
         /// Sign with a key other than the context's, keeping everything else.
@@ -1388,6 +1392,14 @@ pub(crate) mod mock {
                 .unwrap()
                 .webvh_requests
                 .push(payload.clone());
+            {
+                let mut state = vta.state.lock().unwrap();
+                if state.refuse_webvh {
+                    state.did = state.raced_did.take();
+                    return (axum::http::StatusCode::FORBIDDEN, Json(json!({ "code": "permissionDenied" })))
+                        .into_response();
+                }
+            }
             let Some(document) = payload
                 .get("didDocument")
                 .cloned()

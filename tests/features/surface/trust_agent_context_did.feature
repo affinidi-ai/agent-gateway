@@ -24,6 +24,17 @@ Feature: The DID the trust agent contexts the gateway creates sign as
     When the operator reads the trust agent status
     Then the trust agent status says new contexts sign as "did_webvh" hosted on "gateway"
 
+  Scenario: A gateway creating did:webvh contexts asks for the permission to set their DIDs
+    Given the deployment has trust agent contexts sign as a did:webvh this gateway hosts
+    And the appliance holds the trust agent connection "agent"
+    When the operator asks for the grant command of the trust agent connection "agent"
+    Then the grant command asks for the capabilities "context-create,key-mint,sign-jws,sign-document,service-owner,context-did-create"
+
+  Scenario: A gateway creating did:key contexts does not ask to set a did:webvh
+    Given the appliance holds the trust agent connection "agent"
+    When the operator asks for the grant command of the trust agent connection "agent"
+    Then the grant command asks for the capabilities "context-create,key-mint,sign-jws,sign-document"
+
   Scenario: A verifier resolves a context did:webvh this gateway hosts
     Given the deployment has trust agent contexts sign as a did:webvh this gateway hosts
     And the gateway has published the log of a context's did:webvh
