@@ -1,0 +1,14 @@
+branch: chore/update-messaging-sdk
+changes:
+  added: []
+  changed:
+    - timestamp: '2026-12-28T11:13:41Z'
+      title: Use affinidi-messaging-sdk 0.60 and the matching crates
+      description: 'The gateway moves to affinidi-messaging-sdk 0.60.2, affinidi-messaging-didcomm 0.17.4, affinidi-did-common 0.6.11, affinidi-did-resolver-cache-sdk 0.11.7 and trust-tasks-proof 0.50.0; the in-process test mediator moves to 0.72.0. A peer did:peer:2 that carries an ML-KEM key now resolves with the accept list of its service; before, it was refused. A gateway that also publishes an ML-KEM key therefore sends such a peer the hybrid post-quantum envelope. The long form of did:peer:4 now resolves too.'
+  fixed: []
+  removed: []
+  security:
+    - timestamp: '2026-12-28T11:06:24Z'
+      title: Refuse DIDComm signatures made with a non-authentication key
+      description: 'Updates the DIDComm messaging library to 0.60.2. A signed DIDComm message is now accepted only when its signing key is listed under authentication in the DID document of the signer, as DIDComm v2.1 requires. Before, any other key in that document could sign.'
+  breaking: []

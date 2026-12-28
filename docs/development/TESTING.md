@@ -193,7 +193,7 @@ The `affinidi-messaging-mediator` dev-dependency turns on the `ml-dsa`, `network
 features of `affinidi-did-resolver-cache-sdk` in every `cargo test` build, including the gateway
 binary the BDD suites spawn; release builds do not get them. With `ml-dsa`, an ML-DSA `did:key` or
 `did:peer` over the resolver's DID size cap resolves in tests but is refused in a release build, so
-a test must not rely on that. The crate is pinned with `=0.66.0` so that a new mediator release
+a test must not rely on that. The crate is pinned with `=0.72.0` so that a new mediator release
 reaches these scenarios only through a deliberate bump.
 
 A scenario that needs a classical envelope after a post-quantum one stops a gateway and puts in
