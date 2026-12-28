@@ -2385,8 +2385,15 @@ async fn legacy_sse_answer_message(
     request: &serde_json::Value,
 ) -> String {
     let (parts, body) = answer.into_parts();
-    let Ok(body) = axum::body::to_bytes(body, 10 * 1024 * 1024).await else {
-        return legacy_sse_error_message(request, "Answer too large to forward".to_string());
+    let body = match axum::body::to_bytes(body, 10 * 1024 * 1024).await {
+        Ok(body) => body,
+        Err(error) if crate::proxy::exceeds_length_limit(&error) => {
+            return legacy_sse_error_message(request, "Answer too large to forward".to_string());
+        }
+        Err(error) => {
+            warn!(error = %error, "Legacy SSE answer could not be read");
+            return legacy_sse_error_message(request, "Answer could not be read".to_string());
+        }
     };
     let body = String::from_utf8_lossy(&body);
     if (parts.status.is_success() && !body.is_empty()) || is_jsonrpc_message(&body) {
@@ -3313,20 +3320,17 @@ async fn proxy_charged_request(
             }
             if let Some(session_id) = legacy_sse_message_session_id(&uri) {
                 let owner = legacy_sse_owner(&state, authenticated_identity.as_ref());
+                use crate::mcp::sse_server::SessionStanding;
+                let standing = CHANNEL_SSE_SESSION_MGR
+                    .standing(&session_id, &owner)
+                    .await;
                 let (refused, held_elsewhere) = if gateway_holds_legacy_sse_sessions(&state.surface) {
-                    (
-                        !CHANNEL_SSE_SESSION_MGR
-                            .session_owned_by(&session_id, &owner)
-                            .await,
-                        CHANNEL_SSE_SESSION_MGR
-                            .session_held_by_another(&session_id, &owner)
-                            .await,
-                    )
+                    (standing != SessionStanding::Owned, standing == SessionStanding::HeldByAnother)
                 } else {
-                    let held = CHANNEL_SSE_SESSION_MGR
-                        .holds_session(&session_id)
-                        .await;
-                    (held, held)
+                    (
+                        standing != SessionStanding::Unknown,
+                        matches!(standing, SessionStanding::Owned | SessionStanding::HeldByAnother),
+                    )
                 };
                 if refused {
                     if held_elsewhere {
@@ -4429,8 +4433,7 @@ async fn proxy_charged_request(
         // POST /mcp/messages/?session_id=X → Forward JSON-RPC through Fabric,
         // then push the response to the SSE session.
         if method == "POST"
-            && path_str.contains("/mcp/messages")
-            && let Some(session_id) = crate::mcp::sse_server::extract_session_id(uri.query())
+            && let Some(session_id) = legacy_sse_message_session_id(&uri)
         {
             channel_info!(
                 config_id,
@@ -5075,8 +5078,7 @@ async fn proxy_charged_request(
 
         // POST /mcp/messages/?session_id=X → Legacy SSE session message
         if method == "POST"
-            && path_str.contains("/mcp/messages")
-            && let Some(session_id) = crate::mcp::sse_server::extract_session_id(uri.query())
+            && let Some(session_id) = legacy_sse_message_session_id(&uri)
         {
             // Enforce inbound + surface OPA policies
             let policy_input = match evaluate_mcp_proxy_opa_policies(
@@ -28197,6 +28199,31 @@ allow if {
             assert_eq!(answer["error"]["code"], -32603, "{answer}");
             assert_eq!(answer["error"]["message"], "Answer too large to forward", "{answer}");
         });
+    }
+
+    #[tokio::test]
+    async fn a_legacy_sse_answer_that_breaks_off_is_logged_and_becomes_a_json_rpc_error_that_says_so() {
+        let request = serde_json::json!({"jsonrpc": "2.0", "id": 7, "method": "tools/list"});
+        let chunks: Vec<Result<&'static str, std::io::Error>> =
+            vec![Ok(r#"{"jsonrpc":"2.0","#), Err(std::io::Error::other("connection reset"))];
+        let answer =
+            axum::response::IntoResponse::into_response(axum::body::Body::from_stream(futures::stream::iter(chunks)));
+        let logs = crate::component_tests::helpers::formatted_logs::FormattedLogs::capture();
+
+        let sent = super::legacy_sse_answer_message(answer, &request).await;
+
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&sent).unwrap(),
+            serde_json::json!({"jsonrpc": "2.0", "id": 7, "error": {"code": -32603, "message": "Answer could not be read"}})
+        );
+        let text = logs.text();
+        let warnings: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("Legacy SSE answer could not be read"))
+            .collect();
+        assert_eq!(warnings.len(), 1, "{text}");
+        assert!(warnings[0].contains("WARN"), "{}", warnings[0]);
+        assert!(warnings[0].contains("connection reset"), "the error is logged: {}", warnings[0]);
     }
 
     #[tokio::test]

@@ -1053,9 +1053,10 @@ The same holds for the MCP passthrough's idle timeout. The Target must send its
 headers within the request timeout, and the call to it is bounded by that lifetime plus the request
 timeout.
 
-The gateway holds at most 10,000 Legacy SSE sessions (`GET /sse` on `proxy://` and `fabric://`
-surfaces, and on standalone MCP proxies). A `GET /sse` beyond that, after sessions whose client has
-disconnected are dropped, is answered with HTTP `429` "Too many active SSE sessions".
+The gateway keeps the Legacy SSE sessions of surfaces (`GET /sse` on `proxy://` and `fabric://`)
+and those of standalone MCP proxies apart, and holds at most 10,000 of each. A `GET /sse` beyond
+that, after sessions whose client has disconnected are dropped, is answered with HTTP `429` "Too
+many active SSE sessions".
 
 A Legacy SSE session belongs to the surface variant or standalone MCP proxy it was opened on, and
 to the caller that opened it when that caller authenticated. A caller is known by its identity
@@ -1074,11 +1075,16 @@ against the proxy the session is opened on. A `POST …/mcp/messages/?session_id
 surface, variant or proxy, or from another caller, is answered as an unknown session would be
 (`404`), whichever MCP revision it uses, and nothing reaches the Target or the session's stream.
 On a surface whose Target is an MCP server, which holds its own Legacy SSE sessions, a message POST
-is passed to that server unless its `session_id` names a session the gateway holds, which is
+is passed to that server unless its `session_id` names a session a surface opened, which is
 answered `404` the same way.
-The gateway logs such a POST as a warning with the start of the session id, and on a surface
-records it as a `request_rejected` with reason `legacy_sse_session_not_owned`; a POST for a session
-that does not exist or has ended is neither logged nor recorded.
+The gateway logs a POST for a session held for another caller, surface or variant as a warning
+with the start of the session id, and records it as a `request_rejected` with reason
+`legacy_sse_session_not_owned`; a standalone MCP proxy logs a POST for another proxy's session the
+same way, without the record. Surfaces and standalone MCP proxies do not look up each other's
+sessions: a POST that crosses between them is answered `404` as an unknown session, neither logged
+nor recorded, and a surface whose Target is an MCP server passes a standalone MCP proxy's session id
+to that server. A POST for a session that does not exist or has ended is neither logged nor
+recorded.
 Sent as `Mcp-Session-Id` on a `POST` by another caller, a session's id is an unknown session, even
 when it was also registered for a Streamable HTTP stream.
 
@@ -1087,8 +1093,10 @@ has not read by then loses its session and its stream ends, and no other session
 POST whose answer could not reach its session's stream is answered `410` "SSE session
 disconnected", on surfaces and standalone MCP proxies alike. The request has reached the Target
 by then, so a client must not retry it as if it had not run. On a `proxy://` or `fabric://` surface,
-an answer that cannot be forwarded as it is (empty, a failure that is not JSON-RPC, or over
-10 MiB) reaches the stream as a JSON-RPC error `-32603` with the request's `id`.
+an answer that cannot be forwarded as it is (empty, a failure that is not JSON-RPC, over 10 MiB,
+or broken off before it ends) reaches the stream as a JSON-RPC error `-32603` with the request's
+`id`, whose message says "Answer too large to forward" for one over 10 MiB and "Answer could not
+be read" for one that broke off; the gateway logs the error that broke it off.
 
 - A body larger than `[a2a] max_body_size` (default 10 MB, which also caps requests) is answered
   with HTTP `502` "Upstream response too large".

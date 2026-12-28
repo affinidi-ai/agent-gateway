@@ -4,11 +4,14 @@ changes:
     - timestamp: '2026-12-23T13:00:00Z'
       title: Log and audit a Legacy SSE message sent on another caller's session
       description: >-
-        A Legacy SSE message POST for a session another caller, surface, surface variant or MCP
-        proxy opened is still answered `404` as an unknown session is, but the gateway now logs
-        it as a warning with the start of the session id, and on a surface records a
-        `request_rejected` with reason `legacy_sse_session_not_owned`, so operators can tell it
-        from an expired session. A session that does not exist or has ended is neither logged nor recorded.
+        A Legacy SSE message POST for a session another caller, surface or surface variant opened
+        is still answered `404` as an unknown session is, but the gateway now logs it as a warning
+        with the start of the session id and records a `request_rejected` with reason
+        `legacy_sse_session_not_owned`, so operators can tell it from an expired session. A
+        standalone MCP proxy logs a POST for another proxy's session the same way, without the
+        record. Surfaces and standalone MCP proxies keep their sessions apart, so a POST that
+        crosses between them is answered `404` without either. A session that does not exist or
+        has ended is neither logged nor recorded.
   changed: []
   fixed:
     - timestamp: '2026-12-22T12:00:00Z'
@@ -22,10 +25,11 @@ changes:
       title: Answer a Legacy SSE call on an MCP proxy surface whose answer can't be forwarded
       description: >-
         A Legacy SSE message POST on a `proxy://` surface whose answer was empty, a failure that
-        is not JSON-RPC, or over 10 MiB was answered `202` and nothing reached the stream, so the
-        client waited for an answer that never came. Such an answer now reaches the stream as a
-        JSON-RPC error with the request's `id`, as on a `fabric://` surface, where an answer over
-        10 MiB now says it was too large to forward.
+        is not JSON-RPC, over 10 MiB or broken off was answered `202` and nothing reached the
+        stream, so the client waited for an answer that never came. Such an answer now reaches the
+        stream as a JSON-RPC error with the request's `id`, as on a `fabric://` surface. On both,
+        an answer over 10 MiB says it was too large to forward, and one that broke off says it
+        could not be read, with the error logged.
   removed: []
   security:
     - timestamp: '2026-12-21T12:00:00Z'
@@ -54,7 +58,8 @@ changes:
         now belongs to the surface or MCP proxy it was opened on. A POST through another surface
         or proxy is answered `404` as an unknown session is, in either MCP revision, and nothing
         reaches the Target or the stream. A surface whose Target is an MCP server still passes
-        that server's own session messages on, but answers `404` to an id the gateway holds.
+        that server's own session messages on, but answers `404` to the id of a session a surface
+        opened.
     - timestamp: '2026-12-21T12:00:00Z'
       title: Accept Legacy SSE messages only from the caller that opened the session
       description: >-

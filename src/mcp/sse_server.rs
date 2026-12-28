@@ -129,6 +129,19 @@ struct SseSession {
     last_active: Instant,
 }
 
+/// Where a session id stands for a message from one owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionStanding {
+    /// No session has this id.
+    Unknown,
+    /// The session's client has gone; it is dropped at the next cleanup.
+    Ended,
+    /// A live session that takes messages from the owner.
+    Owned,
+    /// A live session that does not take messages from the owner.
+    HeldByAnother,
+}
+
 /// Manages SSE sessions for the MCP proxy server.
 ///
 /// Thread-safe and Clone-able — shared across handlers via axum Extension.
@@ -293,15 +306,23 @@ impl SseSessionManager {
             .is_some_and(|s| !s.owner.admits(owner))
     }
 
-    /// Whether the gateway holds a session `session_id`, whoever owns it.
-    pub async fn holds_session(
+    /// Where `session_id` stands for a message from `owner`.
+    pub async fn standing(
         &self,
         session_id: &str,
-    ) -> bool {
-        self.sessions
+        owner: &SessionOwner,
+    ) -> SessionStanding {
+        match self
+            .sessions
             .read()
             .await
-            .contains_key(session_id)
+            .get(session_id)
+        {
+            None => SessionStanding::Unknown,
+            Some(session) if session.tx.is_closed() => SessionStanding::Ended,
+            Some(session) if session.owner.admits(owner) => SessionStanding::Owned,
+            Some(_) => SessionStanding::HeldByAnother,
+        }
     }
 
     /// Remove a session (called when the SSE stream closes).

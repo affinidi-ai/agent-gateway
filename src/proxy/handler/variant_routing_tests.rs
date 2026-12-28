@@ -1188,3 +1188,45 @@ fn a_gateway_held_legacy_sse_session_id_is_refused_on_an_http_target_while_other
         assert_eq!(target.received().len(), 1, "the Target's own session message is passed through");
     });
 }
+
+#[test]
+fn a_post_to_another_owners_ended_legacy_sse_session_is_refused_but_neither_recorded_nor_logged() {
+    run_on_large_stack(async {
+        let mut surface = mcp_surface(Some("v-prod"));
+        surface.target.endpoint = "fabric://not-connected/remote-surface".into();
+        let (events, messages) = open_legacy_sse_session(router(surface.clone()), "/mcp$beta/sse").await;
+        let session_id = messages
+            .rsplit("session_id=")
+            .next()
+            .unwrap()
+            .to_string();
+        drop(events);
+        let target = crate::component_tests::helpers::RecordingTarget::start(axum::http::StatusCode::OK, &[]).await;
+        let mut http = mcp_surface(None);
+        http.surface_id = "http-tools".into();
+        http.access_point.route = "/http".into();
+        http.target.endpoint = target.url.clone();
+        let post = |path: String| {
+            axum::http::Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("content-type", "application/json")
+                .header("mcp-protocol-version", crate::mcp::MCP_LEGACY_VERSION)
+                .body(axum::body::Body::from(json!({"jsonrpc": "2.0", "id": 7, "method": "tools/list"}).to_string()))
+                .unwrap()
+        };
+        let logs = crate::component_tests::helpers::formatted_logs::FormattedLogs::capture();
+
+        let (base, base_events) = dispatch(router(surface), post(messages.replacen("/mcp$beta/", "/mcp/", 1))).await;
+        let (other, other_events) =
+            dispatch(router(http), post(format!("/http/mcp/messages/?session_id={session_id}"))).await;
+
+        assert_eq!(base, axum::http::StatusCode::NOT_FOUND);
+        assert_eq!(other, axum::http::StatusCode::NOT_FOUND, "an ended surface session's id is still not passed on");
+        assert!(target.received().is_empty(), "the ended session's id reached the Target");
+        assert_eq!(refusals(&base_events), vec![], "an ended session is not recorded");
+        assert_eq!(refusals(&other_events), vec![], "an ended session is not recorded");
+        let text = logs.text();
+        assert!(!text.contains("Legacy SSE session belongs to another"), "an ended session is logged: {text}");
+    });
+}
