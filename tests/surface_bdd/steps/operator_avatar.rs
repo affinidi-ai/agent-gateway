@@ -3,7 +3,7 @@ use reqwest::Method;
 use reqwest::multipart::{Form, Part};
 use serde_json::Value;
 
-use crate::bdd_support::admin_client::{AdminApiClient, recorded_response};
+use crate::bdd_support::admin_client::{AdminApiClient, recorded_response, recorded_response_keeping_text};
 use crate::world::SurfaceWorld;
 
 const PNG_IMAGE: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0";
@@ -22,7 +22,7 @@ fn operator_client<'a>(
 async fn upload_avatar(
     world: &mut SurfaceWorld,
     operator: &str,
-    bytes: &'static [u8],
+    bytes: impl Into<std::borrow::Cow<'static, [u8]>>,
     sent_as: &str,
 ) {
     let port = world
@@ -45,7 +45,7 @@ async fn upload_avatar(
         .await
         .unwrap_or_else(|error| panic!("uploading an avatar as operator '{operator}': {error}"));
     world.admin_response = Some(
-        recorded_response(response)
+        recorded_response_keeping_text(response)
             .await
             .expect("reading the avatar upload answer"),
     );
@@ -81,29 +81,78 @@ async fn operator_uploads_svg_avatar(
     upload_avatar(world, &operator, SVG_DOCUMENT, &sent_as).await;
 }
 
+#[when(expr = "operator {string} uploads a PNG image of {int} MiB as their avatar")]
+async fn operator_uploads_large_png_avatar(
+    world: &mut SurfaceWorld,
+    operator: String,
+    mib: usize,
+) {
+    let mut image = PNG_IMAGE.to_vec();
+    image.resize(mib * 1024 * 1024, 0);
+    upload_avatar(world, &operator, image, "image/png").await;
+}
+
+/// The headers the avatar of `operator` is served with, after a `200`, at the URL the dashboard
+/// loads it from: `/<avatar_path>` at the gateway's root, not below the Admin API.
+async fn served_avatar_headers(
+    world: &mut SurfaceWorld,
+    operator: &str,
+) -> std::collections::HashMap<String, String> {
+    let profile = profile_of(world, operator).await;
+    let path = profile["avatar_path"]
+        .as_str()
+        .unwrap_or_else(|| panic!("operator '{operator}' must have an avatar: {profile}"));
+    let port = world
+        .infra
+        .as_ref()
+        .expect("the gateway must be running")
+        .gateway_port;
+    let response = reqwest::Client::new()
+        .get(format!("http://127.0.0.1:{port}/{path}"))
+        .send()
+        .await
+        .unwrap_or_else(|error| panic!("reading the avatar of operator '{operator}': {error}"));
+    let served = recorded_response(response)
+        .await
+        .expect("reading the avatar");
+    assert_eq!(served.status, 200, "the avatar at /{path}");
+    served.headers
+}
+
 #[then(expr = "the avatar of operator {string} is served as {string}")]
 async fn avatar_is_served_as(
     world: &mut SurfaceWorld,
     operator: String,
     content_type: String,
 ) {
-    let profile = profile_of(world, &operator).await;
-    let path = profile["avatar_path"]
-        .as_str()
-        .unwrap_or_else(|| panic!("operator '{operator}' must have an avatar: {profile}"));
-    let served = operator_client(world, &operator)
-        .send_recorded_json(Method::GET, &format!("/{path}"), None::<&Value>)
-        .await
-        .unwrap_or_else(|error| panic!("reading the avatar of operator '{operator}': {error}"));
-    assert_eq!(served.status, 200, "the avatar at {path}");
+    let headers = served_avatar_headers(world, &operator).await;
     assert_eq!(
-        served
-            .headers
+        headers
             .get("content-type")
             .map(String::as_str),
         Some(content_type.as_str()),
-        "{path}"
+        "{headers:?}"
     );
+}
+
+#[then(expr = "a browser may not take the avatar of operator {string} for another type or run it")]
+async fn avatar_is_not_sniffed_or_run(
+    world: &mut SurfaceWorld,
+    operator: String,
+) {
+    let headers = served_avatar_headers(world, &operator).await;
+    assert_eq!(
+        headers
+            .get("x-content-type-options")
+            .map(String::as_str),
+        Some("nosniff"),
+        "{headers:?}"
+    );
+    let policy = headers
+        .get("content-security-policy")
+        .map(String::as_str)
+        .unwrap_or_default();
+    assert!(policy.contains("default-src 'none'") && policy.contains("sandbox"), "{headers:?}");
 }
 
 #[then(expr = "operator {string} has no avatar they uploaded")]

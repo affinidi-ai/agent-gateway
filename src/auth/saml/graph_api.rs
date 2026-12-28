@@ -114,16 +114,16 @@ impl GraphApiClient {
             .context("Failed to fetch user photo")?;
 
         match response.status().as_u16() {
-            200 => {
-                // Success - user has a photo
-                let bytes = response
-                    .bytes()
-                    .await
-                    .map_err(reqwest::Error::without_url)
-                    .context("Failed to read photo bytes")?;
-                info!("Successfully fetched avatar: {} bytes", bytes.len());
-                Ok(Some(bytes.to_vec()))
-            }
+            200 => match read_at_most(response, crate::auth::avatar::MAX_AVATAR_BYTES).await? {
+                Some(bytes) => {
+                    info!("Successfully fetched avatar: {} bytes", bytes.len());
+                    Ok(Some(bytes))
+                }
+                None => {
+                    warn!("The profile photo is larger than an avatar may be; it is not stored");
+                    Ok(None)
+                }
+            },
             404 => {
                 // User doesn't have a photo
                 info!("User has no avatar in Azure AD");
@@ -144,6 +144,9 @@ impl GraphApiClient {
     ) -> Result<String> {
         use tokio::fs;
 
+        if avatar_bytes.len() > crate::auth::avatar::MAX_AVATAR_BYTES {
+            anyhow::bail!("the profile photo is larger than an avatar may be");
+        }
         let extension = crate::auth::avatar::image_extension(avatar_bytes)
             .context("the profile photo is not a PNG, JPEG, GIF or WebP image")?;
 
@@ -166,9 +169,90 @@ impl GraphApiClient {
     }
 }
 
+/// The body of `response`, or `None` when it is longer than `limit`. No more than `limit` bytes are
+/// held before a longer body is refused.
+async fn read_at_most(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<Option<Vec<u8>>> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return Ok(None);
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .context("Failed to read photo bytes")?
+    {
+        if body.len() + chunk.len() > limit {
+            return Ok(None);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(Some(body))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_profile_photo_over_the_avatar_limit_is_neither_read_whole_nor_saved() {
+        let limit = crate::auth::avatar::MAX_AVATAR_BYTES;
+        let answer = |bytes: Vec<u8>| reqwest::Response::from(axum::http::Response::new(bytes));
+        let streamed = |bytes: Vec<u8>| {
+            let chunks = bytes
+                .chunks(64 * 1024)
+                .map(|chunk| Ok::<_, std::io::Error>(chunk.to_vec()))
+                .collect::<Vec<_>>();
+            reqwest::Response::from(axum::http::Response::new(reqwest::Body::wrap_stream(futures::stream::iter(
+                chunks,
+            ))))
+        };
+
+        let at_the_limit = read_at_most(answer(vec![0; limit]), limit)
+            .await
+            .expect("read");
+        assert_eq!(at_the_limit.map(|bytes| bytes.len()), Some(limit));
+        assert!(
+            read_at_most(answer(vec![0; limit + 1]), limit)
+                .await
+                .expect("read")
+                .is_none(),
+            "a longer answer is refused by its length"
+        );
+        assert!(
+            read_at_most(streamed(vec![0; limit + 1]), limit)
+                .await
+                .expect("read")
+                .is_none(),
+            "and by what arrives when it gives no length"
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let avatars_path = dir
+            .path()
+            .to_str()
+            .expect("utf-8 path");
+        let mut photo = b"\xff\xd8\xff\xe0\0\x10JFIF".to_vec();
+        photo.resize(limit + 1, 0);
+        assert!(
+            GraphApiClient::save_avatar(&photo, "user-1", avatars_path)
+                .await
+                .is_err()
+        );
+        photo.truncate(limit);
+        assert_eq!(
+            GraphApiClient::save_avatar(&photo, "user-1", avatars_path)
+                .await
+                .expect("a photo of the limit is saved"),
+            "user-1.jpg"
+        );
+    }
 
     #[tokio::test]
     async fn a_profile_photo_is_saved_only_as_the_image_it_is() {

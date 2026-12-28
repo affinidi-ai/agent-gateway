@@ -18,6 +18,7 @@ Feature: Choosing where an A2A proxy sends its secret needs secrets.view
     Given the operator has created an A2A proxy "worker" that sends the secret "direct-line-secret"
     When operator "pete" changes the description of the A2A proxy "worker" and keeps its secret and base URL
     Then the admin API response status is 200
+    And the A2A proxy "worker" has the description "changed"
 
   Scenario: An operator who may not read secrets cannot change where an A2A proxy sends its secret
     Given the operator has created an A2A proxy "worker" that sends the secret "direct-line-secret"
@@ -25,7 +26,7 @@ Feature: Choosing where an A2A proxy sends its secret needs secrets.view
     Then the admin API response status is 403
     And the A2A proxy "worker" sends its secret to "https://directline.botframework.com/v3/directline"
 
-  Scenario: An A2A proxy does not send its secret to a host outside the Direct Line service
+  Scenario: Pointing an A2A proxy at a host outside the Direct Line service is refused
     Given the operator has created an A2A proxy "worker" that sends the secret "direct-line-secret"
     When the operator points the A2A proxy "worker" at "https://example.com/v3/directline"
     Then the admin API response status is 400

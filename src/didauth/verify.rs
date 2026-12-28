@@ -371,9 +371,10 @@ const ANSWER_POOL_LIMITS: PoolLimits = PoolLimits {
 /// The pool for answers on surfaces whose DID Auth accepts any DID.
 static OPEN_SURFACE_POOL: std::sync::LazyLock<ResolutionPool> = std::sync::LazyLock::new(ResolutionPool::for_answers);
 
-/// The pool for answers on surfaces with `allowed_dids`. Only a listed DID gets a challenge there,
-/// so answers for DIDs anyone chooses never take these slots, and a failure anyone can cause
-/// through a surface that accepts any DID does not refuse that DID here.
+/// The pool for answers on surfaces with `allowed_dids`. An answer for a DID the surface does not
+/// list is refused before it asks for a slot, so answers for DIDs anyone chooses never take these
+/// slots, and a failure anyone can cause through a surface that accepts any DID does not refuse
+/// that DID here.
 static LISTED_SURFACE_POOL: std::sync::LazyLock<ResolutionPool> = std::sync::LazyLock::new(ResolutionPool::for_answers);
 
 /// The pool for DID Auth answers on a surface with `config`: surfaces that accept any DID share

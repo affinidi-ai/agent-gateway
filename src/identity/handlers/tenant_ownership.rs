@@ -204,6 +204,7 @@ pub async fn reassign_ownership(
         validate_tenant_id(tenant_id).map_err(|message| OwnershipApiError::BadRequest(message.to_string()))?;
     }
     let kind = parse_owned_kind(&raw_kind)?;
+    let updates = hold_updates_of(kind).await;
     let resource = load_owned_resource(&state, kind, &id)
         .await?
         .ok_or_else(|| OwnershipApiError::NotFound(format!("{} '{}' not found", kind, id)))?;
@@ -243,7 +244,7 @@ pub async fn reassign_ownership(
             .as_ref()
             .map(|Extension(delegation)| delegation.token_id.as_str()),
     );
-    persist_tenant_id(&state, kind, &id, request.tenant_id.clone(), actor.as_ref()).await?;
+    persist_tenant_id(&state, kind, &id, request.tenant_id.clone(), actor.as_ref(), updates.as_ref()).await?;
 
     Ok(Json(OwnershipReassignmentResponse {
         kind: kind.to_string(),
@@ -1105,12 +1106,26 @@ fn reassignment_conflicts(
         .collect()
 }
 
+/// The lock an update of a `kind` resource holds, held by a tenant move of one from its first read
+/// to its write, so no update changes what the move's conflict check read: an A2A proxy's, so no
+/// update points the proxy at another secret meanwhile ([`hold_a2a_proxy_updates`]). Other kinds
+/// have none.
+///
+/// [`hold_a2a_proxy_updates`]: crate::a2a_proxies::handlers::hold_a2a_proxy_updates
+async fn hold_updates_of(kind: ResourceKind) -> Option<crate::a2a_proxies::handlers::A2aProxyUpdates> {
+    match kind {
+        ResourceKind::A2aProxies => Some(crate::a2a_proxies::handlers::hold_a2a_proxy_updates().await),
+        _ => None,
+    }
+}
+
 async fn persist_tenant_id(
     state: &IdentityApiState,
     kind: ResourceKind,
     id: &str,
     tenant_id: Option<String>,
     actor: Option<&crate::delegation_vault::audit::AuditCallerContext>,
+    updates: Option<&crate::a2a_proxies::handlers::A2aProxyUpdates>,
 ) -> Result<(), OwnershipApiError> {
     match kind {
         ResourceKind::Gateways => {
@@ -1320,17 +1335,8 @@ async fn persist_tenant_id(
                 .a2a_proxy_store
                 .as_ref()
                 .ok_or_else(|| unavailable(kind))?;
-            let mut resource = store
-                .get(id)
-                .await
-                .map_err(internal)?
-                .ok_or_else(|| missing(kind, id))?;
-            resource.tenant_id = tenant_id;
-            resource.updated_at = chrono::Utc::now();
-            store
-                .update(&resource)
-                .await
-                .map_err(internal)?;
+            let updating = updates.ok_or_else(|| internal("an A2A proxy is moved only under its update lock"))?;
+            move_a2a_proxy(store, id, tenant_id, updating).await?;
         }
         ResourceKind::CredentialProviders => {
             let store = state
@@ -1595,6 +1601,33 @@ fn refuse_provided_mediator(mediator: &crate::mediators::types::Mediator) -> Res
     Ok(())
 }
 
+/// Give the A2A proxy `id` to `tenant_id`, under the A2A proxy update lock the caller has held since
+/// before its conflict check (`_updating`), so an edit made meanwhile is neither undone by the move
+/// nor changes what the check read. A proxy whose stored settings no longer pass its checks, such as
+/// one stored with a base URL off the Direct Line hosts, is refused with `400`, as an edit of it is,
+/// until an administrator corrects it.
+async fn move_a2a_proxy(
+    store: &crate::a2a_proxies::FileSystemA2aProxyStore,
+    id: &str,
+    tenant_id: Option<String>,
+    _updating: &crate::a2a_proxies::handlers::A2aProxyUpdates,
+) -> Result<(), OwnershipApiError> {
+    let mut resource = store
+        .get(id)
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| missing(ResourceKind::A2aProxies, id))?;
+    resource.tenant_id = tenant_id;
+    resource.updated_at = chrono::Utc::now();
+    resource
+        .validate()
+        .map_err(OwnershipApiError::BadRequest)?;
+    store
+        .update(&resource)
+        .await
+        .map_err(internal)
+}
+
 fn unavailable(kind: ResourceKind) -> OwnershipApiError {
     OwnershipApiError::Internal(format!("{} store is not configured", kind))
 }
@@ -1615,6 +1648,87 @@ mod tests {
     use super::*;
     use regex::Regex;
     use std::sync::Arc;
+
+    /// A tenant move of an A2A proxy holds the lock its updates hold from its first read, before
+    /// the conflict check, to its write: an update waits for the move, and the move for an update
+    /// in progress. Other kinds take no such lock.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_tenant_move_of_an_a2a_proxy_holds_the_update_lock_from_before_its_check() {
+        let waits_for = |holder: crate::a2a_proxies::handlers::A2aProxyUpdates, waiter: tokio::task::JoinHandle<()>| async move {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(200);
+            while tokio::time::Instant::now() < deadline {
+                assert!(!waiter.is_finished(), "the other writer waits while the lock is held");
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            drop(holder);
+            waiter
+                .await
+                .expect("and goes on once it is released");
+        };
+
+        let moving = hold_updates_of(ResourceKind::A2aProxies)
+            .await
+            .expect("a move of an A2A proxy holds the update lock");
+        let update = tokio::spawn(async {
+            drop(crate::a2a_proxies::handlers::hold_a2a_proxy_updates().await);
+        });
+        waits_for(moving, update).await;
+
+        let updating = crate::a2a_proxies::handlers::hold_a2a_proxy_updates().await;
+        let a_move = tokio::spawn(async {
+            assert!(
+                hold_updates_of(ResourceKind::A2aProxies)
+                    .await
+                    .is_some()
+            );
+        });
+        waits_for(updating, a_move).await;
+
+        assert!(
+            hold_updates_of(ResourceKind::McpProxies)
+                .await
+                .is_none()
+        );
+    }
+
+    /// A proxy stored with a base URL off the Direct Line hosts, as one saved before that rule could
+    /// be, is not moved to another tenant: the move answers `400`, not `500`, and nothing changes.
+    #[tokio::test]
+    async fn moving_an_a2a_proxy_stored_off_the_direct_line_hosts_is_a_bad_request() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stored = serde_json::json!({
+            "id": "proxy-1", "name": "worker",
+            "backend": {
+                "kind": "copilot_direct_line", "secret_id": "direct-line-secret",
+                "base_url": "https://directline.invalid/v3/directline"
+            },
+            "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"
+        });
+        std::fs::write(
+            dir.path()
+                .join("proxy-1.json"),
+            stored.to_string(),
+        )
+        .expect("stored proxy");
+        let store = crate::a2a_proxies::FileSystemA2aProxyStore::new(dir.path().to_path_buf())
+            .await
+            .expect("store");
+
+        let updating = crate::a2a_proxies::handlers::hold_a2a_proxy_updates().await;
+        let refused = move_a2a_proxy(&store, "proxy-1", Some("tenant-a".to_string()), &updating).await;
+        drop(updating);
+
+        assert!(
+            matches!(&refused, Err(OwnershipApiError::BadRequest(message)) if message.contains("Direct Line")),
+            "{refused:?}"
+        );
+        let kept = store
+            .get("proxy-1")
+            .await
+            .expect("get")
+            .expect("still stored");
+        assert_eq!(kept.tenant_id, None);
+    }
 
     fn edge(
         source_tenant: Option<&str>,

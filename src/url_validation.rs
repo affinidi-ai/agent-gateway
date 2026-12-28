@@ -697,6 +697,20 @@ pub(crate) fn is_loopback_name_did_domain(domain: &str) -> bool {
     did_domain_host_is(domain, |host| matches!(host, Host::Domain(name) if is_loopback_host_name(name)))
 }
 
+/// Whether `raw`, an absolute URL, names a [local](is_local_url) IP address, or exactly the name
+/// `localhost`, in any case and with or without a trailing root dot. Unlike [`is_local_url`] it
+/// takes no other name, a `*.localhost` one included: a name is not resolved here, and a resolver
+/// may answer one with any address.
+pub(crate) fn is_local_address_url(raw: &str) -> bool {
+    Url::parse(raw)
+        .ok()
+        .is_some_and(|url| match url.host() {
+            Some(Host::Domain(name)) => normalised_host_name(name) == "localhost",
+            Some(host) => is_local_host(&host),
+            None => false,
+        })
+}
+
 /// Whether a DID domain is likely out of a hosted mediator's reach: a
 /// [loopback DID domain](is_loopback_did_domain), a private, link-local,
 /// unique-local or shared (`100.64.0.0/10`) address, or an mDNS `*.local` name.
@@ -1460,6 +1474,35 @@ mod tests {
         assert!(!is_local_url("https://mediator.example/mediator/v1"));
         assert!(!is_local_url("not a url"));
         assert!(!is_local_url("localhost:7037"));
+    }
+
+    #[test]
+    fn a_local_address_url_names_a_local_ip_address_or_localhost_and_no_other_name() {
+        for url in [
+            "http://localhost:9/v3/directline",
+            "http://LOCALHOST.:9",
+            "http://127.0.0.1:9",
+            "http://0.0.0.0:9",
+            "http://[::1]:9",
+            "http://10.1.2.3",
+            "http://192.168.0.10",
+            "http://169.254.1.1",
+            "http://[fd00::1]",
+        ] {
+            assert!(is_local_address_url(url), "{url}");
+        }
+        for url in [
+            "http://stand-in.localhost:9",
+            "http://directline-mock:8080",
+            "http://localhost.example",
+            "https://example.com",
+            "http://203.0.113.7",
+            "http://100.64.0.1",
+            "not a url",
+            "localhost:9",
+        ] {
+            assert!(!is_local_address_url(url), "{url}");
+        }
     }
 
     /// The shared address space and mDNS names count only for a DID domain: a

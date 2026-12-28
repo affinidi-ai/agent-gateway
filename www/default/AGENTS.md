@@ -60,21 +60,24 @@ Applies to:
    offers a Refresh button (`wizard-mediator-refresh-button`) in that state and below the list, since
    a directory can take a moment to answer after the gateway starts; a load error shows as
    `wizard-mediator-load-error`.
-10. Dashboard routes are served from the gateway root, so a top-level route must not share a
+12. Dashboard routes are served from the gateway root, so a top-level route must not share a
     prefix with a gateway channel (`/agents`, `/payments`, `/routes`, ... in
     `config/examples/gateway.example.json`). In-app navigation still works, but refresh, deep links
     and new tabs reach the proxy and return 404. Agent endpoints default to `/agents/<surface-name>`,
     so `/agents` in particular is never a dashboard route. Add every new top-level route to
     `SPA_RESERVED_TOP_LEVEL` in `src/proxy/paths.rs`.
-12. Third-party styles, fonts and scripts ship with the dashboard, never from a CDN.
+13. Third-party styles, fonts and scripts ship with the dashboard, never from a CDN.
     `public/index.html` links the SB Admin 2 theme first
     (`public/dashboard/vendor/sb-admin-2`, byte for byte its npm 4.1.4 release, with its licence,
-    copied as is so the build does not rewrite it). `src/styles/vendor.css` imports Font Awesome,
-    the Nunito font and Bootstrap 5, in that order, and `src/index.tsx` imports it and the
-    Bootstrap 5 script first. The production build keeps those styles in one `vendor-styles`
-    stylesheet (`craco.config.js`), so Bootstrap 5 still applies after SB Admin 2.
-    `src/indexHtml.test.ts` fails on any `href` or `src` in `public/index.html` that names another
-    origin.
+    copied as is so the build does not rewrite it). The build adds its own stylesheets after
+    that link, so Bootstrap 5 applies after SB Admin 2 however they are split.
+    `src/styles/vendor.css` imports Font Awesome, the Nunito font and Bootstrap 5, in that order,
+    and `src/index.tsx` imports it and the Bootstrap 5 script first. The production build keeps
+    those styles in one `vendor-styles` stylesheet (`craco.config.js`), so they keep the order
+    `vendor.css` gives them. SB Admin 2's `bg-login-image`, `bg-register-image` and
+    `bg-password-image` classes load images from another origin: never use them.
+    `src/indexHtml.test.ts` fails on any `href`, `src`, `srcset`, CSS `url()` or `@import` in
+    `public/index.html` that names another origin, and on any use of those three classes.
 
 ## Toasts
 
@@ -205,11 +208,13 @@ login. `App.tsx` renders it in place of `AuthenticatedApp`, so it has no sidebar
 ## Profile page
 
 The avatar picker on `/profile` (`pages/ProfilePage.tsx`) offers only PNG, JPEG, GIF and WebP
-files (its `accept` lists those four types) and refuses another type, or a file over 2 MB, before
+files (its `accept` lists those four types) and refuses another type, or a file over 2 MiB, before
 it uploads, with "Please select a PNG, JPEG, GIF or WebP image" or "Image size must be 2 MB or
 less". Its help text reads "Max size: 2 MB. Formats: PNG, JPEG, GIF, WebP". These match the
 gateway, which judges an avatar by its bytes and refuses anything else with `400` and a file over
-2 MiB with `413` (`POST /v1/profile/avatar`), so change both together.
+2 MiB with `413` (`POST /v1/profile/avatar`), so change both together. When the gateway refuses an
+upload with `400` or `413`, the page shows the gateway's reason; any other failure shows "Failed
+to upload avatar".
 
 ## Surface Builder
 

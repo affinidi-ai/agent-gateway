@@ -623,6 +623,22 @@ pub fn avatar_body_limit() -> axum::extract::DefaultBodyLimit {
     axum::extract::DefaultBodyLimit::max(avatar::MAX_AVATAR_UPLOAD_BYTES)
 }
 
+/// What an uploader is told when the upload's body could not be read. The parser's error goes to
+/// the log.
+const UNREADABLE_UPLOAD: &str = "Failed to read the upload";
+
+/// The answer to an upload whose body could not be read: `413` with [`avatar::AVATAR_TOO_LARGE`]
+/// when it is over the route's body limit, otherwise `400`, so a malformed or cut-off upload, such
+/// as one whose client went away, is not answered as a server error.
+fn refused_upload(error: axum::extract::multipart::MultipartError) -> (StatusCode, String) {
+    if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        (StatusCode::PAYLOAD_TOO_LARGE, avatar::AVATAR_TOO_LARGE.to_string())
+    } else {
+        tracing::info!(error = %error, "{UNREADABLE_UPLOAD}");
+        (StatusCode::BAD_REQUEST, UNREADABLE_UPLOAD.to_string())
+    }
+}
+
 /// Upload the caller's avatar. It is stored only when its bytes are an image an avatar may be, under
 /// the extension of what it is, whatever type the upload claimed.
 pub async fn upload_avatar(
@@ -644,14 +660,14 @@ pub async fn upload_avatar(
     while let Some(field) = multipart
         .next_field()
         .await
-        .map_err(|e| (e.status(), format!("Failed to read multipart field: {}", e)))?
+        .map_err(refused_upload)?
     {
         if avatar_data.is_none() && field.name() == Some("avatar") {
             avatar_data = Some(
                 field
                     .bytes()
                     .await
-                    .map_err(|e| (e.status(), format!("Failed to read file data: {}", e)))?
+                    .map_err(refused_upload)?
                     .to_vec(),
             );
         }
@@ -1384,6 +1400,54 @@ mod tests {
                     .0
             }
 
+            /// Sends an upload whose body stops with an error after `start`, as one does when its
+            /// client goes away, or `start` then `padding` bytes and the closing boundary when
+            /// `cut_off` is false. Answers the status and the response text.
+            async fn upload_stream(
+                &self,
+                user_id: &str,
+                padding: usize,
+                cut_off: bool,
+            ) -> (StatusCode, String) {
+                let boundary = "avatar-boundary";
+                let start = [
+                    format!(
+                        "--{boundary}\r\nContent-Disposition: form-data; name=\"avatar\"; filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\n"
+                    )
+                    .as_bytes(),
+                    b"\x89PNG\r\n\x1a\n",
+                ]
+                .concat();
+                let mut chunks: Vec<std::io::Result<Vec<u8>>> = vec![Ok(start)];
+                if cut_off {
+                    chunks.push(Err(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "connection reset")));
+                } else {
+                    chunks.push(Ok(vec![b'a'; padding]));
+                    chunks.push(Ok(format!("\r\n--{boundary}--\r\n").into_bytes()));
+                }
+                let request = Request::builder()
+                    .method("POST")
+                    .uri("/v1/profile/avatar")
+                    .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+                    .body(Body::from_stream(futures::stream::iter(chunks)))
+                    .unwrap();
+                let response = user_routes_for_tests(
+                    self.storage.clone(),
+                    self.sessions.clone(),
+                    None,
+                    Some(self.notifications.clone()),
+                    user_id,
+                )
+                .oneshot(request)
+                .await
+                .unwrap();
+                let status = response.status();
+                let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                (status, String::from_utf8_lossy(&bytes).into_owned())
+            }
+
             async fn stored(
                 &self,
                 user_id: &str,
@@ -2108,6 +2172,34 @@ mod tests {
             assert_eq!(over_the_body_limit, StatusCode::PAYLOAD_TOO_LARGE);
             assert_eq!(within_it, StatusCode::OK, "a small part after the avatar is read and ignored");
             assert_eq!(avatar_files_of(&fixture, "member-1"), ["member-1.png"]);
+        }
+
+        #[tokio::test]
+        async fn an_upload_the_client_cuts_off_is_a_bad_request_and_one_over_the_limit_says_why() {
+            let fixture = fixture().await;
+            fixture
+                .member("member-1", UserStatus::Approved, false)
+                .await;
+
+            let logs = crate::component_tests::helpers::formatted_logs::FormattedLogs::capture();
+            let (cut_off, cut_off_message) = fixture
+                .upload_stream("member-1", 0, true)
+                .await;
+            let (too_large, message) = fixture
+                .upload_stream("member-1", crate::auth::avatar::MAX_AVATAR_UPLOAD_BYTES, false)
+                .await;
+
+            assert_eq!(cut_off, StatusCode::BAD_REQUEST, "the client's broken upload is not a server error");
+            assert_eq!(cut_off_message, UNREADABLE_UPLOAD, "the uploader is not shown the parser's error");
+            let text = logs.text();
+            assert!(
+                text.lines()
+                    .any(|line| line.contains(UNREADABLE_UPLOAD) && line.contains("error=")),
+                "the parser's error is logged: {text}"
+            );
+            assert_eq!(too_large, StatusCode::PAYLOAD_TOO_LARGE);
+            assert_eq!(message, crate::auth::avatar::AVATAR_TOO_LARGE);
+            assert!(avatar_files_of(&fixture, "member-1").is_empty(), "nothing is stored");
         }
 
         #[tokio::test]

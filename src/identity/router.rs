@@ -3297,9 +3297,33 @@ pub async fn create_identity_api_router(
             ))
             .allow_headers([AUTHORIZATION, CONTENT_TYPE]),
     )
-    // Serve avatar files with proper MIME types and cache control
-    .nest_service(
-        "/avatars",
+    .nest_service("/avatars", avatar_files(avatars_path))
+}
+
+/// The path the dashboard loads avatar files from, at the gateway's root: a profile's
+/// `avatar_path` is `avatars/<file>`. The identity API serves the same files below its own prefix,
+/// at the same path written out, so the route walk in `auth_manager::middleware` can read it.
+pub const AVATAR_URL_PREFIX: &str = "/avatars";
+
+/// `router` under the headers of avatar files: a browser never sniffs another type, runs nothing
+/// in them and shows them in no frame, whatever their bytes, since files stored before uploads were
+/// checked by content may not be images. The headers replace any the files had.
+pub fn with_avatar_file_headers(router: Router) -> Router {
+    router
+        .layer(SetResponseHeaderLayer::overriding(
+            axum::http::header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        ))
+        .layer(SetResponseHeaderLayer::overriding(
+            axum::http::header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static("default-src 'none'; frame-ancestors 'none'; sandbox"),
+        ))
+}
+
+/// Serves the avatar files under `avatars_path`, typed by their extension, under the headers of
+/// avatar files.
+fn avatar_files(avatars_path: impl AsRef<std::path::Path>) -> Router {
+    with_avatar_file_headers(
         Router::new()
             .fallback_service(
                 ServeDir::new(avatars_path)
@@ -3696,5 +3720,46 @@ mod oidc_route_tests {
         let (status, page) = post_form(&app, "/oidc/initiate", "iss=https%3A%2F%2Fother.example").await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(page.contains("not for this dashboard"), "{page}");
+    }
+}
+
+#[cfg(test)]
+mod avatar_file_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    /// An avatar file is served typed by its extension, and a browser may not sniff another type
+    /// from it, run anything in it or frame it, also when its bytes are HTML.
+    #[tokio::test]
+    async fn an_avatar_file_is_served_without_sniffing_scripts_or_framing() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("user-1.png"), b"<html><script>alert(1)</script></html>").unwrap();
+
+        let response = avatar_files(dir.path())
+            .oneshot(
+                Request::get("/user-1.png")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let header = |name: axum::http::HeaderName| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string)
+        };
+        assert_eq!(header(axum::http::header::CONTENT_TYPE).as_deref(), Some("image/png"));
+        assert_eq!(header(axum::http::header::X_CONTENT_TYPE_OPTIONS).as_deref(), Some("nosniff"));
+        assert_eq!(
+            header(axum::http::header::CONTENT_SECURITY_POLICY).as_deref(),
+            Some("default-src 'none'; frame-ancestors 'none'; sandbox")
+        );
+        assert_eq!(header(CACHE_CONTROL).as_deref(), Some("public, max-age=31536000, immutable"));
     }
 }

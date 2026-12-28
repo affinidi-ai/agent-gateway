@@ -339,9 +339,14 @@ be an `https` URL on a Direct Line service host: `directline.botframework.com`, 
 regional hosts such as `europe.directline.botframework.com`, or exactly
 `directline.botframework.azure.us`, which has no regional hosts. A save naming another host is
 refused with `400`. A proxy stored with another host before this rule is never sent its secret: a
-request through it fails as target unavailable before it is charged, with a warning in the log,
-until an administrator saves it with a Direct Line host. `AG_ALLOW_LOCAL_A2A_PROXY`, for
-development only, lifts the host rule for requests.
+request through it fails as target unavailable before it is charged, with the reason only in a
+warning in the log, until an administrator saves it with a Direct Line host. Until then the proxy
+takes no save at all, a rename or a disable included, and is not moved to another tenant: each
+answers `400`. `AG_ALLOW_LOCAL_A2A_PROXY`, for development only, lets requests through a proxy
+stored with a local address (a loopback, unspecified, private, link-local or unique-local IP
+address, or the name `localhost`), as a Direct Line stand-in is; it lifts the host rule for no
+other host, no other name ending in `.localhost` or a container's service name included, and
+never for a save.
 
 ## Frontend use
 

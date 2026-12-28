@@ -545,16 +545,18 @@ async fn start_gateway_if_needed(world: &mut SurfaceWorld) {
         gateway_env.insert("AG_BDD_EGRESS_ALLOWLIST".to_string(), egress_allowlist.join(","));
     }
     // The A2A proxy dial refuses loopback targets unless the gateway's
-    // dev/test hatch is on; the non-A2A managed agent is a loopback mock.
+    // dev/test hatch is on; the non-A2A managed agent is a loopback mock. A
+    // scenario without the hatch sets it off, so a value the test process
+    // inherits cannot turn it on.
     if world
         .surface_config
         .a2a_proxy_target
         .is_some()
-        && !world
-            .surface_config
-            .a2a_proxy_without_local_dial
     {
-        gateway_env.insert("AG_ALLOW_LOCAL_A2A_PROXY".to_string(), "true".to_string());
+        let allow_local = !world
+            .surface_config
+            .a2a_proxy_without_local_dial;
+        gateway_env.insert("AG_ALLOW_LOCAL_A2A_PROXY".to_string(), allow_local.to_string());
     }
     let mut gateway = if world
         .surface_config

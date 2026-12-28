@@ -5,11 +5,12 @@ use cucumber::then;
 
 use crate::bdd_support::actors::TargetActorKind;
 use crate::bdd_support::assertions::{
-    assert_content_type_contains, assert_json_bodies_equal, assert_json_body_mentions, assert_json_field_absent,
-    assert_json_field_matches, assert_json_rpc_error_code, assert_json_rpc_id_matches_request_body,
-    assert_json_string_field_equals, assert_mcp_method, assert_mcp_response_preserves_field,
-    assert_mcp_response_result_matches_body, assert_mcp_tool_catalog_excludes, assert_mcp_tool_catalog_includes,
-    assert_mcp_unsupported_version_error, assert_response_status, assert_status_with_body, mcp_tool_catalog,
+    assert_content_type_contains, assert_json_bodies_equal, assert_json_body_does_not_mention,
+    assert_json_body_mentions, assert_json_field_absent, assert_json_field_matches, assert_json_rpc_error_code,
+    assert_json_rpc_id_matches_request_body, assert_json_string_field_equals, assert_mcp_method,
+    assert_mcp_response_preserves_field, assert_mcp_response_result_matches_body, assert_mcp_tool_catalog_excludes,
+    assert_mcp_tool_catalog_includes, assert_mcp_unsupported_version_error, assert_response_status,
+    assert_status_with_body, mcp_tool_catalog,
 };
 use crate::bdd_support::collaborators::{
     assert_called_exactly_once, assert_header_absent as assert_collaborator_header_absent,
@@ -394,15 +395,12 @@ fn a2a_response_is_json_rpc_disabled_proxy_error(world: &mut SurfaceWorld) {
     assert_json_body_mentions(&response.body, "A2A proxy is disabled", "A2A proxy disabled error");
 }
 
-#[then("the A2A response is a JSON-RPC error for an A2A proxy outside the Direct Line service")]
+#[then("the A2A response is a JSON-RPC error for an unavailable A2A proxy target that does not say why")]
 fn a2a_response_is_json_rpc_off_service_proxy_error(world: &mut SurfaceWorld) {
     let response = get_caller_response(world);
     assert_json_rpc_error_code(&response.body, -32020);
-    assert_json_body_mentions(
-        &response.body,
-        "A2A proxy target is not a Direct Line service host",
-        "A2A proxy outside the Direct Line service error",
-    );
+    assert_json_body_mentions(&response.body, "A2A proxy target is unavailable", "A2A proxy unavailable error");
+    assert_json_body_does_not_mention(&response.body, "Direct Line", "A2A proxy unavailable error");
 }
 
 #[then(expr = "managed agent {string} was not called")]
