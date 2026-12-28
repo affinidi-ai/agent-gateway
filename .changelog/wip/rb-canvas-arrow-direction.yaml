@@ -1,0 +1,24 @@
+branch: rb-canvas-arrow-direction
+changes:
+  added: []
+  changed:
+    - timestamp: '2026-12-28T12:20:00Z'
+      title: Hide Arrow Direction where the arrow is always drawn the same
+      description: >-
+        The Surface Builder no longer offers Arrow Direction for an Endpoint on the Managed Agent
+        or for an external node on a Transit Point. The Endpoint always keeps its request and
+        response arrows, so a stored Inbound no longer stops elements such as Credential
+        Delegation or MCP Tool Gating from being dropped there. A Transit Point's arrow is
+        double-headed in either direction.
+  fixed:
+    - timestamp: '2026-12-24T05:07:02Z'
+      title: Draw an Agent or Actor node's arrow the way its Arrow Direction says
+      description: >-
+        The Surface Builder drew the arrow of an Actor, Agent or other external node from the
+        element it is connected to, whatever its Arrow Direction, after the surface was reloaded,
+        and kept the old arrow after the direction was changed until something else redrew the
+        canvas. Where Arrow Direction is offered, the canvas now reads the stored direction when
+        the surface loads and redraws the arrow as soon as the direction changes.
+  removed: []
+  security: []
+  breaking: []

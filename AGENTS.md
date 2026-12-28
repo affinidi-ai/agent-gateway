@@ -195,6 +195,11 @@ identity fields presented to every holder of the Transit Point's transit token, 
 [`www/default/AGENTS.md`](www/default/AGENTS.md#surface-builder) and
 [`docs/SOURCE_AUTH.md`](docs/SOURCE_AUTH.md#transit-point-identity-from-its-transit-token).
 
+The Surface Builder draws an Actor, Agent or other external node's arrow the way its **Arrow
+Direction** says, when the surface loads and as soon as it changes. An Endpoint on the Managed
+Agent and any external node on a Transit Point have a fixed arrow and no **Arrow Direction**; see
+_Surface Builder_ in [`www/default/AGENTS.md`](www/default/AGENTS.md#surface-builder).
+
 The Surface Builder labels an Access Point's URL **Entry point URL**, with a copy button in the
 Access Point panel and on the canvas, and names a new surface `<protocol>_surface_<n>`; see
 _Surface Builder_ in [`www/default/AGENTS.md`](www/default/AGENTS.md#surface-builder).
