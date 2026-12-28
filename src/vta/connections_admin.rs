@@ -1317,9 +1317,12 @@ pub async fn delete_connection(
 fn operator_message(error: &crate::vta::VtaError) -> String {
     use crate::vta::VtaError as E;
     match error {
-        E::Http { .. } | E::MlDsa87SignInRefused { .. } | E::Transport(_) | E::Protocol(_) | E::KeyNotFound(_) => {
-            error.to_string()
-        }
+        E::Http { .. }
+        | E::MlDsa87SignInRefused { .. }
+        | E::ContextDidRefused { .. }
+        | E::Transport(_)
+        | E::Protocol(_)
+        | E::KeyNotFound(_) => error.to_string(),
         E::Signing(_) | E::Config(_) | E::QuotaExceeded(_) => error.log_detail().to_string(),
     }
 }
@@ -1485,7 +1488,14 @@ pub async fn pair_connection(
         Err(e) => return e.into_response(),
     };
 
-    let (payload, pairing) = match crate::vta::pairing::begin_pairing(&connection, &control_did, chrono::Utc::now()) {
+    let (payload, pairing) = match crate::vta::pairing::begin_pairing(
+        &connection,
+        &control_did,
+        state
+            .vta_config
+            .context_did_method,
+        chrono::Utc::now(),
+    ) {
         Ok(result) => result,
         Err(e) => return (StatusCode::BAD_REQUEST, ErrorBody::json(e.log_detail())).into_response(),
     };
@@ -1600,7 +1610,15 @@ pub async fn verify_connection(
         }
     };
 
-    let pairing = crate::vta::pairing::apply_verification(&connection, &previous, &outcome, chrono::Utc::now());
+    let pairing = crate::vta::pairing::apply_verification(
+        &connection,
+        &previous,
+        &outcome,
+        state
+            .vta_config
+            .context_did_method,
+        chrono::Utc::now(),
+    );
     info!(
         target: "vta_audit",
         connection_id = %id,

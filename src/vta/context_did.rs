@@ -400,6 +400,33 @@ pub async fn published_method_key(
         .map(str::to_string))
 }
 
+/// A `403` to a context's `did:webvh`, said as what the operator can change.
+/// `own_document`: the gateway composed the DID document (an ML-DSA-87 context),
+/// which the trust agent takes from an administrator only, whatever the grant.
+fn explain_refusal(
+    error: VtaError,
+    context_id: &str,
+    own_document: bool,
+) -> VtaError {
+    let VtaError::Http { status: 403, body } = error else {
+        return error;
+    };
+    let hint = if own_document {
+        format!(
+            "VTA refused context `{context_id}` an ML-DSA-87 did:webvh (HTTP 403): a VTA from 0.112.0 on takes a DID \
+             document the gateway composed from an administrator only; use [vta] context_key_algorithm = \"ed25519\""
+        )
+    } else {
+        format!(
+            "VTA refused context `{context_id}` a did:webvh (HTTP 403): check the gateway's grant carries `{}`, which \
+             need a VTA later than 0.112.0",
+            super::onboarding::WEBVH_CONTEXT_CAPABILITIES.join("` and `")
+        )
+    };
+    let detail = format!("{hint}; it answered {body}");
+    VtaError::ContextDidRefused { hint, detail }
+}
+
 /// Have the trust agent create the `did:webvh` of `context_id`, and publish its
 /// log when this gateway hosts it. Returns the DID.
 ///
@@ -431,7 +458,8 @@ pub async fn create_context_webvh(
     }
     let created = client
         .dispatch_signed_at_most_once::<Value>(TASK_WEBVH_DIDS_CREATE, request)
-        .await?;
+        .await
+        .map_err(|e| explain_refusal(e, context_id, signing_key.is_some()))?;
     let created = payload_of(&created);
     let did = created
         .get("did")
@@ -514,6 +542,52 @@ mod tests {
         assert_eq!(hosted_url("gw.example.com", &token), format!("https://gw.example.com/vta-issuer/{token}"));
         assert_eq!(hosted_url("localhost:8080", &token), format!("http://localhost:8080/vta-issuer/{token}"));
         assert!(!hosted_url("gw.example.com/", &token).contains("//vta-issuer"));
+    }
+
+    #[test]
+    fn a_refused_context_did_says_what_to_change_and_keeps_the_answer_for_the_log() {
+        let refused = |own_document| {
+            let body = r#"{"code":"permissionDenied"}"#.to_string();
+            explain_refusal(VtaError::Http { status: 403, body }, "gw/agent-1", own_document)
+        };
+        let grant = refused(false);
+        assert!(
+            grant
+                .to_string()
+                .contains("`service-owner` and `context-did-create`"),
+            "{grant}"
+        );
+        assert!(
+            !grant
+                .to_string()
+                .contains("permissionDenied"),
+            "{grant}"
+        );
+        assert!(
+            grant
+                .log_detail()
+                .contains("context-did-create"),
+            "{}",
+            grant.log_detail()
+        );
+        assert!(
+            grant
+                .log_detail()
+                .contains("permissionDenied"),
+            "{}",
+            grant.log_detail()
+        );
+
+        let ml_dsa = refused(true).to_string();
+        assert!(ml_dsa.contains("context_key_algorithm"), "{ml_dsa}");
+        assert!(!ml_dsa.contains("context-did-create"), "no grant helps: {ml_dsa}");
+    }
+
+    #[test]
+    fn another_failure_to_create_a_context_did_is_left_as_it_is() {
+        let body = "busy".to_string();
+        let error = explain_refusal(VtaError::Http { status: 503, body }, "gw/agent-1", false);
+        assert!(matches!(error, VtaError::Http { status: 503, .. }), "{error:?}");
     }
 
     #[test]
@@ -635,7 +709,7 @@ mod tests {
 }
 
 /// Against a real trust agent, with only the gateway's provisioning grant
-/// (`initiator` plus `context-create, key-mint, sign-jws, sign-document`):
+/// for `did:webvh` contexts (`grant_command_with_provisioning`):
 /// `VTA_LIVE_URL`, `VTA_LIVE_DID`, `VTA_LIVE_PARENT_CONTEXT`, and, for the
 /// rotation, `VTA_LIVE_OPERATOR` with an admin grant on the parent for seed 44.
 #[cfg(test)]

@@ -401,9 +401,9 @@ for the whole deployment by `[vta] context_did_method`:
 
 - `did_key` (default): the `did:key` of a key the context holds. Nothing to host; rotating the key
   changes the DID, so peers that pinned it pair again.
-- `did_webvh`: a `did:webvh` the trust agent creates in the context (`webvh/dids/create`, which the
-  grant's `key-mint` allows) and records as the context's DID. The trust agent holds its signing
-  key and its update key; the gateway never does. Its operator can rotate the key
+- `did_webvh`: a `did:webvh` the trust agent creates in the context (`webvh/dids/create`) and
+  records as the context's DID. It needs a wider [grant](#the-grant). The trust agent holds its
+  signing key and its update key; the gateway never does. Its operator can rotate the key
   (`webvh/dids/rotate-keys`, an administrator's task) without changing the DID, so peers keep
   working.
 
@@ -444,6 +444,18 @@ anyone holding the gateway's grant forge a log entry that rewrites the DID. The 
 (`failedPrecondition` for a key any held `did:webvh` log names as an update or pre-rotation key)
 from VTA 0.84.0 on; use `did_webvh` only with a trust agent at 0.84.0 or later.
 
+Which grant a new `did:webvh` context needs depends on the trust agent's release:
+
+| Trust agent | Grant |
+| --- | --- |
+| 0.84.0 to 0.111.0 | The four capabilities. It does not know `service-owner` and `context-did-create`: leave them out of the printed command |
+| 0.112.0 | None works: only an administrator may set a context's DID. Use a later release |
+| Later | The printed command, all six capabilities, with a `pnm` later than 0.91.0 |
+
+From 0.112.0 on a trust agent also refuses the DID document the gateway composes for
+`context_key_algorithm = "mldsa87"`, whatever the grant, so a new `did:webvh` context there signs
+with Ed25519.
+
 The gateway asks for the newest version of a task first and falls back to the older one only
 when the trust agent answers `unsupportedVersion` or `unsupportedType`: `contexts/update-did` 1.2
 then 1.1, and `vta/dids/list` 0.1 then `webvh/dids/list` 1.0. Any other refusal is final.
@@ -465,6 +477,28 @@ the network (`pnm acl create`); `vta` is the trust agent's server binary, on its
 context, through `vta/contexts/create`, and never a top-level one; `[vta] max_contexts` bounds how
 many it creates. `sign-jws` and `sign-document` are not implied by `sign`: a grant with only
 `sign` passes pairing and then refuses every token or credential signature.
+
+With `[vta] context_did_method = "did_webvh"` the printed command adds `service-owner` and
+`context-did-create`:
+
+- **What they allow.** The gateway may give a context that has no DID, at or beneath its own, a
+  `did:webvh` the trust agent creates; changing that DID later stays with an administrator. It also
+  administers the contexts beneath its own: it may write access entries there, and grant them these
+  two capabilities. It gets neither the administrator role nor `key-export`, and no private key.
+- **After a suspected compromise** of such a gateway, review and revoke the entries it wrote beneath
+  its context as well as its own: rotating its control key does not remove them.
+- **Granting them** needs an administrator with no context limit. `pnm` shows what they reach and
+  asks before it sends the grant.
+- **From `did_key` to `did_webvh`**, or for a gateway granted before they existed, run the command
+  the gateway prints; it widens the existing entry.
+- **From `did_webvh` back to `did_key`**, narrow the entry, because the trust agent refuses a
+  `did:key` for a context created under `service-owner` and `pnm acl create` never narrows:
+
+  ```bash
+  pnm acl update <control-did> --capabilities context-create,key-mint,sign-jws,sign-document
+  ```
+
+  Do not delete the entry and create it again: a deleted entry bars its DID from a new grant.
 
 ### Control identities
 
@@ -878,7 +912,8 @@ operator with host access can still use the key, though not extract it.
 ## Set up
 
 The gateway needs a trust agent at VTA 0.79.0 or later, and the operator needs `pnm` 0.58.0 or
-later to grant it: these are the first releases with `context-create`. An older trust agent cannot
+later to grant it: these are the first releases with `context-create`. A gateway that creates
+`did:webvh` contexts needs other releases; see [Context DIDs](#context-dids). An older trust agent cannot
 grant the gateway what it asks for (an older `pnm` refuses the grant with `unknown capability
 context-create`), and one older than 0.67.0 also refuses `keys/list/0.2` with
 `unsupportedVersion`. The gateway names such a refusal in its log: the task it asked for and the
@@ -961,6 +996,9 @@ the agents created while connected.
 | Pairing verifies, then every signature fails | The grant lacks `sign-jws` or `sign-document`; `sign` substitutes for neither. Grant again with both |
 | `context … has no DID, so it cannot sign as itself` | The gateway could not give the context a DID; check the grant carries `context-create` |
 | A request answered `503` with `Caller identity could not be resolved`, or `503` `identity_did_failed`, and not sent to the Target | The trust agent the surface signs through cannot be used for the caller's DID or presentation: check it is reachable, the grant carries `sign-jws` and `sign-document`, and the connection is connected; the VP Audit Log records `caller_identity_unresolved` or `identity_presentation_unavailable` |
+| `VTA refused context … a did:webvh (HTTP 403)` in the gateway log | The grant lacks `service-owner` or `context-did-create`, or the trust agent is 0.112.0, which has neither; see [Context DIDs](#context-dids) |
+| `service-owner, context-did-create are not in this VTA's capability registry`, or `role initiator does not carry …`, when running the grant | The trust agent, or `pnm`, is too old for them; see [Context DIDs](#context-dids) for the grant each release takes |
+| `this grant would narrow …` when running the grant | The entry holds `service-owner` from `did_webvh` contexts; narrow it as [The grant](#the-grant) says |
 | `unknown capability context-create` when running the grant | `pnm` is older than 0.58.0, or the trust agent older than 0.79.0; upgrade both |
 | `the trust agent does not serve keys/list/0.2 …; this gateway needs VTA 0.79.0 or later` in the gateway log, and the agent card answers `502` | The trust agent is older than the gateway supports; upgrade it |
 | `the trust agent does not serve … ; the trust agent is newer than this gateway, so upgrade the gateway` in the gateway log | The trust agent no longer serves a task version this gateway sends; upgrade the gateway |
@@ -975,8 +1013,10 @@ the agents created while connected.
 `make test-vta-live` builds `vta` from a `verifiable-trust-infrastructure` checkout (`VTA_REPO`,
 by default `../verifiable-trust-infrastructure`, at whatever it has checked out), sets up a
 throwaway trust agent on `VTA_PORT` (default `3300`), grants it the grant the gateway prints and a
-`did:key` on the granted context, runs the `vta::context_creator::live_tests` against it, and
-removes it afterwards. Check out the release under test, such as the oldest supported one
+`did:key` on the granted context, and runs the `vta::context_creator::live_tests` against it. When
+the checkout has `context-did-create`, it then widens the grant as for `did_webvh` contexts and runs
+the `did:webvh` rotation test of `vta::context_did::live_tests`. It removes the trust agent
+afterwards. Check out the release under test, such as the oldest supported one
 (`vta-service-v0.79.0`), to run them against it; `live_a_forged_log_entry_is_not_signed_by_the_update_key`
 fails before 0.84.0, the first release that refuses that signature.
 

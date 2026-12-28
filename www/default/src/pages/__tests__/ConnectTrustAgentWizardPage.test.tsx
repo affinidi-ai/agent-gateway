@@ -37,6 +37,17 @@ const connected = {
 const grantCommand =
   'pnm acl create --did did:webvh:gw:localhost%3A8080:vta-auth:agent-1 --role initiator --contexts gateway --capabilities context-create,key-mint,sign-jws,sign-document --label agent-gateway';
 
+const pairingPayload = (command: string) => ({
+  connection_id: 'agent-1',
+  control_did: 'did:webvh:gw:localhost%3A8080:vta-auth:agent-1',
+  vta_did: pending.vta_did,
+  endpoint: pending.endpoint,
+  context_id: 'gateway',
+  requested_role: 'initiator',
+  expires_at: '2999-01-01T00:00:00Z',
+  grant_command: command,
+});
+
 type Handler = (init?: { method?: string; body?: string }) => unknown;
 let handlers: Record<string, Handler>;
 let calls: { url: string; method: string; body?: string }[];
@@ -55,17 +66,7 @@ beforeEach(() => {
     'GET /api/v1/vta/status': () => json({ enabled: false, tier: 'local' }),
     'GET /api/v1/settings': () => json({}),
     'POST /api/v1/vta/connections': () => json(pending, 201),
-    'POST /api/v1/vta/connections/agent-1/pair': () =>
-      json({
-        connection_id: 'agent-1',
-        control_did: 'did:webvh:gw:localhost%3A8080:vta-auth:agent-1',
-        vta_did: pending.vta_did,
-        endpoint: pending.endpoint,
-        context_id: 'gateway',
-        requested_role: 'initiator',
-        expires_at: '2999-01-01T00:00:00Z',
-        grant_command: grantCommand,
-      }),
+    'POST /api/v1/vta/connections/agent-1/pair': () => json(pairingPayload(grantCommand)),
     'POST /api/v1/vta/connections/agent-1/verify': () => json(connected),
   };
   mockFetch.mockReset();
@@ -154,7 +155,9 @@ describe('ConnectTrustAgentWizardPage', () => {
     for (const capability of ['context-create', 'key-mint', 'sign-jws', 'sign-document']) {
       expect(grantStep).toHaveTextContent(capability);
     }
-    expect(grantStep).toHaveTextContent('It does not grant administration.');
+    expect(grantStep).toHaveTextContent('It does not grant the administrator role.');
+    expect(grantStep).toHaveTextContent('with four capabilities');
+    expect(grantStep).not.toHaveTextContent('service-owner');
     expect(grantStep).toHaveTextContent(
       'Run this once with pnm 0.58.0 or later, against your own VTA at 0.79.0 or later.'
     );
@@ -168,6 +171,27 @@ describe('ConnectTrustAgentWizardPage', () => {
 
     expect(await screen.findByTestId('wizard-step-complete')).toBeInTheDocument();
     expect(calls.some(c => c.url === '/api/v1/vta/connections/agent-1/verify')).toBe(true);
+  });
+
+  it('names the wider grant and its releases when the gateway creates did:webvh contexts', async () => {
+    const command = grantCommand.replace(
+      'sign-document',
+      'sign-document,service-owner,context-did-create'
+    );
+    handlers['POST /api/v1/vta/connections/agent-1/pair'] = () => json(pairingPayload(command));
+    mountWizard();
+    await fillDetails();
+
+    await userEvent.click(screen.getByTestId('wizard-next'));
+
+    expect(await screen.findByText(command)).toBeInTheDocument();
+    const grantStep = screen.getByTestId('wizard-step-grant');
+    expect(grantStep).toHaveTextContent(
+      'Run this once with pnm later than 0.91.0, against your own VTA later than 0.112.0.'
+    );
+    expect(grantStep).toHaveTextContent(
+      'with six capabilities: context-create, key-mint, sign-jws, sign-document, service-owner and context-did-create.'
+    );
   });
 
   it('says why when the connection cannot be created, and stays on the details', async () => {

@@ -264,8 +264,21 @@ impl GatewayContextCreator {
                     }
                     ControlKeyAlgorithm::Ed25519 => None,
                 };
-                crate::vta::context_did::create_context_webvh(&self.client, context_id, &policy.hosting, document)
-                    .await?;
+                let created =
+                    crate::vta::context_did::create_context_webvh(&self.client, context_id, &policy.hosting, document)
+                        .await;
+                if let Err(refused @ VtaError::ContextDidRefused { .. }) = created {
+                    // Another gateway process may have set it since the read above.
+                    let record = self
+                        .get_context(context_id)
+                        .await?;
+                    return if record["did"].is_string() {
+                        Ok(())
+                    } else {
+                        Err(refused)
+                    };
+                }
+                created?;
             }
             return Ok(());
         }
@@ -597,6 +610,32 @@ mod tests {
         let vta = MockMlDsa87ContextVta::empty(&format!("gw/{leaf}"), &format!("{leaf}{ML_DSA_87_ISSUER_KEY_SUFFIX}"));
         let url = vta.spawn().await;
         (vta, url)
+    }
+
+    #[tokio::test]
+    async fn a_did_webvh_refused_because_another_process_set_it_is_not_a_failure() {
+        for raced_did in [Some("did:webvh:QmWinner:vta.example:ctx".to_string()), None] {
+            let (vta, url) = ml_dsa_87_vta().await;
+            {
+                let mut state = vta.state.lock().unwrap();
+                state.refuse_webvh = true;
+                state
+                    .raced_did
+                    .clone_from(&raced_did);
+            }
+            let creator =
+                GatewayContextCreator::new(vta.client(&url, ControlKey::from_seed([22u8; 32])), "gw".to_string())
+                    .with_did_policy(webvh_policy(ControlKeyAlgorithm::Ed25519));
+
+            let created = creator
+                .create_context(AGENT)
+                .await;
+
+            match raced_did {
+                Some(_) => assert!(created.is_ok(), "{created:?}"),
+                None => assert!(matches!(created, Err(VtaError::ContextDidRefused { .. })), "{created:?}"),
+            }
+        }
     }
 
     /// With `context_key_algorithm` `mldsa87`, a new `did:webvh` context gets
@@ -1548,7 +1587,7 @@ mod live_tests {
             client
                 .dispatch_signed::<Value>(
                     "https://trusttasks.org/spec/vta/webvh/dids/create/1.2",
-                    json!({ "contextId": context_id, "url": "http://localhost:8799/forge" }),
+                    json!({ "contextId": context_id, "url": "http://localhost:8799/forge", "setPrimary": false }),
                 )
                 .await
                 .expect("create a did:webvh with key-mint"),
