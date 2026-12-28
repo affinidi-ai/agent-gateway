@@ -221,7 +221,7 @@ fn template(
     let attributes: String = attributes.concat();
     let signature = signature_template("_assertion", signature_method, &key_info);
     format!(
-        r##"<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="_response" Version="2.0" IssueInstant="{issued}" Destination="http://localhost:{port}/api/saml/acs" InResponseTo="{in_response_to}"><saml:Issuer>https://idp.example.test</saml:Issuer><samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></samlp:Status><saml:Assertion ID="_assertion" Version="2.0" IssueInstant="{issued}"><saml:Issuer>https://idp.example.test</saml:Issuer>{signature}<saml:Subject><saml:NameID>{subject}</saml:NameID></saml:Subject><saml:Conditions NotBefore="{not_before}" NotOnOrAfter="{expires}"><saml:AudienceRestriction><saml:Audience>http://localhost:{port}</saml:Audience></saml:AudienceRestriction></saml:Conditions><saml:AttributeStatement>{attributes}</saml:AttributeStatement>{second_statement}</saml:Assertion></samlp:Response>"##,
+        r##"<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="_response" Version="2.0" IssueInstant="{issued}" Destination="http://localhost:{port}/api/saml/acs" InResponseTo="{in_response_to}"><saml:Issuer>https://idp.example.test</saml:Issuer><samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></samlp:Status><saml:Assertion ID="_assertion" Version="2.0" IssueInstant="{issued}"><saml:Issuer>https://idp.example.test</saml:Issuer>{signature}<saml:Subject><saml:NameID>{subject}</saml:NameID><saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer"><saml:SubjectConfirmationData InResponseTo="{in_response_to}" NotOnOrAfter="{expires}" Recipient="http://localhost:{port}/api/saml/acs"/></saml:SubjectConfirmation></saml:Subject><saml:Conditions NotBefore="{not_before}" NotOnOrAfter="{expires}"><saml:AudienceRestriction><saml:Audience>http://localhost:{port}</saml:Audience></saml:AudienceRestriction></saml:Conditions><saml:AttributeStatement>{attributes}</saml:AttributeStatement>{second_statement}</saml:Assertion></samlp:Response>"##,
         subject = escape(subject),
     )
 }
@@ -349,6 +349,49 @@ pub async fn sign_in(
         ),
         _ => sign(base_dir, &unsigned, signer),
     };
+    post_response(&client, port, &signed).await
+}
+
+/// Completes a SAML sign-in of `subject`, then starts a second sign-in and sends the first one's
+/// signed response again with its `InResponseTo` changed to the second sign-in's request, as
+/// someone holding a captured response would, and returns the gateway's answer to that post.
+pub async fn resend_around_another_sign_in(
+    base_dir: &Path,
+    port: u16,
+    subject: &str,
+) -> AcsAnswer {
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("an HTTP client");
+    let first_request = start_sign_in(&client, port).await;
+    let unsigned = template(
+        port,
+        &first_request,
+        subject,
+        &[],
+        AssertionLayout::SameStatement,
+        signature_parts(base_dir, Signer::IdentityProvider),
+    );
+    let signed = sign(base_dir, &unsigned, Signer::IdentityProvider);
+    let first = post_response(&client, port, &signed).await;
+    assert_eq!(first.status, 200, "the first sign-in completes: {}", first.body);
+    let second_request = start_sign_in(&client, port).await;
+    let resent = signed.replacen(
+        &format!(r#"InResponseTo="{first_request}""#),
+        &format!(r#"InResponseTo="{second_request}""#),
+        1,
+    );
+    assert_ne!(resent, signed, "the response's own InResponseTo is rewritten");
+    post_response(&client, port, &resent).await
+}
+
+/// Posts `signed` to the gateway's ACS on `port` as the browser does.
+async fn post_response(
+    client: &reqwest::Client,
+    port: u16,
+    signed: &str,
+) -> AcsAnswer {
     let form =
         format!("SAMLResponse={}", urlencoding::encode(&base64::engine::general_purpose::STANDARD.encode(signed)));
     let response = client

@@ -333,7 +333,7 @@ async fn finish_with_users_passkey(world: &mut SurfaceWorld) {
 }
 
 #[when("a SAML response the identity provider did not sign is posted to the gateway")]
-async fn post_unsigned_saml_response(world: &mut SurfaceWorld) {
+pub(crate) async fn post_unsigned_saml_response(world: &mut SurfaceWorld) {
     ensure_gateway_running(world).await;
     let unsigned = r#"<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion"><saml:Assertion><saml:Subject><saml:NameID>member@example.test</saml:NameID></saml:Subject></saml:Assertion></samlp:Response>"#;
     let body =
@@ -545,6 +545,37 @@ async fn sign_in_with_saml_signer(
         signer,
     )
     .await;
+    record_acs_answer(world, subject, answer);
+}
+
+#[when(
+    expr = "{string} signs in with SAML and that signed response is sent again around the request of another sign-in"
+)]
+async fn signed_saml_response_sent_again_around_another_sign_in(
+    world: &mut SurfaceWorld,
+    subject: String,
+) {
+    ensure_gateway_running(world).await;
+    let infra = world
+        .infra
+        .as_ref()
+        .expect("the gateway runs");
+    let answer = crate::bdd_support::saml_idp::resend_around_another_sign_in(
+        infra._temp_dir.path(),
+        infra.gateway_port,
+        &subject,
+    )
+    .await;
+    record_acs_answer(world, subject, answer);
+}
+
+/// Records the gateway's answer to `subject`'s SAML response as the caller's response, and the
+/// dashboard session it hands off, if any.
+fn record_acs_answer(
+    world: &mut SurfaceWorld,
+    subject: String,
+    answer: crate::bdd_support::saml_idp::AcsAnswer,
+) {
     if let Some(session) = crate::bdd_support::http::handed_off_session(&answer.body) {
         world
             .dashboard_sessions
