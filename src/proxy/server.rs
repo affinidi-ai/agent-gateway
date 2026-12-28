@@ -1293,8 +1293,19 @@ fn static_files(static_path: &str) -> Router {
     )
 }
 
+/// The Content-Security-Policy of the dashboard's static files, and of every other `static` route's
+/// ([`with_static_site_headers`]). Its pages load scripts, styles, fonts and images only from the
+/// gateway (styles may also be inline, images and fonts `data:` URLs, images `blob:` ones), run no
+/// inline script or `eval`, connect and submit forms only to it, embed no plug-ins and may not be
+/// framed. A browser reports a violation to `/api/v1/csp-reports`, the Admin API's
+/// `/v1/csp-reports` with the identity API at its usual `/api`.
+pub(crate) const DASHBOARD_CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; \
+     style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; \
+     object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; \
+     report-uri /api/v1/csp-reports";
+
 /// `router` under the cache and security headers of the dashboard's static files, each set only
-/// where the response has none.
+/// where the response has none. Every `static` route gets them, the dashboard's and any other.
 fn with_static_site_headers(router: Router) -> Router {
     use hyper::header::CACHE_CONTROL;
     use hyper::http::HeaderValue;
@@ -1311,7 +1322,11 @@ fn with_static_site_headers(router: Router) -> Router {
         ))
         .layer(SetResponseHeaderLayer::if_not_present(
             axum::http::header::CONTENT_SECURITY_POLICY,
-            HeaderValue::from_static("frame-ancestors 'none'"),
+            HeaderValue::from_static(DASHBOARD_CONTENT_SECURITY_POLICY),
+        ))
+        .layer(SetResponseHeaderLayer::if_not_present(
+            axum::http::header::HeaderName::from_static("cross-origin-opener-policy"),
+            HeaderValue::from_static("same-origin"),
         ))
         .layer(SetResponseHeaderLayer::if_not_present(
             axum::http::header::X_CONTENT_TYPE_OPTIONS,
@@ -2634,7 +2649,8 @@ mod tests {
                 ("cache-control", "no-store"),
                 ("x-content-type-options", "nosniff"),
                 ("x-frame-options", "DENY"),
-                ("content-security-policy", "frame-ancestors 'none'"),
+                ("content-security-policy", DASHBOARD_CONTENT_SECURITY_POLICY),
+                ("cross-origin-opener-policy", "same-origin"),
             ] {
                 assert_eq!(
                     headers
@@ -2650,6 +2666,42 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_dashboard_page_loads_only_from_the_gateway_and_keeps_its_own_window() {
+        let (status, headers, _) = dashboard_answer(&["/api"], "/settings/general").await;
+
+        assert_eq!(status, StatusCode::OK);
+        let header = |name: &str| {
+            headers
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_string()
+        };
+        let policy = header("content-security-policy");
+        for directive in [
+            "default-src 'self'",
+            "script-src 'self'",
+            "style-src 'self' 'unsafe-inline'",
+            "connect-src 'self'",
+            "object-src 'none'",
+            "base-uri 'self'",
+            "form-action 'self'",
+            "frame-ancestors 'none'",
+            "report-uri /api/v1/csp-reports",
+        ] {
+            assert!(
+                policy
+                    .split("; ")
+                    .any(|stated| stated == directive),
+                "{directive} in {policy}"
+            );
+        }
+        assert!(!policy.contains("http"), "the policy names no other origin: {policy}");
+        assert_eq!(header("cross-origin-opener-policy"), "same-origin");
+        assert_eq!(header("x-frame-options"), "DENY");
     }
 
     #[tokio::test]
