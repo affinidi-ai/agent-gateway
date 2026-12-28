@@ -380,6 +380,10 @@ pub fn pass_without_policy_manager(
 /// its events is not JSON.
 pub const UNREADABLE_EVENT_REASON: &str = "unreadable_event_stream";
 
+/// The reason recorded when an answer is refused because its body is neither
+/// JSON nor an event stream.
+pub const UNREADABLE_BODY_REASON: &str = "unreadable_body";
+
 /// Records the refusal of an event-stream answer one of whose events is not a
 /// JSON object, under response policy `policy_id` (named, versioned and hashed
 /// as every response decision is) with the request fields `context` carries,

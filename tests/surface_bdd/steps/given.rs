@@ -47,7 +47,7 @@ fn set_primary_target_response(
     world.set_primary_target_response(response);
 }
 
-fn set_target_response_for_actor(
+pub(crate) fn set_target_response_for_actor(
     world: &mut SurfaceWorld,
     actor_name: &str,
     response: impl Into<MockResponse>,

@@ -1165,6 +1165,31 @@ client, beside its `input.response`, `input.caller` and
 `input.surface`. Its `input.caller.did` is the managed agent's DID, not the Transit Point's
 caller, so a rule about who receives a response reads `input.transit.caller`.
 
+A Transit Point's response policy runs on every answer of its Target that the gateway buffers
+whole. A JSON answer is read whole, as `input.response.body`, whatever its content type, and an
+empty answer with no `body`. An answer framed as an event stream (a `text/event-stream` content
+type, in any letter case, on a body that is not itself JSON) is first cut down to the lines the
+managed agent receives (its `data` and `event` fields and the blank lines between events;
+comments, `id`, `retry` and any other line are dropped), then checked event by event, each
+event's JSON object as `input.response.body`, as a surface's response policy checks a stream
+received over Fabric, so one rule on `input.response.body` serves both legs. The answer gets one
+decision: the first deny, `unreadable_event_stream`, or one allow. `unreadable_event_stream` is
+recorded for an event that is not a JSON object, a stream that is not UTF-8, and a stream with no
+data event that held any line other than comments, `id`, `retry`, `event` and blank lines. A
+stream with no data event at all (keep-alives) is evaluated once, with no `body`. On every event
+`input.response.content_type` is the Target's header as sent, parameters included, where a
+surface's response policy sees `text/event-stream`, so a rule for both legs matches it by prefix.
+`input.response.is_error` is true for an event that carries a non-null `error` and for a status
+of `400` or above; on an answer read whole it follows the status alone. The stream is cut down
+only on a Transit Point with a response policy; without one the answer is relayed as received.
+An answer whose body is neither JSON nor an event stream, such as plain text, a web page or a
+file, cannot be read: on a Transit Point with a response policy it is refused whatever its
+status and recorded as `unreadable_body`, so a Transit Point whose Target answers in another
+format on purpose, or sends error pages its agent must see, should have no response policy.
+A denied or unreadable answer is refused with `403` (`Response blocked by transit-point
+policy`). On a modern MCP response the policy checks the complete result only, as on an Access
+Point.
+
 Only a Transit Point's response policy has `input.transit`. A gateway or surface response
 policy also runs on the inbound legs, where `input.transit` is undefined, and there
 `not input.transit.caller.verified` is true. A rule shared by both legs that denies on
@@ -1863,7 +1888,7 @@ blocked, and `error` when the policy could not decide. On a direct A2A event str
 evaluated on every event, and the stream records one `allow` (on its first event) plus the `deny`
 or `error` that ends it; see [Event streams](PROTOCOLS.md#event-streams). A buffered event-stream
 answer, over Fabric or on a `fabric://` Target, records one decision, or none when it carries no
-data event.
+data event. On a Transit Point it records one decision, also when it carries no data event.
 
 MCP tool gating that takes tools out of a `tools/list` response is recorded as one decision with
 scope `mcp_tool_list` and decision `allow` (the list itself was served). `removed_tools` lists the

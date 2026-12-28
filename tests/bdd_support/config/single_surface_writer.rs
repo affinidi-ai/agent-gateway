@@ -237,6 +237,9 @@ fn transit_point_json(
     if let Some(policy) = &transit_point.policy {
         transit_point_json["policy"] = serde_json::json!({ "policy_definition_id": policy.id });
     }
+    if let Some(policy) = &transit_point.response_policy {
+        transit_point_json["response_policy"] = serde_json::json!({ "policy_definition_id": policy.id });
+    }
     if !transit_point
         .bound_caller_claims
         .is_empty()
@@ -1687,6 +1690,9 @@ fn policy_fixtures(surface_config: &SurfaceConfigBuilder) -> Vec<PolicyDefinitio
     }
     for transit_point in &surface_config.transit_points {
         if let Some(policy) = &transit_point.policy {
+            policies.push(policy.clone());
+        }
+        if let Some(policy) = &transit_point.response_policy {
             policies.push(policy.clone());
         }
     }
