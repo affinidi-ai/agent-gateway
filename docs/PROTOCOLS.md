@@ -1053,9 +1053,51 @@ The same holds for the MCP passthrough's idle timeout. The Target must send its
 headers within the request timeout, and the call to it is bounded by that lifetime plus the request
 timeout.
 
-The gateway holds at most 10,000 Legacy SSE sessions (`GET /sse` on `proxy://` and `fabric://`
-surfaces, and on standalone MCP proxies). A `GET /sse` beyond that, after sessions whose client has
-disconnected are dropped, is answered with HTTP `429` "Too many active SSE sessions".
+The gateway keeps the Legacy SSE sessions of surfaces (`GET /sse` on `proxy://` and `fabric://`)
+and those of standalone MCP proxies apart, and holds at most 10,000 of each. A `GET /sse` beyond
+that, after sessions whose client has disconnected are dropped, is answered with HTTP `429` "Too
+many active SSE sessions".
+
+A Legacy SSE session belongs to the surface variant or standalone MCP proxy it was opened on, and
+to the caller that opened it when that caller authenticated. A caller is known by its identity
+hash; a JWT that names no principal by its verification and whole claim set, so a refreshed token
+is another caller; any other credential without a hash by its authentication method and
+principal. A caller that gives none of these opens a session that takes no messages. A session
+opened by a caller that did not authenticate belongs to its surface variant or proxy alone, and
+takes messages from any caller there. A session belongs to the variant serving it when it opened:
+the one its alias named, or on the base route the default. Once that alias is pointed at another
+variant, or the surface's default changes, its messages are answered `404` and the client opens a
+new stream.
+
+The `endpoint` event names the URL to post to: on a variant (`/route$alias/sse`) that variant's
+route, and on a standalone MCP proxy the path it is served at, route prefix included
+(`/mcp/owned/mcp/messages/?session_id=…`). A standalone MCP proxy authenticates `GET …/sse`
+against the proxy the session is opened on. A `POST …/mcp/messages/?session_id=…` through another
+surface, variant or proxy, or from another caller, is answered as an unknown session would be
+(`404`), whichever MCP revision it uses, and nothing reaches the Target or the session's stream.
+On a surface whose Target is an MCP server, which holds its own Legacy SSE sessions, a message POST
+is passed to that server unless its `session_id` names a session a surface opened, which is
+answered `404` the same way.
+The gateway logs a POST for a session held for another caller, surface or variant as a warning
+with the start of the session id, and records it as a `request_rejected` with reason
+`legacy_sse_session_not_owned`; a standalone MCP proxy logs a POST for another proxy's session the
+same way, without the record. Surfaces and standalone MCP proxies do not look up each other's
+sessions: a POST that crosses between them is answered `404` as an unknown session, neither logged
+nor recorded, and a surface whose Target is an MCP server passes a standalone MCP proxy's session id
+to that server. A POST for a session that does not exist or has ended is neither logged nor
+recorded.
+Sent as `Mcp-Session-Id` on a `POST` by another caller, a session's id is an unknown session, even
+when it was also registered for a Streamable HTTP stream.
+
+A response waits at most 5 seconds for room in its session's buffer of 64 events; a client that
+has not read by then loses its session and its stream ends, and no other session waits on it. A
+POST whose answer could not reach its session's stream is answered `410` "SSE session
+disconnected", on surfaces and standalone MCP proxies alike. The request has reached the Target
+by then, so a client must not retry it as if it had not run. On a `proxy://` or `fabric://` surface,
+an answer that cannot be forwarded as it is (empty, a failure that is not JSON-RPC, over 10 MiB,
+or broken off before it ends) reaches the stream as a JSON-RPC error `-32603` with the request's
+`id`, whose message says "Answer too large to forward" for one over 10 MiB and "Answer could not
+be read" for one that broke off; the gateway logs the error that broke it off.
 
 - A body larger than `[a2a] max_body_size` (default 10 MB, which also caps requests) is answered
   with HTTP `502` "Upstream response too large".

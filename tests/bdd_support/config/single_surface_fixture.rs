@@ -59,6 +59,8 @@ pub struct SurfaceConfigBuilder {
     /// The path the Target endpoint, or the MCP proxy base URL, adds to the target's address.
     pub target_base_path: Option<String>,
     pub mcp_proxy_target: Option<McpProxyTargetFixture>,
+    /// Aliases of surface variants that take every setting from the base surface.
+    pub inheriting_variant_aliases: Vec<String>,
     pub a2a_proxy_target: Option<A2aProxyTargetFixture>,
     /// The gateway runs without `AG_ALLOW_LOCAL_A2A_PROXY`, so the A2A proxy's loopback Target
     /// service is a host outside the Direct Line service, as a proxy stored before the host rule
@@ -368,6 +370,7 @@ impl Default for SurfaceConfigBuilder {
             override_target_url: None,
             target_base_path: None,
             mcp_proxy_target: None,
+            inheriting_variant_aliases: Vec::new(),
             a2a_proxy_target: None,
             a2a_proxy_without_local_dial: false,
             protected_resource: None,
