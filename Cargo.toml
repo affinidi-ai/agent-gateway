@@ -124,11 +124,11 @@ vta-signing = "0.1"
 affinidi-did-resolver-cache-sdk = { version = "0.11.1", features = [
     "agent-names",
 ] }
-affinidi-messaging-sdk = "0.56.0"
+affinidi-messaging-sdk = "0.60.2"
 
-affinidi-messaging-didcomm = "0.17.3"
+affinidi-messaging-didcomm = "0.17.4"
 affinidi-tdk-common = "0.11.0"
-affinidi-did-common = "0.6.4"
+affinidi-did-common = "0.6.9"
 # Verifies `eddsa-jcs-2022` Data-Integrity proofs, which `ssi` does not implement
 # at any released version (and does not implement upstream either). `ssi` keeps
 # every other suite — see `src/identity/ssi/di_jcs.rs`. The same version as
@@ -143,7 +143,7 @@ affinidi-secrets-resolver = { version = "0.7.4", features = ["ml-dsa", "ml-kem"]
 # Signs the Trust Tasks a trust registry reached by admin DID accepts, with the
 # same `eddsa-jcs-2022` proof the registry's own client produces. The copy
 # `affinidi-messaging-sdk` uses, sharing `affinidi-data-integrity` 0.11.
-trust-tasks-proof = { version = "0.48.0", default-features = false, features = ["affinidi"] }
+trust-tasks-proof = { version = "0.50.0", default-features = false, features = ["affinidi"] }
 ssi = "0.16.0"
 ssi-json-ld = "0.3.3"
 ssi-claims-core = "0.2.0"
@@ -292,7 +292,7 @@ rcgen = "0.14"
 time = "0.3"
 rsa = { version = "0.9", features = ["pem", "getrandom"] }
 tokio-tungstenite = "0.29"
-affinidi-messaging-mediator = { version = "=0.66.0", default-features = false, features = ["didcomm", "post-quantum", "memory-backend"] }
+affinidi-messaging-mediator = { version = "=0.72.0", default-features = false, features = ["didcomm", "post-quantum", "memory-backend"] }
 
 [[test]]
 name = "surface_bdd"
