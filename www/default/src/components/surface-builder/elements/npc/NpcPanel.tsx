@@ -1,6 +1,7 @@
 import React from 'react';
 import { Form } from 'react-bootstrap';
 import { registry } from '../registry';
+import { hasFixedArrow } from './arrowDirection';
 import type { ConfigPanelProps } from '../types';
 import FieldHelp from '../../../shared/FieldHelp';
 
@@ -13,6 +14,8 @@ const NpcPanel: React.FC<ConfigPanelProps> = ({ node, config, updateField, allNo
   const connectableNodes = (allNodes || []).filter(
     n => n.id !== currentNodeId && n.type !== 'surface'
   );
+
+  const parentType = allNodes?.find(n => n.id === node.parentId)?.type;
 
   return (
     <>
@@ -60,25 +63,28 @@ const NpcPanel: React.FC<ConfigPanelProps> = ({ node, config, updateField, allNo
             ))}
           </Form.Select>
         </Form.Group>
-        <Form.Group className="mb-2">
-          <div className="d-flex align-items-center gap-1 mb-1">
-            <Form.Label className="small text-muted mb-0">Arrow Direction</Form.Label>
-            <FieldHelp testId="field-help-npc-arrow-direction" ariaLabel="About Arrow Direction">
-              Pick which way the arrow points: Outbound if the connected element initiates contact
-              with this actor, Inbound if this actor initiates contact with it. Like the connection
-              itself, this only affects how the diagram reads; it has no effect on actual gateway
-              behavior.
-            </FieldHelp>
-          </div>
-          <Form.Select
-            size="sm"
-            value={effectiveConfig.connection_direction || 'outbound'}
-            onChange={e => updateField('connection_direction', e.target.value)}
-          >
-            <option value="outbound">Outbound (parent → this)</option>
-            <option value="inbound">Inbound (this → parent)</option>
-          </Form.Select>
-        </Form.Group>
+        {!hasFixedArrow(node.type, parentType) && (
+          <Form.Group className="mb-2">
+            <div className="d-flex align-items-center gap-1 mb-1">
+              <Form.Label className="small text-muted mb-0">Arrow Direction</Form.Label>
+              <FieldHelp testId="field-help-npc-arrow-direction" ariaLabel="About Arrow Direction">
+                Pick which way the arrow points: Outbound if the connected element initiates contact
+                with this actor, Inbound if this actor initiates contact with it. Like the
+                connection itself, this only affects how the diagram reads; it has no effect on
+                actual gateway behavior.
+              </FieldHelp>
+            </div>
+            <Form.Select
+              size="sm"
+              data-testid="npc-arrow-direction"
+              value={effectiveConfig.connection_direction || 'outbound'}
+              onChange={e => updateField('connection_direction', e.target.value)}
+            >
+              <option value="outbound">Outbound (parent → this)</option>
+              <option value="inbound">Inbound (this → parent)</option>
+            </Form.Select>
+          </Form.Group>
+        )}
       </div>
     </>
   );

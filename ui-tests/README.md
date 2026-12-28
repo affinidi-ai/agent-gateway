@@ -283,6 +283,7 @@ Reserved patterns:
 | Wizard root + steps | `wizard-<name>`, `wizard-step-<name>` | `wizard-add-channel`, `wizard-step-configure` |
 | Wizard navigation | `wizard-next`, `wizard-back`, `wizard-submit` | (shared across all wizards) |
 | Surface Builder canvas node | `surface-node-<type>` | `surface-node-payment` |
+| Surface Builder canvas arrow | `surface-arrow-<source node id>-to-<target node id>` | `surface-arrow-access-point-to-target` |
 | Surface Builder save | `surface-save-button`, `surface-error-alert` | (the save button and the refused-save banner on `/surfaces/<id>`) |
 | Surface delete | `surface-delete-button`, `surface-delete-confirm`, `surface-delete-confirm-name`, `surface-delete-confirm-confirm`, `surface-delete-confirm-cancel` | (the delete button on `/surfaces/<id>` and its confirm popover) |
 | Surface drafts | `surface-editor-change-count`, `surface-editor-kept`, `surface-draft-banner`, `surface-back-button`, `surface-draft-discard-confirm` | (the editor header, the return banner, Back and the Discard question; see _Drafts_ in [`www/default/AGENTS.md`](../www/default/AGENTS.md#drafts)) |

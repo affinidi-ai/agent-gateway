@@ -18,6 +18,7 @@ import {
 import type { DerivedEdge, SlotDirection } from './elements/edges/types';
 import type { DependencyNode } from './elements/types';
 import { isSyntheticFabricNodeId } from './elements/synthesizeFabric';
+import { hasFixedArrow } from './elements/npc/arrowDirection';
 import { syncTrustCheckReviewBadge } from './elements/trust-check/reviewBadge';
 import { CHANGE_MARK_CLASS, changeMarkTransform, syncChangeMark } from './changeMark';
 import { fetchRoutingConfig } from './elements/access-point/defaults';
@@ -448,6 +449,9 @@ const NPC_TYPES: SurfaceNodeType[] = _registry
   .filter(d => d.paletteCategory === 'npc')
   .map(d => d.type as SurfaceNodeType);
 const isNpcType = (type: SurfaceNodeType) => NPC_TYPES.includes(type);
+
+const npcArrowDirection = (npc: CanvasNode, parent?: CanvasNode): 'outbound' | 'inbound' =>
+  hasFixedArrow(npc.type, parent?.type) ? 'outbound' : npc.connectionDirection || 'outbound';
 
 const EDGE_CONSTRAINED_TYPES: SurfaceNodeType[] = _registry
   .all()
@@ -2086,32 +2090,23 @@ const SurfaceCanvas: React.FC<SurfaceCanvasProps> = ({
     }
 
     // ── NPC links ──
-    // NPCs respect connectionDirection. Connections to a Transit Point's
+    // NPCs respect connectionDirection, except where `hasFixedArrow` says
+    // the arrow is always drawn the same. Connections to a Transit Point's
     // external NPC are NOT droppable and render as a single double-headed
     // link. Connections from the Managed Agent keep dual-arrow treatment.
     for (const n of nodes) {
       if (!isNpcType(n.type) || !n.parentId) continue;
-      const dir = n.connectionDirection || 'outbound';
       const parentNode = nodes.find(p => p.id === n.parentId);
+      const dir = npcArrowDirection(n, parentNode);
       const isTpParent = !!parentNode && _registry.isTransitPointType(parentNode.type);
       if (isTpParent) {
-        d3Links.push(
-          dir === 'inbound'
-            ? {
-                source: n.id,
-                target: n.parentId,
-                type: 'primary',
-                droppable: false,
-                bidirectional: true,
-              }
-            : {
-                source: n.parentId,
-                target: n.id,
-                type: 'primary',
-                droppable: false,
-                bidirectional: true,
-              }
-        );
+        d3Links.push({
+          source: n.parentId,
+          target: n.id,
+          type: 'primary',
+          droppable: false,
+          bidirectional: true,
+        });
         continue;
       }
       const isOutboundDroppable =
@@ -2354,10 +2349,9 @@ const SurfaceCanvas: React.FC<SurfaceCanvasProps> = ({
     }
     for (const n of nodes) {
       if (!isNpcType(n.type) || !n.parentId) continue;
-      const dir = n.connectionDirection || 'outbound';
-      if (dir !== 'outbound') continue;
       const parentNode = nodes.find(p => p.id === n.parentId);
       if (!parentNode) continue;
+      if (npcArrowDirection(n, parentNode) !== 'outbound') continue;
       if (_registry.isTransitPointType(parentNode.type)) continue;
       if (parentNode.type !== 'target') continue;
       if (maExternalOccupiedTargets.has(n.id)) continue;
@@ -2578,11 +2572,9 @@ const SurfaceCanvas: React.FC<SurfaceCanvasProps> = ({
       .enter()
       .append('line')
       .attr('class', 'link')
-      .attr('data-source-id', d =>
-        typeof d.source === 'string' ? d.source : (d.source as D3Node).id
-      )
-      .attr('data-target-id', d =>
-        typeof d.target === 'string' ? d.target : (d.target as D3Node).id
+      .attr(
+        'data-testid',
+        d => `surface-arrow-${(d.source as D3Node).id}-to-${(d.target as D3Node).id}`
       )
       .attr('stroke-width', d => (d.type === 'middleware' ? 1.5 : 2))
       .attr('stroke', d => {
@@ -5087,7 +5079,7 @@ const SurfaceCanvas: React.FC<SurfaceCanvasProps> = ({
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
     >
-      <svg ref={svgRef} />
+      <svg ref={svgRef} data-testid="surface-canvas" />
       {variantNode && (
         <div
           style={{

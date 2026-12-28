@@ -125,14 +125,14 @@ are the consumer; the convention is documented in
 | List item     | `<area>-card-<id>` or `<area>-row-<id>`                                              |
 | Wizard        | `wizard-<name>`, `wizard-step-<name>`, `wizard-next`, `wizard-back`, `wizard-submit` |
 | Canvas node   | `surface-node-<type>`, for example `surface-node-payment`                            |
+| Canvas arrow  | `surface-arrow-<source node id>-to-<target node id>`                                 |
 
 An indexed or per-row button keeps the `-button` suffix before the index or id, for example
 `payments-details-button-<id>`. On `/surfaces/<id>` the header's **Save and apply** button is
 `surface-save-button` (`add-surface-create-button` on `/surfaces/new`, see _Drafts_), the banner for a refused save is `surface-error-alert`, and the delete button is
 `surface-delete-button`, which opens `surface-delete-confirm` with `surface-delete-confirm-name`,
 `surface-delete-confirm-confirm` and `surface-delete-confirm-cancel` (see _Surface delete_).
-A canvas arrow is a `line.link` with `data-source-id` and `data-target-id`, the ids of the
-nodes it runs from and to.
+The canvas itself is `surface-canvas`, and the palette's filter box is `palette-filter`.
 
 ## Login page
 
@@ -233,9 +233,13 @@ gateway, which judges an avatar by its bytes and refuses anything else with `400
   and the gateway refuses a save unless the Transit Point also requires a transit token. It is not offered on the inbound, protected or external slots.
 - An Actor, Agent, Endpoint, Server, Database or Service node's arrow follows its **Arrow
   Direction** (`connection_direction` in the node's canvas config): Inbound points from the
-  node to the element it is connected to, Outbound the other way. The canvas reads it when the
-  surface loads and redraws as soon as it changes (`structureKey` in `SurfaceCanvas.tsx`
-  includes it).
+  node to the element it is connected to, Outbound the other way, with a return arrow beside it
+  on the Managed Agent. The canvas reads it when the surface loads and redraws as soon as it
+  changes (`structureKey` in `SurfaceCanvas.tsx` includes it). Two arrows are fixed
+  (`hasFixedArrow` in `elements/npc/arrowDirection.ts`), so the panel shows no **Arrow
+  Direction** for them and a stored one is ignored: an Endpoint on the Managed Agent always has
+  its request and response arrows, which elements such as Credential Delegation are dropped on,
+  and any of these nodes on a Transit Point has one double-headed arrow.
 - Sidebars may include small, legible configuration controls. Move dense editors,
   repeated rows, long lists, JSON and schema editors, and advanced controls into an
   element `FullscreenPanel`. When fullscreen is used, keep the sidebar focused on counts
