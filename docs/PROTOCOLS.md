@@ -1064,9 +1064,10 @@ hash; a JWT that names no principal by its verification and whole claim set, so 
 is another caller; any other credential without a hash by its authentication method and
 principal. A caller that gives none of these opens a session that takes no messages. A session
 opened by a caller that did not authenticate belongs to its surface variant or proxy alone, and
-takes messages from any caller there. A session opened on the base route belongs to the default
-variant serving it then, so once the surface's default changes its messages are answered `404`
-and the client opens a new stream.
+takes messages from any caller there. A session belongs to the variant serving it when it opened:
+the one its alias named, or on the base route the default. Once that alias is pointed at another
+variant, or the surface's default changes, its messages are answered `404` and the client opens a
+new stream.
 
 The `endpoint` event names the URL to post to: on a variant (`/route$alias/sse`) that variant's
 route, and on a standalone MCP proxy the path it is served at, route prefix included

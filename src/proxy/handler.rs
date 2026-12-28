@@ -50,25 +50,25 @@ static CHANNEL_SSE_SESSION_MGR: std::sync::LazyLock<crate::mcp::sse_server::SseS
     std::sync::LazyLock::new(|| crate::mcp::sse_server::SseSessionManager::new(None));
 
 /// The owner of a Legacy SSE session opened by `caller` on the surface variant
-/// `state` serves: the one the URL's alias names, or on the base route the
-/// default variant serving it, so a change of default leaves the session behind.
+/// `state` serves, through the URL's alias or the base route, so re-pointing
+/// the alias or changing the default leaves the session behind.
 fn legacy_sse_owner(
     state: &ProxyState,
     caller: Option<&crate::source_auth::AuthenticatedIdentity>,
 ) -> crate::mcp::sse_server::SessionOwner {
-    let surface = listen_surface_key(&state.surface);
-    let scope = match (
-        state
-            .active_variant_alias
-            .as_deref(),
-        state
-            .active_variant_id
-            .as_deref(),
-    ) {
-        (Some(alias), _) => format!("{surface}${alias}"),
-        (None, Some(variant_id)) => format!("{surface}#{variant_id}"),
-        (None, None) => surface,
-    };
+    let mut scope = listen_surface_key(&state.surface);
+    if let Some(alias) = state
+        .active_variant_alias
+        .as_deref()
+    {
+        scope.push_str(&format!("${alias}"));
+    }
+    if let Some(variant_id) = state
+        .active_variant_id
+        .as_deref()
+    {
+        scope.push_str(&format!("#{variant_id}"));
+    }
     crate::mcp::sse_server::SessionOwner::new(scope, caller)
 }
 

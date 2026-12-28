@@ -1147,6 +1147,29 @@ fn a_legacy_sse_session_opened_on_the_base_route_stops_taking_messages_once_the_
 }
 
 #[test]
+fn a_legacy_sse_session_opened_on_an_alias_stops_taking_messages_once_the_alias_names_another_variant() {
+    run_on_large_stack(async {
+        let mut surface = mcp_surface(Some("v-prod"));
+        surface.target.endpoint = "fabric://not-connected/remote-surface".into();
+        let (_events, messages) = open_legacy_sse_session(router(surface.clone()), "/mcp$beta/sse").await;
+        let call = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/list"}).to_string();
+
+        let before = legacy_sse_request(router(surface.clone()), "POST", &messages, &call).await;
+        for variant in &mut surface.variants {
+            variant.alias = match variant.alias.as_str() {
+                "beta" => "prod".into(),
+                "prod" => "beta".into(),
+                other => other.into(),
+            };
+        }
+        let after = legacy_sse_request(router(surface), "POST", &messages, &call).await;
+
+        assert_eq!(before.status(), axum::http::StatusCode::ACCEPTED);
+        assert_eq!(after.status(), axum::http::StatusCode::NOT_FOUND, "the alias now names another variant");
+    });
+}
+
+#[test]
 fn a_gateway_held_legacy_sse_session_id_is_refused_on_an_http_target_while_other_ids_pass_through() {
     run_on_large_stack(async {
         let target = crate::component_tests::helpers::RecordingTarget::start(axum::http::StatusCode::OK, &[]).await;

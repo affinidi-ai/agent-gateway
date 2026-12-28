@@ -78,9 +78,10 @@ changes:
         route in its `endpoint` event, so its messages ran under the base variant. The event now
         names the variant's route, and a POST through the base route or another variant is
         answered `404`. A client that built its message URL from the bare route must use the
-        URL the `endpoint` event names. A session opened on the base route belongs to the default
-        variant serving it then, so once the surface's default changes its messages are answered
-        `404` and the client must open a new stream.
+        URL the `endpoint` event names. A session belongs to the variant serving it when it
+        opened, through its alias or as the base route's default, so once that alias is pointed at
+        another variant or the default changes its messages are answered `404` and the client
+        must open a new stream.
     - timestamp: '2026-12-21T12:00:00Z'
       title: Answer 410 when a Legacy SSE answer cannot reach the session's stream
       description: >-
