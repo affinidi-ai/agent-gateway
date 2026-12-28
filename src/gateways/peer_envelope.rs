@@ -31,7 +31,7 @@ const ALERT_INTERVAL: chrono::Duration = chrono::Duration::hours(1);
 const NOTIFICATION_DID_CHARS: usize = 50;
 
 /// The longest sender DID kept in notification metadata and log fields.
-const RECORDED_DID_CHARS: usize = 256;
+pub(crate) const RECORDED_DID_CHARS: usize = 256;
 
 /// The envelope a message arrived in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -164,7 +164,7 @@ fn record_id(
 }
 
 /// `did` cut to at most `max` characters.
-fn capped(
+pub(crate) fn capped(
     did: &str,
     max: usize,
 ) -> &str {
@@ -193,7 +193,7 @@ fn keys_added_id(did: &str) -> String {
 }
 
 /// The DID of a key id: the part before any fragment.
-fn did_of(kid: &str) -> &str {
+pub(crate) fn did_of(kid: &str) -> &str {
     kid.split_once('#')
         .map_or(kid, |(did, _)| did)
 }

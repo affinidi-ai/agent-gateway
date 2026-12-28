@@ -1206,6 +1206,11 @@ pub async fn run_axum_proxy(
             .did
             .key_agreement_algorithm,
     );
+    crate::gateways::peer_signature::init(
+        network_config
+            .did
+            .require_didcomm_signature,
+    );
     match crate::gateways::peer_envelope::PeerEnvelopeStore::new(
         std::path::Path::new(
             &bootstrap_config

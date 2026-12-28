@@ -964,12 +964,15 @@ pub(crate) async fn forward_via_fabric(
                 true,
             )
             .await;
+        let answered = matches!(&forward_result, Ok(Some(_)));
         let forward_result = gateway_listener
             .screen_reply(&remote_gateway_did, forward_result)
             .await;
 
         let msg = match forward_result {
             Ok(Some((msg, _metadata))) => msg,
+            // The reply was refused; the peer's own may still come.
+            Ok(None) if answered => continue,
             Ok(None) => return Err(FabricForwardError::NoResponse(gateway_id.to_string())),
             Err(_) => return Err(FabricForwardError::ReplyNotReceived(gateway_id.to_string())),
         };

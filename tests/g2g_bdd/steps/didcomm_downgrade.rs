@@ -103,6 +103,7 @@ async fn gateway_holds_a_post_quantum_record(
 }
 
 #[given(expr = "gateway {int} replies to gateway {int} with classical envelopes")]
+#[given(expr = "gateway {int} replies to gateway {int} without its ML-DSA-87 signature")]
 async fn gateway_replies_classically(
     world: &mut G2gWorld,
     gw_index: usize,
@@ -117,6 +118,7 @@ async fn gateway_replies_classically(
 }
 
 #[when(expr = "gateway {int} pings gateway {int} with a classical envelope")]
+#[when(expr = "gateway {int} pings gateway {int} without its ML-DSA-87 signature")]
 async fn gateway_pings_classically(
     world: &mut G2gWorld,
     from_gw: usize,

@@ -1,0 +1,17 @@
+branch: feat/require-ml-dsa-87-signature
+changes:
+  added: []
+  changed: []
+  fixed: []
+  removed: []
+  security:
+    - timestamp: '2026-12-24T10:28:14Z'
+      title: Check the ML-DSA-87 signature of DIDComm messages to connection points
+      description: >-
+        A gateway whose connection point publishes an ML-DSA-87 key signs its DIDComm messages, but
+        a message in its name without that signature was accepted silently, so the sender was proven
+        by classical keys only. Such a request or reply, one not addressed to the connection point,
+        or a reply from another sender than the gateway asked, is now logged, and dropped when
+        did.require_didcomm_signature is true (default false). Senders that publish no ML-DSA-87 key
+        are still accepted unsigned.
+  breaking: []

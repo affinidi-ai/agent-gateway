@@ -234,6 +234,11 @@ pub struct DidConfig {
     /// sent the hybrid post-quantum envelope before.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub refuse_didcomm_downgrade: bool,
+
+    /// Refuse, instead of only logging, a DIDComm message to a connection point whose sender
+    /// publishes an ML-DSA-87 authentication key but did not sign the message with it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_didcomm_signature: bool,
 }
 
 /// The key agreement new DIDComm identities publish.
