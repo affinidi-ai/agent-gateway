@@ -225,8 +225,9 @@ pub struct DidConfig {
     pub signing_key_algorithm: Option<crate::config::vta::ControlKeyAlgorithm>,
 
     /// The DIDComm key agreement a new `did:web` or `did:webvh` connection point or trust
-    /// registry DID publishes. `mlkem1024` adds ML-KEM-1024 and ML-KEM-768 keys beside X25519 and
-    /// accepts the hybrid post-quantum envelope; existing DIDs and `did:peer` keep their keys.
+    /// registry DID publishes. `mlkem768` adds an ML-KEM-768 key beside X25519, `mlkem1024`
+    /// ML-KEM-1024 and ML-KEM-768 keys, and both accept the hybrid post-quantum envelope;
+    /// existing DIDs and `did:peer` keep their keys.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_agreement_algorithm: Option<KeyAgreementAlgorithm>,
 
@@ -242,6 +243,8 @@ pub struct DidConfig {
 pub enum KeyAgreementAlgorithm {
     #[default]
     X25519,
+    /// X25519 plus ML-KEM-768 alone under the `didcomm/v2;env=pq-hybrid` profile.
+    Mlkem768,
     /// X25519 plus ML-KEM-1024 and ML-KEM-768 under the `didcomm/v2;env=pq-hybrid` profile.
     Mlkem1024,
 }

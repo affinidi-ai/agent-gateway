@@ -33,9 +33,10 @@ pub fn configured() -> KeyAgreementAlgorithm {
         .unwrap_or_default()
 }
 
-/// Adds the ML-KEM keys `algorithm` asks for to `doc`, the DID document of `did`: ML-KEM-1024
-/// then ML-KEM-768 named `#key-{first_index}` onwards, published as [`publish_ml_kem_keys`] does.
-/// Returns their secrets; none for X25519.
+/// Adds the ML-KEM keys `algorithm` asks for to `doc`, the DID document of `did`, named
+/// `#key-{first_index}` onwards and published as [`publish_ml_kem_keys`] does: ML-KEM-768 alone,
+/// or ML-KEM-1024 then ML-KEM-768. A sender uses the largest one published, so ML-KEM-768 alone
+/// is the only way to receive at ML-KEM-768. Returns their secrets; none for X25519.
 pub fn add_ml_kem_keys(
     doc: &mut Value,
     did: &str,
@@ -44,6 +45,9 @@ pub fn add_ml_kem_keys(
 ) -> Result<Vec<Secret>> {
     let secrets = match algorithm {
         KeyAgreementAlgorithm::X25519 => return Ok(Vec::new()),
+        KeyAgreementAlgorithm::Mlkem768 => {
+            vec![Secret::generate_ml_kem_768(Some(&format!("{did}#key-{first_index}")), None)]
+        }
         KeyAgreementAlgorithm::Mlkem1024 => vec![
             Secret::generate_ml_kem_1024(Some(&format!("{did}#key-{first_index}")), None),
             Secret::generate_ml_kem_768(Some(&format!("{did}#key-{}", first_index + 1)), None),
@@ -236,6 +240,38 @@ mod tests {
     }
 
     #[test]
+    fn mlkem768_publishes_only_mlkem768_beside_x25519_with_the_pq_profile_first() {
+        let did = "did:web:example.com:connection-points:a";
+        let mut doc = classical_doc(did);
+
+        let secrets = add_ml_kem_keys(&mut doc, did, 3, KeyAgreementAlgorithm::Mlkem768).unwrap();
+
+        assert_eq!(doc["keyAgreement"], json!([format!("{did}#key-2"), format!("{did}#key-3")]));
+        assert_eq!(secrets.len(), 1);
+        assert_eq!(secrets[0].get_key_type(), KeyType::MlKem768);
+        assert_eq!(secrets[0].id, format!("{did}#key-3"));
+        assert_eq!(
+            doc["verificationMethod"][1]["publicKeyMultibase"],
+            secrets[0]
+                .get_public_keymultibase()
+                .unwrap()
+        );
+        assert_eq!(doc["service"][0]["serviceEndpoint"][0]["accept"], json!([PQ_HYBRID_PROFILE, "didcomm/v2"]));
+    }
+
+    #[test]
+    fn the_setting_reads_each_algorithm_by_its_lowercase_name() {
+        for (name, algorithm) in [
+            ("x25519", KeyAgreementAlgorithm::X25519),
+            ("mlkem768", KeyAgreementAlgorithm::Mlkem768),
+            ("mlkem1024", KeyAgreementAlgorithm::Mlkem1024),
+        ] {
+            assert_eq!(serde_json::from_value::<KeyAgreementAlgorithm>(json!(name)).unwrap(), algorithm);
+        }
+        assert!(serde_json::from_value::<KeyAgreementAlgorithm>(json!("mlkem512")).is_err());
+    }
+
+    #[test]
     fn x25519_leaves_the_document_classical() {
         let did = "did:web:example.com:connection-points:a";
         let mut doc = classical_doc(did);
@@ -293,6 +329,18 @@ mod tests {
         let (kid, _) = recipient_ml_kem_key(&document, &document.find_key_agreement(None)).unwrap();
         assert_eq!(kid, secrets[0].id);
         assert_eq!(secrets[0].get_key_type(), KeyType::MlKem1024);
+    }
+
+    #[test]
+    fn a_sender_encrypts_to_the_ml_kem_768_key_of_a_peer_that_publishes_only_it() {
+        use affinidi_did_common::{DocumentExt, key_negotiation::recipient_ml_kem_key};
+
+        let (document, secrets) = peer_document(KeyAgreementAlgorithm::Mlkem768);
+
+        assert!(peer_accepts_post_quantum(&document));
+        let (kid, _) = recipient_ml_kem_key(&document, &document.find_key_agreement(None)).unwrap();
+        assert_eq!(kid, secrets[0].id);
+        assert_eq!(secrets[0].get_key_type(), KeyType::MlKem768);
     }
 
     #[test]
