@@ -43,13 +43,13 @@ Feature: Caller presentation canonicalisation
     And managed agent "bravo" was not called
 
   Scenario: A presentation whose statements would take more memory than the gateway allows is refused at once
-    When the caller sends a request with a presentation carrying 20000 unsigned statements about a node with a 64 KiB IRI, of a credential it issued itself
+    When the caller sends a request with a presentation carrying 1500 unsigned statements about a node with a 64 KiB IRI, of a credential it issued itself
     Then the response status is 403
     And managed agent "bravo" was not called
     And the gateway answered the presentation within 2 seconds
 
   Scenario: A presentation whose statements nest deeper than the gateway allows is refused at once
-    When the caller sends a request with a presentation carrying an unsigned list of 20000 entries, of a credential it issued itself
+    When the caller sends a request with a presentation carrying an unsigned list of 1500 entries, of a credential it issued itself
     Then the response status is 403
     And managed agent "bravo" was not called
     And the gateway answered the presentation within 2 seconds
@@ -61,13 +61,18 @@ Feature: Caller presentation canonicalisation
     And the gateway answered the presentation within 2 seconds
 
   Scenario: A presentation that names more JSON-LD contexts than the gateway expands is refused at once
-    When the caller sends a request with a presentation carrying 4923 unsigned nodes that each name the context "https://www.w3.org/ns/credentials/v2", of a credential it issued itself
+    When the caller sends a request with a presentation carrying 1500 unsigned nodes that each name the context "https://www.w3.org/ns/credentials/v2", of a credential it issued itself
     Then the response status is 403
     And managed agent "bravo" was not called
     And the gateway answered the presentation within 2 seconds
 
   Scenario: A presentation whose values nest deeper than the gateway expands gives no caller identity
     When the caller sends a request with a presentation signed over a value nested in 20 JSON-LD sets, of a credential it issued itself
+    Then the response status is 403
+    And managed agent "bravo" was not called
+
+  Scenario: A presentation that holds more values than the gateway expands gives no caller identity
+    When the caller sends a request with a presentation signed over 2500 empty JSON-LD nodes, of a credential it issued itself
     Then the response status is 403
     And managed agent "bravo" was not called
 

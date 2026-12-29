@@ -1868,13 +1868,16 @@ credentials about 95 KB. Statements may nest at most 256 levels deep, each neste
 entry of a JSON-LD list being one level. A document with a key longer than 1,024 bytes, or whose
 objects and arrays nest more than 16 levels deep, outside a JSON literal, is refused before it is
 expanded, since expansion copies a value once for each level it is nested under. Real
-presentations and credentials nest about 3 to 7 levels.
+presentations and credentials nest about 3 to 7 levels. One document, its credentials
+included, may hold at most 2,048 values (objects, arrays, texts, numbers, booleans and nulls) outside a
+JSON literal, since expansion may process a context for each. A presentation of one credential holds
+about 30, and one of 16 credentials under 1,000.
 
 The gateway signs the presentation that passes on an identity binding's credentials in
 `eddsa-rdfc-2022`, so it canonicalises every credential it passes on, including ones signed in a
 JCS format that it did not canonicalise to verify them. After verifying an identity binding
 presentation, the gateway applies these checks to a presentation holding its credentials, with 200
-steps, 32 KiB of statements and 8 contexts left for its own credential, and gives no binding when a credential
+steps, 32 KiB of statements, 8 contexts and 256 values left for its own credential, and gives no binding when a credential
 defines a JSON-LD context of its own, names one the gateway does not carry, or the presentation would
 take or name more. That holds for a credential signed in a JCS format too, although verifying it needs no
 context.

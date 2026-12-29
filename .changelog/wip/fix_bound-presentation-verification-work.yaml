@@ -14,6 +14,17 @@ changes:
   fixed: []
   removed: []
   security:
+    - timestamp: '2026-12-29T22:00:00Z'
+      title: Refuse a presentation that holds more than 2,048 values
+      description: >-
+        Expanding a presentation can process a JSON-LD context again for every
+        value in it, so one of a few hundred kilobytes holding tens of
+        thousands of empty objects kept the gateway busy for seconds before its
+        signature was checked. The gateway now refuses a presentation or
+        credential signed in an RDF-canonicalised format that holds more than
+        2,048 values, its credentials included, outside JSON literal data
+        such as identity fields, before expanding it. A presentation of 16
+        credentials holds under 1,000.
     - timestamp: '2026-12-29T18:00:00Z'
       title: Refuse signatures and keys too long to decode
       description: >-

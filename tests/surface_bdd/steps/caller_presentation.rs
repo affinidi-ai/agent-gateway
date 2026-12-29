@@ -813,6 +813,20 @@ async fn caller_sends_presentation_with_a_long_embedded_key(
     send_timed_presentation(world, presentation).await;
 }
 
+#[when(
+    expr = "the caller sends a request with a presentation signed over {int} empty JSON-LD nodes, of a credential it issued itself"
+)]
+async fn caller_sends_presentation_with_empty_nodes(
+    world: &mut SurfaceWorld,
+    count: usize,
+) {
+    let receiver = access_point_origin(world).await;
+    let presentation = presentation_signer(world)
+        .present_own_credential_with_property_addressed_to(&receiver, ("@included", json!(vec![json!({}); count])))
+        .await;
+    send_presentation(world, presentation, vec![]).await;
+}
+
 async fn send_timed_presentation(
     world: &mut SurfaceWorld,
     presentation: Value,
