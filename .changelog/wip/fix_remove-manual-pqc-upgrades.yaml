@@ -1,0 +1,17 @@
+branch: fix/remove-manual-pqc-upgrades
+changes:
+  added: []
+  changed: []
+  fixed: []
+  removed:
+    - timestamp: '2026-12-29T12:00:00Z'
+      title: Remove the manual move of a gateway connection to ML-KEM key agreement
+      description: >-
+        The Gateways list no longer offers Make DIDComm PQC safe or warns that a connection is
+        not PQC safe, `POST /v1/gateways/{id}/didcomm/ml-kem` is gone and answers `404` like any
+        unknown route, and `GET /v1/gateways` and `GET /v1/gateways/{id}` no longer report
+        `didcomm_key_agreement`. Post-quantum key agreement will come from a gateway-wide
+        feature flag instead of a per-connection action. Connection points already moved keep
+        their ML-KEM keys and keep working.
+  security: []
+  breaking: []

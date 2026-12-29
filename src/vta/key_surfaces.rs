@@ -211,7 +211,7 @@ pub fn surfaces(vta_enabled: bool) -> Vec<KeySurface> {
                        trust registry DIDs: _storage/trust_registries/{tr_id}/key_{n}.json. The ML-KEM \
                        keys exist only for did:web and did:webvh connection points and trust registries \
                        created while did.key_agreement_algorithm is mlkem1024, and for connection \
-                       points upgraded to ML-KEM later",
+                       points an earlier release moved to ML-KEM",
             forgeable: "Nothing. They decrypt rather than sign.",
             rationale: "Stays: these establish transport confidentiality for messages the gateway \
                         is the intended reader of. Moving them would mean a round trip to the trust \

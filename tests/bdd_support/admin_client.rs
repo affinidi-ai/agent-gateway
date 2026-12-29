@@ -1636,10 +1636,6 @@ pub struct GatewayRecord {
     /// post-quantum one.
     #[serde(default)]
     pub peer_envelope: Option<PeerEnvelopeRecord>,
-    /// Whether this gateway's DIDComm identities on the connection publish ML-KEM-1024
-    /// (`post_quantum`, `classical` or `needs_webvh_domain`).
-    #[serde(default)]
-    pub didcomm_key_agreement: Option<String>,
 }
 
 /// A Remote gateway's `peer_envelope`.

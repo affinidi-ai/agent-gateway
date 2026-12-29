@@ -4,7 +4,6 @@ pub mod envelope_replay;
 pub mod filesystem;
 pub mod first_call_retry;
 pub mod handlers;
-pub mod key_agreement_upgrade;
 pub mod message_processor;
 pub mod messages;
 pub mod store;
