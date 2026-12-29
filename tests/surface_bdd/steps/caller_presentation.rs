@@ -771,6 +771,48 @@ async fn caller_sends_presentation_with_a_long_signature(
     send_timed_presentation(world, presentation).await;
 }
 
+#[when(
+    regex = r"^the caller sends a request with a presentation whose (presentation|credential) has a key of (\d+) characters embedded in its proof$"
+)]
+async fn caller_sends_presentation_with_a_long_embedded_key(
+    world: &mut SurfaceWorld,
+    document: String,
+    length: usize,
+) {
+    let receiver = access_point_origin(world).await;
+    let mut presentation = presentation_signer(world)
+        .present_own_credential_in_jcs_whose_subject_carries_addressed_to(
+            &receiver,
+            ("https://vocab.example/name", json!("alpha")),
+        )
+        .await;
+    let signed = match document.as_str() {
+        "presentation" => &mut presentation,
+        _ => &mut presentation["verifiableCredential"][0],
+    };
+    let proof = signed["proof"]
+        .as_object_mut()
+        .expect("a single proof");
+    let id = proof["verificationMethod"].clone();
+    let controller = id
+        .as_str()
+        .and_then(|id| id.split('#').next())
+        .expect("a verification method URL")
+        .to_string();
+    proof.remove("cryptosuite");
+    proof.insert("type".to_string(), json!("Ed25519Signature2020"));
+    proof.insert(
+        "verificationMethod".to_string(),
+        json!({
+            "id": id,
+            "type": "Ed25519VerificationKey2020",
+            "controller": controller,
+            "publicKeyMultibase": format!("z{}", "2".repeat(length - 1)),
+        }),
+    );
+    send_timed_presentation(world, presentation).await;
+}
+
 async fn send_timed_presentation(
     world: &mut SurfaceWorld,
     presentation: Value,

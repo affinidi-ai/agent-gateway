@@ -19,12 +19,12 @@ changes:
       description: >-
         Decoding a base58 signature or key takes time that grows with the
         square of its length, so a presentation whose proof carried a long
-        proofValue, or whose signer's DID document held a long public key,
-        kept the gateway busy for seconds before its signature was checked. The
-        gateway now refuses, before decoding it, a signature on a
-        presentation or credential, and a key in a signer's DID document,
-        longer than 8 KiB. The longest it accepts, those of ML-DSA-87, take
-        about 6,320 and 3,550 characters.
+        signature or key, or whose signer's DID document held a long public
+        key, kept the gateway busy for seconds before its signature was checked.
+        The gateway now refuses a presentation when any text in its proofs, in
+        its credentials' proofs or in a signer's DID document is longer than
+        8 KiB, before decoding it. The longest signature and key it accepts,
+        those of ML-DSA-87, take about 6,320 and 3,550 characters.
     - timestamp: '2026-12-29T17:00:00Z'
       title: Refuse a presentation nested deeper than 16 levels
       description: >-
