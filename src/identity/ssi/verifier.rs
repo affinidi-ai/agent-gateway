@@ -549,6 +549,11 @@ const MAX_EXPANDED_KEY_BYTES: usize = 1024;
 /// both again, so a presentation of 16 credentials names up to about 70.
 const MAX_NAMED_CONTEXTS: usize = 128;
 
+/// The deepest objects and arrays may nest in a document the gateway expands, outside JSON literal
+/// data. Expansion copies a value once for each level it sits under. The presentations the gateway
+/// signs and published test credentials nest at most 7 levels.
+const MAX_EXPANDED_DEPTH: usize = 16;
+
 /// What makes a document one the gateway does not expand as JSON-LD.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Unexpandable {
@@ -556,12 +561,14 @@ enum Unexpandable {
     UnknownContext,
     TooManyContexts,
     LongKey,
+    TooDeep,
 }
 
 /// Refuses `document`, which `ssi` expands as JSON-LD, when it defines a JSON-LD context of its own
 /// anywhere rather than naming one by its URL, names one the gateway does not carry, or names more
 /// than [`MAX_NAMED_CONTEXTS`], so expanding it uses only the terms of the contexts the gateway
-/// knows, or when a key it expands is longer than [`MAX_EXPANDED_KEY_BYTES`].
+/// knows, or when a key it expands is longer than [`MAX_EXPANDED_KEY_BYTES`] or it nests deeper than
+/// [`MAX_EXPANDED_DEPTH`].
 fn ensure_expandable(
     document: &Value,
     what: &str,
@@ -587,6 +594,9 @@ fn ensure_expandable_within(
         Some(Unexpandable::LongKey) => {
             anyhow::bail!("{what} has a key longer than the {MAX_EXPANDED_KEY_BYTES} bytes the gateway expands")
         }
+        Some(Unexpandable::TooDeep) => {
+            anyhow::bail!("{what} nests deeper than the {MAX_EXPANDED_DEPTH} levels the gateway expands")
+        }
     }
 }
 
@@ -598,7 +608,8 @@ fn names_its_contexts_only(json: &Value) -> bool {
 
 /// The first thing in `json` that JSON-LD would expand and the gateway does not: an `@context`
 /// that is not a URL or a list of URLs, a URL of a context the gateway does not carry, more than
-/// `max_contexts` URLs, or a key longer than [`MAX_EXPANDED_KEY_BYTES`]. A value
+/// `max_contexts` URLs, a key longer than [`MAX_EXPANDED_KEY_BYTES`], or nesting deeper than
+/// [`MAX_EXPANDED_DEPTH`]. A value
 /// under a term that the contexts `json` names declare a JSON literal (`"@type": "@json"`) is data
 /// JSON-LD does not expand, so nothing inside it counts. Below a context the gateway does not carry,
 /// whose terms are unknown, no value counts as data.
@@ -606,15 +617,22 @@ fn unexpandable(
     json: &Value,
     max_contexts: usize,
 ) -> Option<Unexpandable> {
-    unexpandable_under(json, Some(&super::context::JsonLiteralTerms::new()), &mut { max_contexts })
+    unexpandable_under(json, Some(&super::context::JsonLiteralTerms::new()), &mut { max_contexts }, MAX_EXPANDED_DEPTH)
 }
 
 fn unexpandable_under(
     json: &Value,
     literal_terms: Option<&super::context::JsonLiteralTerms>,
     contexts_left: &mut usize,
+    levels_left: usize,
 ) -> Option<Unexpandable> {
     use super::context::TermValue;
+    if !json.is_object() && !json.is_array() {
+        return None;
+    }
+    let Some(levels_left) = levels_left.checked_sub(1) else {
+        return Some(Unexpandable::TooDeep);
+    };
     match json {
         Value::Object(object) => {
             let mut active = literal_terms.map(std::borrow::Cow::Borrowed);
@@ -661,22 +679,22 @@ fn unexpandable_under(
                         return Some(Unexpandable::LongKey);
                     }
                     let Some(active) = active.as_deref() else {
-                        return unexpandable_under(value, None, contexts_left);
+                        return unexpandable_under(value, None, contexts_left, levels_left);
                     };
                     match active.get(key) {
                         Some(TermValue::JsonLiteral) => None,
                         Some(TermValue::Scoped(scoped)) => {
                             let mut inner = active.clone();
                             inner.extend(scoped.clone());
-                            unexpandable_under(value, Some(&inner), contexts_left)
+                            unexpandable_under(value, Some(&inner), contexts_left, levels_left)
                         }
-                        None => unexpandable_under(value, Some(active), contexts_left),
+                        None => unexpandable_under(value, Some(active), contexts_left, levels_left),
                     }
                 })
         }
         Value::Array(values) => values
             .iter()
-            .find_map(|value| unexpandable_under(value, literal_terms, contexts_left)),
+            .find_map(|value| unexpandable_under(value, literal_terms, contexts_left, levels_left)),
         _ => None,
     }
 }
@@ -3251,6 +3269,38 @@ mod tests {
         };
 
         assert!(refusal.contains("VC[0] has a signature longer than the 8192 bytes"), "{refusal}");
+    }
+
+    /// `levels` of `wrapper` around a number.
+    fn nested_in(
+        wrapper: &str,
+        levels: usize,
+    ) -> Value {
+        (0..levels).fold(json!(0), |inner, _| json!({ wrapper: inner }))
+    }
+
+    #[test]
+    fn a_document_nested_deeper_than_the_gateway_expands_is_refused() {
+        for wrapper in ["@set", "@list", "https://vocab.example/p"] {
+            assert_eq!(unexpandable(&nested_in(wrapper, 16), MAX_NAMED_CONTEXTS), None, "{wrapper}");
+            assert_eq!(
+                unexpandable(&nested_in(wrapper, 17), MAX_NAMED_CONTEXTS),
+                Some(Unexpandable::TooDeep),
+                "{wrapper}"
+            );
+        }
+        let arrays = (0..17).fold(json!(0), |inner, _| json!([inner]));
+        assert_eq!(unexpandable(&arrays, MAX_NAMED_CONTEXTS), Some(Unexpandable::TooDeep));
+    }
+
+    #[test]
+    fn nesting_inside_json_literal_data_is_not_counted() {
+        let credential = json!({
+            "@context": ["https://www.w3.org/ns/credentials/v2", crate::identity::ssi::context::CTX_AGENT_IDENTITY_URL],
+            "credentialSubject": { "identityFields": nested_in("claim", 60) },
+        });
+
+        assert_eq!(unexpandable(&credential, MAX_NAMED_CONTEXTS), None);
     }
 
     /// `document` with its first proof made an EIP-712 one that declares a member type of `depth`

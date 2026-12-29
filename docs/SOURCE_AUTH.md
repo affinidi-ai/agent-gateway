@@ -1864,8 +1864,10 @@ the memory they would. One presentation's statements, its credentials included, 
 the statements of one proof's configuration 16 KiB, counted once for each time `ssi` reads them as
 the steps are. A presentation the gateway signs takes about 6 KB, and one with 16 delegation
 credentials about 95 KB. Statements may nest at most 256 levels deep, each nested node, graph or
-entry of a JSON-LD list being one level, and a document with a key longer than 1,024 bytes, outside a JSON literal, is
-refused before it is expanded.
+entry of a JSON-LD list being one level. A document with a key longer than 1,024 bytes, or whose
+objects and arrays nest more than 16 levels deep, outside a JSON literal, is refused before it is
+expanded, since expansion copies a value once for each level it is nested under. Real
+presentations and credentials nest about 3 to 7 levels.
 
 The gateway signs the presentation that passes on an identity binding's credentials in
 `eddsa-rdfc-2022`, so it canonicalises every credential it passes on, including ones signed in a

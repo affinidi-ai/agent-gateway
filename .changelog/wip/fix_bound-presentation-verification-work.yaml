@@ -25,6 +25,16 @@ changes:
         presentation or credential, and a key in a signer's DID document,
         longer than 8 KiB. The longest it accepts, those of ML-DSA-87, take
         about 6,320 and 3,550 characters.
+    - timestamp: '2026-12-29T17:00:00Z'
+      title: Refuse a presentation nested deeper than 16 levels
+      description: >-
+        Expanding a presentation copies a value once for each level it is
+        nested under, so one of a few hundred kilobytes nested a hundred levels
+        deep took over 1 GB of memory before its signature was checked. The
+        gateway now refuses a presentation or credential signed in an
+        RDF-canonicalised format whose objects and arrays nest more than 16
+        levels deep, outside JSON literal data such as identity fields, before
+        expanding it. Real presentations nest about 3 to 7.
     - timestamp: '2026-12-24T12:00:00Z'
       title: ⭐ Refuse proof formats whose verification work is not bounded
       description: >-

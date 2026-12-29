@@ -703,6 +703,21 @@ async fn caller_sends_presentation_with_long_list(
 }
 
 #[when(
+    expr = "the caller sends a request with a presentation signed over a value nested in {int} JSON-LD sets, of a credential it issued itself"
+)]
+async fn caller_sends_presentation_with_nested_sets(
+    world: &mut SurfaceWorld,
+    levels: usize,
+) {
+    let receiver = access_point_origin(world).await;
+    let value = (0..levels).fold(json!("a"), |inner, _| json!({ "@set": inner }));
+    let presentation = presentation_signer(world)
+        .present_own_credential_with_property_addressed_to(&receiver, ("https://vocab.example/nested", value))
+        .await;
+    send_presentation(world, presentation, vec![]).await;
+}
+
+#[when(
     expr = "the caller sends a request with a presentation whose first proof names {int} receivers and that carries {int} later proofs"
 )]
 async fn caller_sends_presentation_with_many_receivers(
