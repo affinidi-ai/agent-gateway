@@ -60,8 +60,20 @@ impl SigningKey {
         subject: &str,
         proof_expires: Option<chrono::DateTime<Utc>>,
     ) -> Value {
+        self.sign_credential_with_status(subject, proof_expires, None)
+            .await
+    }
+
+    /// A [`Self::sign_credential_with_proof_expiry`] that, when given, names `status`, the URL of a
+    /// JSON-LD context and a `credentialStatus` entry in its terms.
+    async fn sign_credential_with_status(
+        &self,
+        subject: &str,
+        proof_expires: Option<chrono::DateTime<Utc>>,
+        status: Option<(&str, Value)>,
+    ) -> Value {
         let now = Utc::now();
-        let credential = json!({
+        let mut credential = json!({
             "@context": [CREDENTIALS_V2],
             "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
             "type": ["VerifiableCredential"],
@@ -70,6 +82,10 @@ impl SigningKey {
             "validUntil": (now + Duration::days(1)).to_rfc3339(),
             "credentialSubject": { "id": subject },
         });
+        if let Some((context, entry)) = status {
+            credential["@context"] = json!([CREDENTIALS_V2, context]);
+            credential["credentialStatus"] = entry;
+        }
         let credential: vc::v2::SpecializedJsonCredential =
             serde_json::from_value(credential).expect("the credential is a v2 credential");
         let (methods, signer, mut options) = self.signing_parts(ProofPurpose::Assertion);
@@ -457,6 +473,31 @@ impl PresentationSigner {
         let credential = self
             .signer
             .sign_credential_with_proof_expiry(&self.signer.did, Some(Utc::now() - Duration::minutes(1)))
+            .await;
+        self.signer
+            .sign_presentation_for(vec![credential], ProofTimes::ExpiresIn(Duration::minutes(5)), Some(domain))
+            .await
+    }
+
+    /// A [`Self::present_own_credential_addressed_to`] whose credential has a `StatusList2021Entry`.
+    pub async fn present_own_credential_with_status_list_2021_entry_addressed_to(
+        &self,
+        domain: &str,
+    ) -> Value {
+        let entry = json!({
+            "id": "https://issuer.example/status/1#7",
+            "type": "StatusList2021Entry",
+            "statusPurpose": "revocation",
+            "statusListIndex": "7",
+            "statusListCredential": "https://issuer.example/status/1",
+        });
+        let credential = self
+            .signer
+            .sign_credential_with_status(
+                &self.signer.did,
+                None,
+                Some(("https://w3id.org/vc/status-list/2021/v1", entry)),
+            )
             .await;
         self.signer
             .sign_presentation_for(vec![credential], ProofTimes::ExpiresIn(Duration::minutes(5)), Some(domain))

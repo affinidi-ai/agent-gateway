@@ -718,6 +718,17 @@ async fn caller_sends_presentation_with_nested_sets(
 }
 
 #[when(
+    expr = "the caller sends a request with a presentation of a credential it issued itself with a StatusList2021 entry"
+)]
+async fn caller_sends_presentation_of_credential_with_status_list_2021_entry(world: &mut SurfaceWorld) {
+    let receiver = access_point_origin(world).await;
+    let presentation = presentation_signer(world)
+        .present_own_credential_with_status_list_2021_entry_addressed_to(&receiver)
+        .await;
+    send_presentation(world, presentation, vec![]).await;
+}
+
+#[when(
     expr = "the caller sends a request with a presentation whose first proof names {int} receivers and that carries {int} later proofs"
 )]
 async fn caller_sends_presentation_with_many_receivers(

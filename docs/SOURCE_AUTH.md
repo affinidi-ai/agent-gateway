@@ -1833,7 +1833,7 @@ before any DID is resolved or signature checked. A document `ssi` canonicalises 
 JSON-LD context it uses by its URL; one that defines a context of its own, at any depth, is refused
 before it is expanded, and so is one that names a context the gateway does not carry or more than 128
 contexts in all. The gateway carries its own credential contexts and the W3C credentials, security,
-data integrity, multikey, Ed25519 2020, JWS 2020 and DID contexts, and never fetches one. A value
+data integrity, multikey, Ed25519 2020, JWS 2020, status list 2021 and DID contexts, and never fetches one. A value
 under a term the gateway's own contexts declare a JSON literal
 (`"@type": "@json"`, such as `identityFields` or a workload binding's caller `fields`) is data that
 is signed as written, so an `@context` key inside it is not a context and is accepted. That holds

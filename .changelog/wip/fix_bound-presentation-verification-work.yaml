@@ -53,7 +53,7 @@ changes:
         library ships, some over 100 KB, so a presentation naming one of them
         many times kept the gateway busy for seconds before any limit
         applied. It now carries only its own credential contexts and the W3C
-        credentials, security, data integrity and DID contexts, and refuses
+        credentials, security, data integrity, status list and DID contexts, and refuses
         a presentation or credential that names another context or more
         than 128 contexts in all, before expanding it. An identity binding
         whose credential names a context the gateway does not carry, even

@@ -42,10 +42,10 @@ const VERIFY_ONLY_CONTEXTS: [(&str, &str); 2] =
 const CREDENTIALS_V2_URL: &str = "https://www.w3.org/ns/credentials/v2";
 
 /// The contexts of other specifications the gateway expands, from the copies `ssi` ships: the
-/// credentials, security, data integrity and DID contexts and those of the signature suites
+/// credentials, security, data integrity, status list and DID contexts and those of the signature suites
 /// `ssi` verifies. `ssi` ships others, some of them over 100 KB, which a caller could name many
 /// times to make expansion slow; the gateway carries none of them.
-const STANDARD_CONTEXTS: [(&str, &str); 10] = [
+const STANDARD_CONTEXTS: [(&str, &str); 11] = [
     (CREDENTIALS_V2_URL, ssi_contexts::CREDENTIALS_V2),
     ("https://www.w3.org/2018/credentials/v1", ssi_contexts::CREDENTIALS_V1),
     ("https://w3id.org/security/v1", ssi_contexts::SECURITY_V1),
@@ -56,6 +56,7 @@ const STANDARD_CONTEXTS: [(&str, &str); 10] = [
     ("https://w3id.org/security/suites/ed25519-2020/v1", ssi_contexts::W3ID_ED2020_V1),
     ("https://w3id.org/security/suites/jws-2020/v1", ssi_contexts::W3ID_JWS2020_V1),
     ("https://www.w3.org/ns/did/v1", ssi_contexts::DID_V1),
+    ("https://w3id.org/vc/status-list/2021/v1", ssi_contexts::STATUS_LIST_2021_V1),
 ];
 
 /// Every context the gateway expands documents with, by URL.

@@ -3303,6 +3303,26 @@ mod tests {
         assert_eq!(unexpandable(&credential, MAX_NAMED_CONTEXTS), None);
     }
 
+    #[tokio::test]
+    async fn a_credential_with_a_status_list_2021_entry_is_within_the_bound() {
+        let f = fixture().await;
+        let mut credential = issue_vc(&f, &f.holder_did).await;
+        credential["@context"]
+            .as_array_mut()
+            .expect("a list of contexts")
+            .push(json!("https://w3id.org/vc/status-list/2021/v1"));
+        credential["credentialStatus"] = json!({
+            "id": "https://issuer.example/status/1#7",
+            "type": "StatusList2021Entry",
+            "statusPurpose": "revocation",
+            "statusListIndex": "7",
+            "statusListCredential": "https://issuer.example/status/1",
+        });
+
+        assert_eq!(unexpandable(&credential, MAX_NAMED_CONTEXTS), None);
+        assert_eq!(bound_refusal(&credential).await, None);
+    }
+
     /// `document` with its first proof made an EIP-712 one that declares a member type of `depth`
     /// nested arrays.
     fn with_nested_eip712_type(
