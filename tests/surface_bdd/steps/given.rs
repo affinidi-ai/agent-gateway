@@ -3044,7 +3044,7 @@ fn managed_agent_is_unreachable(
         .override_target_url = Some("http://127.0.0.1:1".to_string());
 }
 
-fn source_auth_fixture(auth_type: &str) -> SurfaceSourceAuthConfig {
+pub(crate) fn source_auth_fixture(auth_type: &str) -> SurfaceSourceAuthConfig {
     match auth_type {
         "JWT Bearer" => SurfaceSourceAuthConfig::JwtBearer(JwtSourceAuthConfig {
             jwks_url: String::new(),

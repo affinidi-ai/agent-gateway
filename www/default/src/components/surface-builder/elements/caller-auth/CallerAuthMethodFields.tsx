@@ -348,60 +348,57 @@ const CallerAuthMethodFields: React.FC<CallerAuthMethodFieldsProps> = ({
               ? "Callers send a key that matches one listed in a secret on the Secrets tab. Use this when you don't need to tell callers apart."
               : 'Callers send a key made for this surface on the API Keys tab. Use this to identify each caller and revoke their key on its own.'}
           </p>
-          <div className="mb-4">
-            <label className="form-label fw-bold">API Key Location</label>
-            <div className="d-flex gap-3">
-              <div className="form-check">
-                <input
-                  className="form-check-input"
-                  type="radio"
-                  name={`${namePrefix}_apikey_location`}
-                  id={`${idPrefix}-apikey-header`}
-                  checked={!isProtocolSource}
-                  onChange={() =>
-                    updateFields({
-                      extraction_source: 'http_header',
-                      extraction_field: 'X-API-Key',
-                    })
-                  }
-                />
-                <label className="form-check-label" htmlFor={`${idPrefix}-apikey-header`}>
-                  HTTP Header
-                  <small className="d-block text-muted">
-                    Sent as a normal header on every request; works no matter which protocol your
-                    agent uses.
-                  </small>
-                </label>
+          {isProtocolSource && (
+            <div className="mb-4">
+              <label className="form-label fw-bold">API Key Location</label>
+              <div className="d-flex gap-3">
+                <div className="form-check">
+                  <input
+                    className="form-check-input"
+                    type="radio"
+                    name={`${namePrefix}_apikey_location`}
+                    id={`${idPrefix}-apikey-header`}
+                    checked={false}
+                    onChange={() =>
+                      updateFields({
+                        extraction_source: 'http_header',
+                        extraction_field: 'X-API-Key',
+                      })
+                    }
+                  />
+                  <label className="form-check-label" htmlFor={`${idPrefix}-apikey-header`}>
+                    HTTP Header
+                    <small className="d-block text-muted">
+                      Sent as a normal header on every request; works no matter which protocol your
+                      agent uses.
+                    </small>
+                  </label>
+                </div>
+                <div className="form-check">
+                  <input
+                    className="form-check-input"
+                    type="radio"
+                    name={`${namePrefix}_apikey_location`}
+                    id={`${idPrefix}-apikey-protocol`}
+                    checked
+                    readOnly
+                  />
+                  <label className="form-check-label" htmlFor={`${idPrefix}-apikey-protocol`}>
+                    Protocol-Specific
+                    <small className="d-block text-muted">
+                      Sent inside the message itself, using each protocol&apos;s own slot for extra
+                      data: the Model Context Protocol (MCP) calls this <code>_meta</code>; the
+                      Agent2Agent protocol (A2A/UCP) calls it an extension point.
+                    </small>
+                  </label>
+                </div>
               </div>
-              <div className="form-check">
-                <input
-                  className="form-check-input"
-                  type="radio"
-                  name={`${namePrefix}_apikey_location`}
-                  id={`${idPrefix}-apikey-protocol`}
-                  checked={isProtocolSource}
-                  onChange={() =>
-                    updateFields({
-                      extraction_source: protocol === 'mcp' ? 'mcp_meta' : 'a2a_extension',
-                      extraction_field: 'apiKey',
-                    })
-                  }
-                />
-                <label className="form-check-label" htmlFor={`${idPrefix}-apikey-protocol`}>
-                  Protocol-Specific
-                  <small className="d-block text-muted">
-                    Sent inside the message itself, using each protocol&apos;s own slot for extra
-                    data: the Model Context Protocol (MCP) calls this <code>_meta</code>; the
-                    Agent2Agent protocol (A2A/UCP) calls it an extension point.
-                  </small>
-                </label>
-              </div>
+              <small className="form-text text-muted">
+                Pick HTTP Header unless your caller&apos;s integration specifically requires the
+                protocol-native option.
+              </small>
             </div>
-            <small className="form-text text-muted">
-              Pick HTTP Header unless your caller&apos;s integration specifically requires the
-              protocol-native option.
-            </small>
-          </div>
+          )}
 
           <div className="mb-4">
             <label htmlFor={`${idPrefix}-api-key-field`} className="form-label fw-bold">
@@ -490,51 +487,50 @@ const CallerAuthMethodFields: React.FC<CallerAuthMethodFieldsProps> = ({
             Callers authenticate with a signed session token tied to their decentralized identity
             (DID).
           </p>
-          <div className="mb-4">
-            <label className="form-label fw-bold">Session Token Location</label>
-            <div className="d-flex gap-3">
-              <div className="form-check">
-                <input
-                  className="form-check-input"
-                  type="radio"
-                  name={`${namePrefix}_didauth_location`}
-                  id={`${idPrefix}-didauth-header`}
-                  checked={!isProtocolSource}
-                  onChange={() =>
-                    updateFields({
-                      extraction_source: 'http_header',
-                      extraction_field: 'X-Session-Token',
-                    })
-                  }
-                />
-                <label className="form-check-label" htmlFor={`${idPrefix}-didauth-header`}>
-                  HTTP Header
-                  <small className="d-block text-muted">
-                    Transport-level (works with all protocols)
-                  </small>
-                </label>
-              </div>
-              <div className="form-check">
-                <input
-                  className="form-check-input"
-                  type="radio"
-                  name={`${namePrefix}_didauth_location`}
-                  id={`${idPrefix}-didauth-protocol`}
-                  checked={isProtocolSource}
-                  onChange={() =>
-                    updateFields({
-                      extraction_source: protocol === 'mcp' ? 'mcp_meta' : 'a2a_extension',
-                      extraction_field: 'sessionId',
-                    })
-                  }
-                />
-                <label className="form-check-label" htmlFor={`${idPrefix}-didauth-protocol`}>
-                  Protocol-Specific
-                  <small className="d-block text-muted">MCP _meta or A2A/UCP extension point</small>
-                </label>
+          {isProtocolSource && (
+            <div className="mb-4">
+              <label className="form-label fw-bold">Session Token Location</label>
+              <div className="d-flex gap-3">
+                <div className="form-check">
+                  <input
+                    className="form-check-input"
+                    type="radio"
+                    name={`${namePrefix}_didauth_location`}
+                    id={`${idPrefix}-didauth-header`}
+                    checked={false}
+                    onChange={() =>
+                      updateFields({
+                        extraction_source: 'http_header',
+                        extraction_field: 'X-Session-Token',
+                      })
+                    }
+                  />
+                  <label className="form-check-label" htmlFor={`${idPrefix}-didauth-header`}>
+                    HTTP Header
+                    <small className="d-block text-muted">
+                      Transport-level (works with all protocols)
+                    </small>
+                  </label>
+                </div>
+                <div className="form-check">
+                  <input
+                    className="form-check-input"
+                    type="radio"
+                    name={`${namePrefix}_didauth_location`}
+                    id={`${idPrefix}-didauth-protocol`}
+                    checked
+                    readOnly
+                  />
+                  <label className="form-check-label" htmlFor={`${idPrefix}-didauth-protocol`}>
+                    Protocol-Specific
+                    <small className="d-block text-muted">
+                      MCP _meta or A2A/UCP extension point
+                    </small>
+                  </label>
+                </div>
               </div>
             </div>
-          </div>
+          )}
 
           <div className="mb-4">
             <label htmlFor={`${idPrefix}-session-token-field`} className="form-label fw-bold">
