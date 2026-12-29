@@ -10,7 +10,9 @@ Feature: Management route permissions
   through a surface of its own tenant. A personal access token with feature scopes reaches a
   route only when one of its scopes covers it, including a route a signed-in operator reaches
   without any permission: reading the gateway settings needs settings.view. Whatever its scopes,
-  such a token reads its own token info and never reads the operator profile.
+  such a token reads its own token info and never reads the operator profile. A tenant's token
+  edits its own surfaces but never changes which tenant owns them, and an administrator changes
+  that only through the ownership route.
 
   Scenario: An administrator downloads the server logs
     Given a log file "agent-gateway.log"
@@ -282,3 +284,47 @@ Feature: Management route permissions
     And operator "ada" holds a personal access token with scopes "settings.view, users.view, surfaces.view"
     When the personal access token reads the operator profile
     Then the admin API response status is 403
+
+  Scenario: A tenant token cannot patch its surface into another tenant
+    Given an A2A surface targeting managed agent "bravo"
+    And the surface belongs to tenant "tenant-a"
+    And a personal access token of tenant "tenant-a" with scopes "surfaces.view,surfaces.edit"
+    When the personal access token patches the surface with tenant "tenant-b"
+    Then the admin API response status is 400
+    And the admin API error response mentions "/v1/tenant-ownership/surfaces/"
+    And the stored surface belongs to tenant "tenant-a"
+
+  Scenario: A tenant token cannot patch its surface out of its tenant
+    Given an A2A surface targeting managed agent "bravo"
+    And the surface belongs to tenant "tenant-a"
+    And a personal access token of tenant "tenant-a" with scopes "surfaces.view,surfaces.edit"
+    When the personal access token patches the surface with no tenant
+    Then the admin API response status is 400
+    And the admin API error response mentions "/v1/tenant-ownership/surfaces/"
+    And the stored surface belongs to tenant "tenant-a"
+
+  Scenario: An administrator cannot patch an appliance-wide surface into a tenant
+    Given an A2A surface targeting managed agent "bravo"
+    And operator "ada" has the "administrator" role
+    When operator "ada" patches the surface with tenant "tenant-a"
+    Then the admin API response status is 400
+    And the admin API error response mentions "/v1/tenant-ownership/surfaces/"
+    And the stored surface belongs to no tenant
+
+  Scenario: A tenant token patches its surface naming the tenant it already has
+    Given an A2A surface targeting managed agent "bravo"
+    And the surface belongs to tenant "tenant-a"
+    And a personal access token of tenant "tenant-a" with scopes "surfaces.view,surfaces.edit"
+    When the personal access token patches the surface with tenant "tenant-a" and the description "Edited"
+    Then the admin API response status is 200
+    And the stored surface belongs to tenant "tenant-a"
+    And the stored surface has the description "Edited"
+
+  Scenario: A tenant token's full save keeps the stored tenant
+    Given an A2A surface targeting managed agent "bravo"
+    And the surface belongs to tenant "tenant-a"
+    And a personal access token of tenant "tenant-a" with scopes "surfaces.view,surfaces.edit"
+    When the personal access token saves the surface with tenant "tenant-b" and the description "Edited"
+    Then the admin API response status is 200
+    And the stored surface belongs to tenant "tenant-a"
+    And the stored surface has the description "Edited"

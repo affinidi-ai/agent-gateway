@@ -5128,7 +5128,8 @@ fn require_merge_patch_content_type(headers: &axum::http::HeaderMap) -> Result<(
 /// PUT validation+save pipeline so PATCH and PUT produce identical
 /// persisted state for equivalent terminal values. Returns 415 on a
 /// wrong content type, 404 when the surface is unknown, 400 on a
-/// malformed patch or on validation failure of the merged result.
+/// malformed patch, on a `tenant_id` other than the stored one, or on
+/// validation failure of the merged result.
 pub async fn patch_surface(
     Path(surface_id): Path<String>,
     State(state): State<IdentityApiState>,
@@ -5161,6 +5162,8 @@ pub async fn patch_surface(
     )
     .await?;
 
+    refuse_tenant_change(&patch, &existing)?;
+
     let mut merged = merged_onto_stored(&existing, &patch)?;
 
     if let Some(obj) = merged.as_object_mut() {
@@ -5173,6 +5176,7 @@ pub async fn patch_surface(
     let mut surface: AgentSurface = serde_json::from_value(merged)
         .map_err(|e| SurfaceApiError::BadRequest(format!("Merged surface failed to deserialise: {}", e)))?;
     surface.surface_id = surface_id.clone();
+    surface.tenant_id = existing.tenant_id.clone();
     carry_transit_point_ids(&mut surface, &existing, &patch);
     if patch_sets_a2a_settings(&patch) {
         refuse_a2a_settings_sent_on_other_protocols(&surface)?;
@@ -5194,6 +5198,28 @@ pub async fn patch_surface(
         save_warnings(&state, &saved, &others).await,
         SurfaceSaveResponse::new(SurfaceResponse::with_api_key_references(&state, saved).await, warnings),
     ))
+}
+
+/// Refuse a merge `PATCH` whose own `tenant_id` differs from the stored one.
+/// Only the ownership route moves a surface to another tenant.
+fn refuse_tenant_change(
+    patch: &serde_json::Value,
+    existing: &AgentSurface,
+) -> Result<(), SurfaceApiError> {
+    let Some(sent) = patch.get("tenant_id") else {
+        return Ok(());
+    };
+    let unchanged = match existing.tenant_id.as_deref() {
+        Some(stored) => sent.as_str() == Some(stored),
+        None => sent.is_null(),
+    };
+    if unchanged {
+        return Ok(());
+    }
+    Err(SurfaceApiError::BadRequest(format!(
+        "tenant_id cannot be changed with PATCH; use PUT /v1/tenant-ownership/surfaces/{}",
+        existing.surface_id
+    )))
 }
 
 /// The merge `PATCH` `patch` applied to the stored surface `existing`, as
@@ -13242,6 +13268,46 @@ mod tenancy_tests {
     fn an_appliance_wide_caller_writes_any_surface() {
         assert!(surface_writable(None, "operator-surface", None, None));
         assert!(surface_writable(Some("tenant-a"), "boris-s1", None, None));
+    }
+
+    fn surface_of(tenant_id: Option<&str>) -> AgentSurface {
+        serde_json::from_value(serde_json::json!({
+            "surface_id": "s1", "name": "s1", "tenant_id": tenant_id,
+            "access_point": {"listen_address": "http://localhost:8080", "route": "/agent", "protocol": "a2a"},
+            "target": {"endpoint": "http://localhost:8081"}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_patch_that_keeps_the_stored_tenant_is_accepted() {
+        for (stored, patch) in [
+            (Some("tenant-a"), serde_json::json!({"description": "edited"})),
+            (Some("tenant-a"), serde_json::json!({"tenant_id": "tenant-a"})),
+            (None, serde_json::json!({"description": "edited"})),
+            (None, serde_json::json!({"tenant_id": null})),
+        ] {
+            assert!(refuse_tenant_change(&patch, &surface_of(stored)).is_ok(), "{stored:?} patched with {patch}");
+        }
+    }
+
+    #[test]
+    fn a_patch_that_changes_the_stored_tenant_is_refused() {
+        for (stored, sent) in [
+            (Some("tenant-a"), serde_json::json!("tenant-b")),
+            (Some("tenant-a"), serde_json::json!(null)),
+            (Some("tenant-a"), serde_json::json!("")),
+            (None, serde_json::json!("tenant-a")),
+            (None, serde_json::json!(7)),
+        ] {
+            let patch = serde_json::json!({ "tenant_id": sent });
+            match refuse_tenant_change(&patch, &surface_of(stored)) {
+                Err(SurfaceApiError::BadRequest(message)) => {
+                    assert!(message.contains("/v1/tenant-ownership/surfaces/s1"), "{message}")
+                }
+                other => panic!("{stored:?} patched with {patch}: {other:?}"),
+            }
+        }
     }
 }
 
