@@ -541,8 +541,9 @@ async fn check_bindings_and_jcs_proofs(
 const MAX_EXPANDED_KEY_BYTES: usize = 1024;
 
 /// The most `@context` URLs one document may name, its credentials and proofs included. JSON-LD
-/// processes a context again wherever it is named; a presentation of 16 credentials names about 50.
-const MAX_NAMED_CONTEXTS: usize = 64;
+/// processes a context again wherever it is named. A credential names two, and its proof may name
+/// both again, so a presentation of 16 credentials names up to about 70.
+const MAX_NAMED_CONTEXTS: usize = 128;
 
 /// What makes a document one the gateway does not expand as JSON-LD.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -561,14 +562,23 @@ fn ensure_expandable(
     document: &Value,
     what: &str,
 ) -> Result<()> {
-    match unexpandable(document) {
+    ensure_expandable_within(document, what, MAX_NAMED_CONTEXTS)
+}
+
+/// [`ensure_expandable`] for a document that may name at most `max_contexts` contexts.
+fn ensure_expandable_within(
+    document: &Value,
+    what: &str,
+    max_contexts: usize,
+) -> Result<()> {
+    match unexpandable(document, max_contexts) {
         None => Ok(()),
         Some(Unexpandable::InlineContext) => anyhow::bail!("{what} defines a JSON-LD context of its own"),
         Some(Unexpandable::UnknownContext) => {
             anyhow::bail!("{what} names a JSON-LD context the gateway does not carry")
         }
         Some(Unexpandable::TooManyContexts) => {
-            anyhow::bail!("{what} names more than {MAX_NAMED_CONTEXTS} JSON-LD contexts")
+            anyhow::bail!("{what} names more than {max_contexts} JSON-LD contexts")
         }
         Some(Unexpandable::LongKey) => {
             anyhow::bail!("{what} has a key longer than the {MAX_EXPANDED_KEY_BYTES} bytes the gateway expands")
@@ -579,23 +589,26 @@ fn ensure_expandable(
 /// Whether every `@context` JSON-LD processes in `json` is a URL or a list of URLs.
 #[cfg(test)]
 fn names_its_contexts_only(json: &Value) -> bool {
-    unexpandable(json) != Some(Unexpandable::InlineContext)
+    unexpandable(json, MAX_NAMED_CONTEXTS) != Some(Unexpandable::InlineContext)
 }
 
 /// The first thing in `json` that JSON-LD would expand and the gateway does not: an `@context`
 /// that is not a URL or a list of URLs, a URL of a context the gateway does not carry, more than
-/// [`MAX_NAMED_CONTEXTS`] URLs, or a key longer than [`MAX_EXPANDED_KEY_BYTES`]. A value
+/// `max_contexts` URLs, or a key longer than [`MAX_EXPANDED_KEY_BYTES`]. A value
 /// under a term that the contexts `json` names declare a JSON literal (`"@type": "@json"`) is data
 /// JSON-LD does not expand, so nothing inside it counts. Below a context the gateway does not carry,
 /// whose terms are unknown, no value counts as data.
-fn unexpandable(json: &Value) -> Option<Unexpandable> {
-    unexpandable_under(json, Some(&super::context::JsonLiteralTerms::new()), &mut 0)
+fn unexpandable(
+    json: &Value,
+    max_contexts: usize,
+) -> Option<Unexpandable> {
+    unexpandable_under(json, Some(&super::context::JsonLiteralTerms::new()), &mut { max_contexts })
 }
 
 fn unexpandable_under(
     json: &Value,
     literal_terms: Option<&super::context::JsonLiteralTerms>,
-    named: &mut usize,
+    contexts_left: &mut usize,
 ) -> Option<Unexpandable> {
     use super::context::TermValue;
     match json {
@@ -614,10 +627,10 @@ fn unexpandable_under(
                     },
                     _ => return Some(Unexpandable::InlineContext),
                 };
-                *named += urls.len();
-                if *named > MAX_NAMED_CONTEXTS {
+                let Some(left) = contexts_left.checked_sub(urls.len()) else {
                     return Some(Unexpandable::TooManyContexts);
-                }
+                };
+                *contexts_left = left;
                 if !urls
                     .iter()
                     .all(|url| super::context::carries_context(url))
@@ -644,22 +657,22 @@ fn unexpandable_under(
                         return Some(Unexpandable::LongKey);
                     }
                     let Some(active) = active.as_deref() else {
-                        return unexpandable_under(value, None, named);
+                        return unexpandable_under(value, None, contexts_left);
                     };
                     match active.get(key) {
                         Some(TermValue::JsonLiteral) => None,
                         Some(TermValue::Scoped(scoped)) => {
                             let mut inner = active.clone();
                             inner.extend(scoped.clone());
-                            unexpandable_under(value, Some(&inner), named)
+                            unexpandable_under(value, Some(&inner), contexts_left)
                         }
-                        None => unexpandable_under(value, Some(active), named),
+                        None => unexpandable_under(value, Some(active), contexts_left),
                     }
                 })
         }
         Value::Array(values) => values
             .iter()
-            .find_map(|value| unexpandable_under(value, literal_terms, named)),
+            .find_map(|value| unexpandable_under(value, literal_terms, contexts_left)),
         _ => None,
     }
 }
@@ -990,16 +1003,23 @@ const PASSED_ON_HEADROOM: CanonicalisationBudget = CanonicalisationBudget {
     statement_bytes: 32 * 1024,
 };
 
+/// What an identity binding's credentials leave of [`MAX_NAMED_CONTEXTS`] for the credential the
+/// gateway adds and for its proofs, which may name the credential's two contexts again, and for the
+/// proofs of the presentation it signs.
+const PASSED_ON_HEADROOM_CONTEXTS: usize = 8;
+
 /// Refuses identity binding `credentials` the gateway could not pass on in a presentation of its own
-/// that a verifier accepts: one where a credential defines a JSON-LD context of its own, or whose
+/// that a verifier accepts: one where a credential defines a JSON-LD context of its own, that names
+/// more than [`MAX_NAMED_CONTEXTS`] less [`PASSED_ON_HEADROOM_CONTEXTS`], or whose
 /// graphs take more than [`CANONICALISATION_BUDGET`] less [`PASSED_ON_HEADROOM`] to
 /// canonicalise. The gateway signs that presentation with `eddsa-rdfc-2022`, so it canonicalises
 /// every credential it passes on, whatever suite signed it.
 pub(crate) async fn check_credentials_to_pass_on_are_bounded(credentials: &[Value]) -> Result<()> {
     let mut budget = CANONICALISATION_BUDGET - PASSED_ON_HEADROOM;
     let refs: Vec<&Value> = credentials.iter().collect();
-    documents_for_ssi(&presentation_passing_on(credentials), &refs, &expansion_environment().await?, &mut budget)
-        .await?;
+    let presentation = presentation_passing_on(credentials);
+    ensure_expandable_within(&presentation, "VP", MAX_NAMED_CONTEXTS - PASSED_ON_HEADROOM_CONTEXTS)?;
+    documents_for_ssi(&presentation, &refs, &expansion_environment().await?, &mut budget).await?;
     Ok(())
 }
 
@@ -3278,7 +3298,7 @@ mod tests {
             panic!("a document naming too many contexts is refused");
         };
 
-        assert!(refusal.contains("VP names more than 64 JSON-LD contexts"), "{refusal}");
+        assert!(refusal.contains("VP names more than 128 JSON-LD contexts"), "{refusal}");
     }
 
     #[tokio::test]
@@ -3434,7 +3454,7 @@ mod tests {
             "credentialSubject": { "identityFields": fields },
         });
 
-        assert_eq!(unexpandable(&credential), None);
+        assert_eq!(unexpandable(&credential, MAX_NAMED_CONTEXTS), None);
     }
 
     #[tokio::test]
@@ -3882,6 +3902,85 @@ mod tests {
             "proofValue": format!("z{}", uuid::Uuid::new_v4().simple()),
         });
         credential
+    }
+
+    /// `count` credentials whose proofs name their credential's two contexts again, as a trust agent
+    /// signs them in `mldsa87-jcs-2024`.
+    async fn credentials_with_contexts_in_their_proofs(count: usize) -> Vec<Value> {
+        let mut credentials = Vec::with_capacity(count);
+        for i in 0..count {
+            let mut credential =
+                with_unchecked_proof(delegation_credential(&format!("cp-{i}"), &["repo", "read"]).await);
+            credential["proof"]["cryptosuite"] = json!("mldsa87-jcs-2024");
+            credential["proof"]["@context"] = credential["@context"].clone();
+            assert_eq!(
+                credential["proof"]["@context"]
+                    .as_array()
+                    .map(Vec::len),
+                Some(2)
+            );
+            credentials.push(credential);
+        }
+        credentials
+    }
+
+    /// Why a verifier refuses, before checking signatures, a presentation the gateway signs over
+    /// `credentials`, or `None` when it does not.
+    async fn verifier_refusal(credentials: &[Value]) -> Option<String> {
+        let mut budget = CANONICALISATION_BUDGET;
+        documents_for_ssi(
+            &presentation_passing_on(credentials),
+            &credentials
+                .iter()
+                .collect::<Vec<_>>(),
+            &expansion_environment()
+                .await
+                .unwrap(),
+            &mut budget,
+        )
+        .await
+        .err()
+        .map(|error| format!("{error:#}"))
+    }
+
+    #[tokio::test]
+    async fn a_full_presentation_of_credentials_with_contexts_in_their_proofs_is_within_the_bound() {
+        let credentials = credentials_with_contexts_in_their_proofs(MAX_PRESENTATION_CREDENTIALS).await;
+
+        assert_eq!(verifier_refusal(&credentials).await, None);
+    }
+
+    #[tokio::test]
+    async fn as_many_credentials_as_the_gateway_passes_on_may_name_contexts_in_their_proofs() {
+        let credentials = credentials_with_contexts_in_their_proofs(MAX_PRESENTATION_CREDENTIALS - 1).await;
+
+        check_credentials_to_pass_on_are_bounded(&credentials)
+            .await
+            .expect("a full binding is passed on");
+    }
+
+    #[tokio::test]
+    async fn credentials_passed_on_leave_room_for_the_contexts_of_the_credential_the_gateway_adds() {
+        let credentials = credentials_with_contexts_in_their_proofs(2).await;
+        let naming = |contexts: usize| {
+            let mut credential = credentials[1].clone();
+            credential["proof"]["@context"] = json!(vec!["https://www.w3.org/ns/credentials/v2"; contexts]);
+            credential
+        };
+        let mut most = 0;
+        for contexts in 1..=MAX_NAMED_CONTEXTS {
+            if check_credentials_to_pass_on_are_bounded(&[naming(contexts)])
+                .await
+                .is_ok()
+            {
+                most = contexts;
+            }
+        }
+        assert!(most > 0, "some credential is passed on");
+
+        let signed = [credentials[0].clone(), naming(most)];
+
+        assert_eq!(verifier_refusal(&signed).await, None, "{most} contexts passed on");
     }
 
     #[tokio::test]

@@ -1826,7 +1826,7 @@ proofs, which for a presentation holds its credentials, once for each proof `ssi
 proof's configuration on its own. Every graph of the presentation and its credentials is counted
 before any DID is resolved or signature checked. A document `ssi` canonicalises must name each
 JSON-LD context it uses by its URL; one that defines a context of its own, at any depth, is refused
-before it is expanded, and so is one that names a context the gateway does not carry or more than 64
+before it is expanded, and so is one that names a context the gateway does not carry or more than 128
 contexts in all. The gateway carries its own credential contexts and the W3C credentials, security,
 data integrity, multikey, Ed25519 2020, JWS 2020 and DID contexts, and never fetches one. A value
 under a term the gateway's own contexts declare a JSON literal
@@ -1866,9 +1866,9 @@ The gateway signs the presentation that passes on an identity binding's credenti
 `eddsa-rdfc-2022`, so it canonicalises every credential it passes on, including ones signed in a
 JCS format that it did not canonicalise to verify them. After verifying an identity binding
 presentation, the gateway applies these checks to a presentation holding its credentials, with 200
-steps and 32 KiB of statements left for its own credential, and gives no binding when a credential
+steps, 32 KiB of statements and 8 contexts left for its own credential, and gives no binding when a credential
 defines a JSON-LD context of its own, names one the gateway does not carry, or the presentation would
-take more. That holds for a credential signed in a JCS format too, although verifying it needs no
+take or name more. That holds for a credential signed in a JCS format too, although verifying it needs no
 context.
 
 The receiver check has no exception for an issuer. A presentation from the peer's own issuer and

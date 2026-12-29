@@ -34,7 +34,7 @@ changes:
         applied. It now carries only its own credential contexts and the W3C
         credentials, security, data integrity and DID contexts, and refuses
         a presentation or credential that names another context or more
-        than 64 contexts in all, before expanding it. An identity binding
+        than 128 contexts in all, before expanding it. An identity binding
         whose credential names a context the gateway does not carry, even
         one signed in a JCS format, gives no binding, since the gateway could
         not pass it on.
