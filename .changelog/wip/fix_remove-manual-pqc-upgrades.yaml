@@ -13,5 +13,16 @@ changes:
         `didcomm_key_agreement`. Post-quantum key agreement will come from a gateway-wide
         feature flag instead of a per-connection action. Connection points already moved keep
         their ML-KEM keys and keep working.
+    - timestamp: '2026-12-29T15:00:00Z'
+      title: Remove the manual rotation of trust agent control keys to ML-DSA-87
+      description: >-
+        The Verifiable Trust Agent tab no longer shows Rotate key to be PQC safe on the control
+        key card or on a connection's row, `GET /v1/vta/status` and `GET /v1/vta/connections` no
+        longer report `pqc_rotation_available`, and `POST /v1/vta/control-key/rotate` and
+        `POST /v1/vta/connections/{id}/control-key/rotate` no longer take an `algorithm`: a body
+        naming one is refused with `400`, and an empty body or `{}` rotates as before. A
+        connection on a `did:key` can no longer be moved to a `did:webvh` by a rotation.
+        Post-quantum control keys will come from a gateway-wide feature flag instead of a
+        per-key action.
   security: []
   breaking: []

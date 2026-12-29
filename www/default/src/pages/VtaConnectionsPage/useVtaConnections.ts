@@ -1,13 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { apiClient } from '../../api';
 import { explainFailure } from './vtaConnectionHelpers';
-import type {
-  ControlKeyAlgorithm,
-  NewVtaConnection,
-  PairingPayload,
-  VtaConnection,
-  VtaDeploymentStatus,
-} from './types';
+import type { NewVtaConnection, PairingPayload, VtaConnection, VtaDeploymentStatus } from './types';
 
 const BASE = '/api/v1/vta/connections';
 
@@ -38,10 +32,7 @@ export interface VtaConnectionsState {
   provisionKey: (connection: VtaConnection) => Promise<VtaConnection>;
   revoke: (connection: VtaConnection, acknowledgeStrandedAgents?: boolean) => Promise<void>;
   /** Resolves `finished` for a `200` and `under_way` for a `202`; throws with the gateway's message otherwise. */
-  rotateControlKey: (
-    connection: VtaConnection,
-    algorithm?: ControlKeyAlgorithm
-  ) => Promise<'finished' | 'under_way'>;
+  rotateControlKey: (connection: VtaConnection) => Promise<'finished' | 'under_way'>;
   cancelControlKeyRotation: (connection: VtaConnection) => Promise<void>;
 }
 
@@ -199,16 +190,10 @@ export function useVtaConnections(): VtaConnectionsState {
   );
 
   const rotateControlKey = useCallback(
-    async (connection: VtaConnection, algorithm?: ControlKeyAlgorithm) => {
+    async (connection: VtaConnection) => {
       const response = await apiClient.fetch(
         `${BASE}/${encodeURIComponent(connection.id)}/control-key/rotate`,
-        algorithm
-          ? {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ algorithm }),
-            }
-          : { method: 'POST' }
+        { method: 'POST' }
       );
       if (response.status !== 200 && response.status !== 202) {
         throw new Error(await readError(response, connection.endpoint));

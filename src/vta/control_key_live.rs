@@ -66,9 +66,6 @@ pub struct ControlKeyStatus {
     pub next_rotation_at: Option<DateTime<Utc>>,
     /// Days between automatic rotations; `0` is off.
     pub rotation_days: u32,
-    /// Whether a rotation to ML-DSA-87 can be attempted now. Derived when the
-    /// status is read; never stored.
-    pub pqc_rotation_available: bool,
     /// Whether the published `did:webvh` log has used 75% of what a resolver
     /// fetches. Derived when the status is read; never stored.
     pub did_log_nearly_full: bool,
@@ -90,7 +87,6 @@ fn status_for(
             config.control_key_rotation_days,
         ),
         rotation_days: config.control_key_rotation_days,
-        pqc_rotation_available: false,
         did_log_nearly_full: false,
     }
 }
@@ -121,39 +117,10 @@ pub async fn status() -> Option<ControlKeyStatus> {
         }
         Some(super::RotatableKey::DidKey(_)) | None => None,
     };
-    status.pqc_rotation_available = pqc_rotation_available(
-        key,
-        log.as_deref(),
-        crate::server::mode::is_standby(),
-        seconds_until_allowed(status.rotated_at, Utc::now()).is_some(),
-    );
     status.did_log_nearly_full = log
         .as_deref()
         .is_some_and(|raw| crate::storage::did_artifacts::log_nearly_full(raw.len()));
     Some(status)
-}
-
-/// Whether the `[vta]` block's key can be rotated to ML-DSA-87 now: a file key
-/// behind the `did:webvh` the gateway publishes, on the active node, with no
-/// rotation running, the last one at least [`MIN_MANUAL_INTERVAL`] ago, and
-/// room in its `log` for another key, so not when the log cannot be read. A
-/// `did:key`, an `env://` or ephemeral key and an operator-hosted `auth_did`
-/// have no such rotation.
-fn pqc_rotation_available(
-    key: Option<&super::RotatableKey>,
-    log: Option<&str>,
-    standby: bool,
-    too_soon: bool,
-) -> bool {
-    match key {
-        Some(super::RotatableKey::PublishedWebvh { path, .. }) => {
-            !standby
-                && !too_soon
-                && !control_rotation::is_rotating(path)
-                && log.is_some_and(super::auth_did::room_for_ml_dsa_87_rotation)
-        }
-        Some(super::RotatableKey::DidKey(_)) | None => false,
-    }
 }
 
 fn set_status(status: Option<ControlKeyStatus>) {
@@ -670,40 +637,6 @@ mod tests {
             None,
             "an ML-DSA-87 key chosen in the dashboard is not turned back into Ed25519"
         );
-    }
-
-    #[test]
-    fn only_a_published_did_webvh_key_on_the_active_node_offers_a_rotation_to_ml_dsa_87() {
-        let published = crate::vta::RotatableKey::PublishedWebvh {
-            path: PathBuf::from("/keys/pqc-offer-test"),
-            did: "did:webvh:Qm:gw.example:vta-auth".to_string(),
-            auth_dir: PathBuf::from("/keys/vta_auth"),
-        };
-        let log = Some("{}\n");
-        assert!(pqc_rotation_available(Some(&published), log, false, false));
-        assert!(!pqc_rotation_available(Some(&published), log, true, false), "a standby never rotates");
-        assert!(
-            !pqc_rotation_available(Some(&published), log, false, true),
-            "not while a rotation asked for now would be refused as too soon"
-        );
-        assert!(
-            !pqc_rotation_available(Some(&published), None, false, false),
-            "not while the log cannot be read, since the rotation would be refused"
-        );
-        let did_key = crate::vta::RotatableKey::DidKey(PathBuf::from("/keys/control"));
-        assert!(!pqc_rotation_available(Some(&did_key), None, false, false));
-        assert!(!pqc_rotation_available(None, None, false, false), "env, ephemeral and operator-hosted keys");
-    }
-
-    #[test]
-    fn a_published_key_whose_log_has_no_room_offers_no_rotation() {
-        let line = format!("{{\"x\":\"{}\"}}\n", "a".repeat(10_000));
-        let published = crate::vta::RotatableKey::PublishedWebvh {
-            path: PathBuf::from("/keys/pqc-offer-full-test"),
-            did: "did:webvh:Qm:gw.example:vta-auth".to_string(),
-            auth_dir: PathBuf::from("/keys/vta_auth"),
-        };
-        assert!(!pqc_rotation_available(Some(&published), Some(&line.repeat(19)), false, false));
     }
 
     #[test]

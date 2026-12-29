@@ -815,16 +815,7 @@ async fn present_one(
 ) -> VtaConnection {
     let log = published_log(state, &connection).await;
     let algorithm = control_key_algorithm(&connection, log.as_ref());
-    present(connection, state.key_rotator.is_some() && has_room(log.as_ref()), algorithm)
-}
-
-/// Whether a rotation has room in the published `log`: always without one, never
-/// when it cannot be read, since the rotation would then be refused.
-fn has_room(log: Option<&Option<String>>) -> bool {
-    log.is_none_or(|raw| {
-        raw.as_deref()
-            .is_some_and(crate::vta::auth_did::room_for_ml_dsa_87_rotation)
-    })
+    present(connection, algorithm)
 }
 
 /// The log of the `did:webvh` the gateway publishes for `connection`: `None`
@@ -890,13 +881,8 @@ fn control_key_algorithm(
 /// A stored connection as the API shows it.
 fn present(
     mut connection: VtaConnection,
-    can_publish: bool,
     algorithm: Option<crate::config::vta::ControlKeyAlgorithm>,
 ) -> VtaConnection {
-    connection
-        .control_key_state
-        .pqc_rotation_available =
-        Some(crate::vta::connection_key_rotation::pqc_rotation_available(&connection, can_publish));
     connection
         .control_key_state
         .control_key_algorithm = algorithm;
@@ -915,34 +901,26 @@ fn present(
     connection
 }
 
-/// Body of a control-key rotation request. Every field is optional, and so is
-/// the body.
+/// Body of a control-key rotation request: empty, or an object with no fields.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct RotateControlKeyRequest {
-    /// The algorithm of the new key: `ed25519` or `mldsa87`. Absent keeps the
-    /// configured one.
-    #[serde(default)]
-    pub algorithm: Option<crate::config::vta::ControlKeyAlgorithm>,
-}
+pub struct RotateControlKeyRequest {}
 
-/// The algorithm a rotation request names: none for an empty body, `400` for
-/// one that does not parse.
-fn requested_algorithm(
-    body: &[u8]
-) -> Result<Option<crate::config::vta::ControlKeyAlgorithm>, axum::response::Response> {
+/// Accepts an empty rotation request body or `{}`, and answers `400` for any
+/// other, an `algorithm` included.
+fn check_rotation_body(body: &[u8]) -> Result<(), axum::response::Response> {
     if body
         .iter()
         .all(u8::is_ascii_whitespace)
     {
-        return Ok(None);
+        return Ok(());
     }
     serde_json::from_slice::<RotateControlKeyRequest>(body)
-        .map(|request| request.algorithm)
+        .map(|_| ())
         .map_err(|_| {
             (
                 StatusCode::BAD_REQUEST,
-                ErrorBody::json("the body may only name an algorithm: {\"algorithm\": \"ed25519\" | \"mldsa87\"}"),
+                ErrorBody::json("a control key rotation takes no fields; send an empty body or {}"),
             )
                 .into_response()
         })
@@ -2126,12 +2104,11 @@ pub async fn rotate_control_key(
         )
             .into_response();
     }
-    let algorithm = match requested_algorithm(&body) {
-        Ok(algorithm) => algorithm,
-        Err(refused) => return refused,
-    };
+    if let Err(refused) = check_rotation_body(&body) {
+        return refused;
+    }
     let result =
-        crate::vta::control_key_live::rotate_now(crate::vta::control_key_live::Trigger::Api, Some(&user_id), algorithm)
+        crate::vta::control_key_live::rotate_now(crate::vta::control_key_live::Trigger::Api, Some(&user_id), None)
             .await;
     match &result {
         Ok(report) => security_records::control_key_rotated(
@@ -2246,10 +2223,9 @@ pub async fn rotate_connection_control_key(
         Ok(connection) => connection,
         Err(e) => return e,
     };
-    let algorithm = match requested_algorithm(&body) {
-        Ok(algorithm) => algorithm,
-        Err(refused) => return refused,
-    };
+    if let Err(refused) = check_rotation_body(&body) {
+        return refused;
+    }
     if crate::server::mode::is_standby() {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -2261,14 +2237,14 @@ pub async fn rotate_connection_control_key(
         return (
             StatusCode::CONFLICT,
             ErrorBody::json(
-                "this gateway has no domain to publish a did:webvh under, and an ML-DSA-87 control key needs one; \
-                 the connection keeps its Ed25519 key",
+                "this gateway has no domain to publish a did:webvh under, so it cannot rotate a connection's \
+                 control key; the connection keeps its key",
             ),
         )
             .into_response();
     };
     let algorithms = match rotator
-        .start(&id, Some(&user_id), algorithm)
+        .start(&id, Some(&user_id), None)
         .await
     {
         Ok(algorithms) => algorithms,
@@ -2999,26 +2975,27 @@ mod tests {
             moving_from: None,
         });
 
-        let shown = serde_json::to_string(&present(connection, true, None)).unwrap();
+        let shown = serde_json::to_string(&present(connection, None)).unwrap();
 
         assert!(!shown.contains("vta-control-key"), "{shown}");
         assert!(shown.contains("#key-2"), "{shown}");
     }
 
-    #[test]
-    fn a_rotation_request_names_an_algorithm_or_nothing() {
-        use crate::config::vta::ControlKeyAlgorithm;
-        assert_eq!(requested_algorithm(b"").ok(), Some(None));
-        assert_eq!(requested_algorithm(b"{}").ok(), Some(None));
-        assert_eq!(requested_algorithm(br#"{"algorithm":"mldsa87"}"#).ok(), Some(Some(ControlKeyAlgorithm::MlDsa87)));
-        assert_eq!(requested_algorithm(br#"{"algorithm":"ed25519"}"#).ok(), Some(Some(ControlKeyAlgorithm::Ed25519)));
-        for refused in [&br#"{"algorithm":"mldsa44"}"#[..], br#"{"other":1}"#, b"not json"] {
-            assert_eq!(
-                requested_algorithm(refused)
-                    .err()
-                    .map(|r| r.status()),
-                Some(StatusCode::BAD_REQUEST)
-            );
+    #[tokio::test]
+    async fn a_rotation_request_takes_an_empty_body_and_refuses_an_algorithm() {
+        assert!(check_rotation_body(b"").is_ok());
+        assert!(check_rotation_body(b" \n").is_ok());
+        assert!(check_rotation_body(b"{}").is_ok());
+        for refused in
+            [&br#"{"algorithm":"mldsa87"}"#[..], br#"{"algorithm":"ed25519"}"#, br#"{"other":1}"#, b"not json"]
+        {
+            let response = check_rotation_body(refused).expect_err("refused");
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            let text = String::from_utf8_lossy(&body);
+            assert!(!text.contains("mldsa87"), "{text}");
         }
     }
 
@@ -3026,7 +3003,7 @@ mod tests {
     fn a_connection_holding_a_control_key_is_shown_with_its_algorithm_and_never_stores_it() {
         use crate::config::vta::ControlKeyAlgorithm;
         let mut connection = new_connection();
-        let shown = serde_json::to_value(present(connection.clone(), true, None)).unwrap();
+        let shown = serde_json::to_value(present(connection.clone(), None)).unwrap();
         assert!(
             shown["control_key_state"]
                 .get("control_key_algorithm")
@@ -3034,8 +3011,7 @@ mod tests {
         );
 
         connection.control_key_ref = Some("vta-control-key-c".to_string());
-        let shown =
-            serde_json::to_value(present(connection.clone(), true, Some(ControlKeyAlgorithm::MlDsa87))).unwrap();
+        let shown = serde_json::to_value(present(connection.clone(), Some(ControlKeyAlgorithm::MlDsa87))).unwrap();
         assert_eq!(shown["control_key_state"]["control_key_algorithm"], "mldsa87");
 
         let reread: VtaConnection = serde_json::from_value(shown).unwrap();
@@ -4279,15 +4255,6 @@ mod tests {
             "gw.example.com".to_string(),
         )));
         (state, dir)
-    }
-
-    #[test]
-    fn a_published_log_that_cannot_be_read_has_no_room_for_a_rotation() {
-        assert!(has_room(None), "a did:key connection publishes no log");
-        assert!(has_room(Some(&Some("{}\n".to_string()))));
-        assert!(!has_room(Some(&None)));
-        let full = format!("{{\"x\":\"{}\"}}\n", "a".repeat(10_000)).repeat(19);
-        assert!(!has_room(Some(&Some(full))));
     }
 
     /// The identifier the operator is asked to grant is the published

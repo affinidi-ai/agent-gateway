@@ -129,27 +129,6 @@ pub fn view_of(connection: &VtaConnection) -> RotationView {
     }
 }
 
-/// Whether a rotation of `connection` to ML-DSA-87 can be attempted now, on a
-/// gateway that can publish a `did:webvh` for it (`can_publish`): a connection
-/// the operator added, enabled, connected, holding its key, with no rotation
-/// under way. Derived for the API; never stored.
-pub fn pqc_rotation_available(
-    connection: &VtaConnection,
-    can_publish: bool,
-) -> bool {
-    can_publish
-        && !connection.is_bootstrap()
-        && connection.enabled
-        && connection.pairing.state == crate::vta::pairing::PairingState::Connected
-        && connection
-            .control_key_ref
-            .is_some()
-        && connection
-            .control_key_state
-            .rotation
-            .is_none()
-}
-
 /// Why a rotation could not start.
 #[derive(Debug)]
 pub enum StartError {
@@ -2160,32 +2139,6 @@ mod tests {
                     .is_none()
             );
         }
-    }
-
-    #[tokio::test]
-    async fn a_rotation_to_ml_dsa_87_is_available_only_when_it_can_be_attempted_now() {
-        let f = fixture(&["key-1", "key-2"]).await;
-        let connection = f.record().await;
-        assert!(pqc_rotation_available(&connection, true));
-        assert!(!pqc_rotation_available(&connection, false), "no domain to publish a did:webvh under");
-
-        let mut disabled = connection.clone();
-        disabled.enabled = false;
-        assert!(!pqc_rotation_available(&disabled, true));
-
-        let mut keyless = connection.clone();
-        keyless.control_key_ref = None;
-        assert!(!pqc_rotation_available(&keyless, true));
-
-        let mut configured = connection.clone();
-        configured.id = crate::vta::connections::BOOTSTRAP_CONNECTION_ID.to_string();
-        assert!(!pqc_rotation_available(&configured, true), "[vta] reports its own");
-
-        f.rotator
-            .start(ID, None, Some(ControlKeyAlgorithm::MlDsa87))
-            .await
-            .unwrap();
-        assert!(!pqc_rotation_available(&f.record().await, true), "a rotation is under way");
     }
 
     #[tokio::test]

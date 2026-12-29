@@ -62,7 +62,7 @@ Rotation gives the Gateway a new Ed25519 control key and moves its access entry 
 The **Control key** card on Connections → Verifiable Trust Agent shows the current control ID, when it was last rotated and when the next
 rotation is due. `GET /v1/vta/status` reports the same under `control_key`
 (`control_did`, `control_key_algorithm`, `rotated_at`, `next_rotation_at`, `rotation_days`,
-`pqc_rotation_available`); it is absent when the Gateway holds no control key it can rotate.
+`did_log_nearly_full`); it is absent when the Gateway holds no control key it can rotate.
 
 The Gateway keeps running during a rotation. Requests that are in flight finish normally, and
 the next request uses the new key.
@@ -139,8 +139,7 @@ entry is untouched. This is done by hand, from the **Rotate control key** action
 connection's row on Connections → Verifiable Trust Agent (or `POST /v1/vta/connections/{id}/control-key/rotate`).
 There is no schedule for it.
 
-1. The Gateway adds a new key to the published document, beside the old one: ML-DSA-87 when the
-   rotation asks for it (`{"algorithm": "mldsa87"}`), otherwise one like the old key.
+1. The Gateway adds a new key to the published document, beside the old one, like the old key.
 2. It signs in to the trust agent with the new key, through the connection it already has.
 3. It removes the old key and deletes its secret.
 

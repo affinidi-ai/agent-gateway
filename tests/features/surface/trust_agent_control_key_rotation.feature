@@ -4,9 +4,9 @@ Feature: The gateway rotates the control key it uses with its trust agent
   schedule. Behind a did:key, the gateway moves its access entry to a new Ed25519 did:key.
   Behind the did:webvh the gateway publishes, the DID stays and the key inside it is replaced
   by a new key of the configured algorithm, else of the current key's. A key the gateway
-  mints is Ed25519 unless the operator sets ML-DSA-87. Only
-  the control key changes: the signing keys, the issuer and the gateway's connection stay as
-  they were.
+  mints is Ed25519 unless the operator sets ML-DSA-87. A rotation request names no algorithm.
+  Only the control key changes: the signing keys, the issuer and the gateway's connection stay
+  as they were.
 
   Scenario: An operator rotates the control key and the trust agent knows the gateway by the new key
     Given a trust agent that knows the gateway by its control did:key
@@ -66,23 +66,28 @@ Feature: The gateway rotates the control key it uses with its trust agent
     When the operator reads the trust agent status
     Then the status names the control key's algorithm as "ed25519"
 
-  Scenario: The status offers a rotation to ML-DSA-87 behind the published did:webvh
+  Scenario: The trust agent status offers no rotation to post-quantum keys
     Given a trust agent that knows the gateway by its published did:webvh
     When the operator reads the trust agent status
-    Then the status offers a rotation to ML-DSA-87
+    Then the status offers no rotation to post-quantum keys
 
-  Scenario: The status does not offer a rotation to ML-DSA-87 moments after a rotation
+  Scenario Outline: A rotation that names an algorithm is refused behind the published did:webvh
     Given a trust agent that knows the gateway by its published did:webvh
-    When the operator rotates the control key
-    Then the admin API response status is 200
-    And the status does not offer a rotation to ML-DSA-87
+    When the operator rotates the control key to algorithm "<algorithm>"
+    Then the admin API response status is 400
+    And the gateway's did:webvh still declares only its first key
 
-  Scenario: A control did:key does not offer a rotation to ML-DSA-87 and refuses one
+    Examples:
+      | algorithm |
+      | mldsa87   |
+      | ed25519   |
+      | rsa       |
+
+  Scenario: A rotation that names an algorithm is refused behind a did:key
     Given a trust agent that knows the gateway by its control did:key
-    When the operator rotates the control key to ML-DSA-87
-    Then the admin API response status is 409
+    When the operator rotates the control key to algorithm "mldsa87"
+    Then the admin API response status is 400
     And the trust agent was asked to move nothing
-    And the status does not offer a rotation to ML-DSA-87
 
   Scenario: A new key the trust agent refuses inside the did:webvh is rolled back to the old key
     Given a trust agent that knows the gateway by its published did:webvh
@@ -93,22 +98,18 @@ Feature: The gateway rotates the control key it uses with its trust agent
 
   Scenario: A rotation that would overfill the published did:webvh log is refused before anything is written
     Given a trust agent that knows the gateway by its published did:webvh
+    And the gateway is set to mint ML-DSA-87 control keys
     And the gateway's published did:webvh log is nearly full
-    When the operator rotates the control key to ML-DSA-87
+    When the operator rotates the control key
     Then the admin API response status is 409
     And the rotation says the did:webvh log is nearly full
     And the gateway's did:webvh still declares only its first key
     And the trust agent was asked to move nothing
 
-  Scenario: A rotation that names an unknown algorithm is refused
-    Given a trust agent that knows the gateway by its published did:webvh
-    When the operator rotates the control key to algorithm "rsa"
-    Then the admin API response status is 400
-    And the trust agent was asked to move nothing
-
   Scenario: The audit record of a rotation names the algorithm of the old and the new key
     Given a trust agent that knows the gateway by its published did:webvh
+    And the gateway is set to mint ML-DSA-87 control keys
     And the VP Audit Log keeps every audit event
-    When the operator rotates the control key to ML-DSA-87
+    When the operator rotates the control key
     Then the admin API response status is 200
-    And the VP Audit Log records the control key rotated from "ed25519" to "mldsa87"
+    And the VP Audit Log records the control key rotated from "mldsa87" to "mldsa87"

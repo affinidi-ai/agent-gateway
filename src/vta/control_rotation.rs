@@ -226,14 +226,6 @@ impl Rotating {
     }
 }
 
-/// Whether the control key at `path` is being rotated right now.
-pub fn is_rotating(path: &Path) -> bool {
-    rotating()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .contains(path)
-}
-
 impl Drop for Rotating {
     fn drop(&mut self) {
         rotating()

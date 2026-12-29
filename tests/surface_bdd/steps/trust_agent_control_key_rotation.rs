@@ -92,13 +92,6 @@ async fn operator_rotates_the_control_key(world: &mut SurfaceWorld) {
     world.admin_response = Some(response);
 }
 
-#[when("the operator rotates the control key to ML-DSA-87")]
-async fn operator_rotates_the_control_key_to_ml_dsa_87(world: &mut SurfaceWorld) {
-    let body = serde_json::json!({ "algorithm": "mldsa87" });
-    let response = send(world, Method::POST, "/v1/vta/control-key/rotate", Some(&body)).await;
-    world.admin_response = Some(response);
-}
-
 #[when(expr = "the operator rotates the control key to algorithm {string}")]
 async fn operator_rotates_the_control_key_to_algorithm(
     world: &mut SurfaceWorld,
@@ -185,9 +178,17 @@ async fn trust_agent_refused_no_sign_in(world: &mut SurfaceWorld) {
     assert_eq!(agent(world).refused_sign_ins(), 0, "the gateway signed in as a key that no longer holds the entry");
 }
 
-#[then("the status offers a rotation to ML-DSA-87")]
-async fn status_offers_a_rotation_to_ml_dsa_87(world: &mut SurfaceWorld) {
-    assert_eq!(status(world)["control_key"]["pqc_rotation_available"], true, "{}", status(world));
+#[then("the status offers no rotation to post-quantum keys")]
+async fn status_offers_no_post_quantum_rotation(world: &mut SurfaceWorld) {
+    let control_key = &status(world)["control_key"];
+    assert!(control_key.is_object(), "{}", status(world));
+    assert!(
+        control_key
+            .get("pqc_rotation_available")
+            .is_none(),
+        "{}",
+        status(world)
+    );
 }
 
 #[then("the trust agent was asked to move nothing")]
@@ -199,12 +200,6 @@ async fn trust_agent_was_asked_to_move_nothing(world: &mut SurfaceWorld) {
         "{:?}",
         agent(world).swaps()
     );
-}
-
-#[then("the status does not offer a rotation to ML-DSA-87")]
-async fn status_does_not_offer_a_rotation_to_ml_dsa_87(world: &mut SurfaceWorld) {
-    let response = send(world, Method::GET, "/v1/vta/status", None).await;
-    assert_eq!(response.body["control_key"]["pqc_rotation_available"], false, "{}", response.body);
 }
 
 #[then("the status shows the control key was rotated just now")]
