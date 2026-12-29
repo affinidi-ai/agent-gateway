@@ -702,6 +702,26 @@ async fn caller_sends_presentation_with_long_list(
     send_timed_presentation(world, presentation).await;
 }
 
+#[when(
+    expr = "the caller sends a request with a presentation whose first proof names {int} receivers and that carries {int} later proofs"
+)]
+async fn caller_sends_presentation_with_many_receivers(
+    world: &mut SurfaceWorld,
+    receivers: usize,
+    later_proofs: usize,
+) {
+    let receiver = access_point_origin(world).await;
+    let mut presentation = presentation_signer(world)
+        .present_own_credential_addressed_to(&receiver)
+        .await;
+    let mut first = presentation["proof"].clone();
+    first["domain"] = json!(vec!["x"; receivers]);
+    let mut proofs = vec![json!({ "domain": "x" }); later_proofs];
+    proofs.insert(0, first);
+    presentation["proof"] = json!(proofs);
+    send_timed_presentation(world, presentation).await;
+}
+
 async fn send_timed_presentation(
     world: &mut SurfaceWorld,
     presentation: Value,

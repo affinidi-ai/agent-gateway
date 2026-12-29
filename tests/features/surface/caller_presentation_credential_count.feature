@@ -25,3 +25,9 @@ Feature: Caller presentation size and credential count
     When the caller sends a request with a presentation larger than 256 KiB, of a credential it issued itself
     Then the response status is 403
     And managed agent "bravo" was not called
+
+  Scenario: A presentation larger than 256 KiB whose proofs name many receivers is refused at once
+    When the caller sends a request with a presentation whose first proof names 60000 receivers and that carries 15000 later proofs
+    Then the response status is 403
+    And managed agent "bravo" was not called
+    And the gateway answered the presentation within 2 seconds

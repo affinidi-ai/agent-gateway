@@ -284,7 +284,10 @@ fn proof_domains(proof: &Value) -> Result<Vec<String>> {
 /// them, read without verifying anything, so a site can refuse a presentation addressed elsewhere
 /// before the work of verifying it.
 pub fn presentation_domains(presentation: &Value) -> Result<Vec<String>> {
-    receivers_of_proofs(&proofs_of(presentation, "VP")?)
+    check_presentation_size(presentation)?;
+    let proofs = proofs_of(presentation, "VP")?;
+    super::vp_replay::check_proof_count(proofs.len())?;
+    receivers_of_proofs(&proofs)
 }
 
 /// The holder proof's receivers, which every later proof must name too.
@@ -293,8 +296,9 @@ fn receivers_of_proofs(proofs: &[Value]) -> Result<Vec<String>> {
         anyhow::bail!("VP has no proof");
     };
     let domains = proof_domains(holder_proof)?;
+    let receivers = domains.iter().collect();
     for proof in later {
-        check_same_receivers(&domains, &proof_domains(proof)?)?;
+        check_same_receivers(&receivers, &proof_domains(proof)?)?;
     }
     Ok(domains)
 }
@@ -303,13 +307,10 @@ fn receivers_of_proofs(proofs: &[Value]) -> Result<Vec<String>> {
 /// proof's `holder_domains`, in any order: [`crate::identity::VpDomainRefusal::Missing`]
 /// when it names none, `Label` when it names a label, `Wrong` otherwise.
 fn check_same_receivers(
-    holder_domains: &[String],
+    holder_domains: &std::collections::BTreeSet<&String>,
     domains: &[String],
 ) -> Result<()> {
-    let holder_receivers: std::collections::BTreeSet<&String> = holder_domains
-        .iter()
-        .collect();
-    if holder_receivers == domains.iter().collect() {
+    if *holder_domains == domains.iter().collect() {
         return Ok(());
     }
     let refusal = if domains.is_empty() {
@@ -3166,6 +3167,30 @@ mod tests {
             "@context": ["https://w3id.org/security/data-integrity/v2"],
             "credentialSubject": { "@context": identity, "identityFields": inline },
         })));
+    }
+
+    #[test]
+    fn receivers_are_not_read_from_more_proofs_than_a_presentation_may_carry() {
+        let proof = json!({ "domain": "https://gateway.example" });
+        let naming = |proofs: usize| presentation_domains(&json!({ "proof": vec![proof.clone(); proofs] }));
+
+        assert_eq!(naming(4).unwrap(), ["https://gateway.example"]);
+        let refusal = naming(5).expect_err("a fifth proof is not read");
+        assert!(refusal.is::<crate::identity::ssi::vp_replay::TooManyProofs>(), "{refusal:#}");
+    }
+
+    #[test]
+    fn receivers_are_not_read_from_a_presentation_larger_than_the_gateway_verifies() {
+        let domains = vec!["https://gateway.example"; MAX_PRESENTATION_BYTES / 20];
+
+        let refusal = presentation_domains(&json!({ "proof": { "domain": domains } })).expect_err("too large");
+
+        assert!(
+            refusal
+                .to_string()
+                .contains("VP is larger than"),
+            "{refusal:#}"
+        );
     }
 
     /// `document` with its first proof made an EIP-712 one that declares a member type of `depth`
