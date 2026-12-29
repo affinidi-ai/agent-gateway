@@ -1781,6 +1781,10 @@ identity presentation reports `vp` or `vp_unanchored` regardless of the configur
 on a direct request to an inbound `from_api_key` surface, where the key's DID replaces it; see
 [`POLICY.md`](POLICY.md#caller-identity-verification-in-policy-input).
 
+A Transit Point whose identity schema or rules do not compile, whether its own `managed_identity`
+or the surface's identity it inherits, refuses every request with `503` rather than forwarding it
+without the check. The reason is logged, not sent.
+
 ### Who an identity presentation is for
 
 An identity presentation the gateway signs for a known recipient names it in the proof's

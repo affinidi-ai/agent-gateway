@@ -2176,25 +2176,15 @@ pub async fn build_port_router(
 fn get_or_create_outbound_channel_state(
     states: &mut std::collections::HashMap<String, Arc<std::sync::RwLock<crate::state::OutboundSurfaceState>>>,
     config_id: &str,
-    outbound_surface: &crate::config::agent_surface::AgentSurface,
-    identity_rules_engine: Option<Arc<crate::proxy::RulesEngine>>,
-    identity_selector: Option<Arc<crate::identity::IdentitySelector>>,
+    new_state: crate::state::OutboundSurfaceState,
 ) -> Arc<std::sync::RwLock<crate::state::OutboundSurfaceState>> {
     if let Some(existing) = states.get(config_id) {
-        let mut existing_state = existing
+        *existing
             .write()
-            .expect("outbound channel_state lock poisoned");
-        existing_state.surface = Arc::new(outbound_surface.clone());
-        existing_state.identity_rules_engine = identity_rules_engine;
-        existing_state.identity_selector = identity_selector;
-        drop(existing_state);
+            .expect("outbound channel_state lock poisoned") = new_state;
         existing.clone()
     } else {
-        let new_state = Arc::new(std::sync::RwLock::new(crate::state::OutboundSurfaceState {
-            surface: Arc::new(outbound_surface.clone()),
-            identity_rules_engine,
-            identity_selector,
-        }));
+        let new_state = Arc::new(std::sync::RwLock::new(new_state));
         states.insert(config_id.to_string(), new_state.clone());
         new_state
     }
@@ -2402,22 +2392,14 @@ pub async fn build_outbound_port_router(
             .route()
             .trim_end_matches('/');
 
-        // Compile identity engines (lenient — log errors but don't fail startup).
+        // A compile failure does not fail the listener, which other surfaces
+        // share: the Transit Points that rely on these engines refuse instead.
         let outbound_engines = crate::proxy::compile_identity_engines_from_surface(&outbound_surface, vc_issuer.as_ref())
-            .map_err(|e| {
+            .inspect_err(|e| {
                 tracing::error!(channel = %outbound_surface.name, error = %e, "Failed to compile outbound identity engines");
-                e
             })
-            .unwrap_or(crate::proxy::CompiledIdentityEngines {
-                rules_engine: None,
-                selector: None,
-                protected_rules_engine: None,
-                protected_selector: None,
-                external_rules_engine: None,
-                external_selector: None,
-            });
-        let identity_rules_engine = outbound_engines.rules_engine;
-        let identity_selector = outbound_engines.selector;
+            .ok();
+        let new_channel_state = crate::state::OutboundSurfaceState::new(Arc::new(surface.clone()), outbound_engines);
 
         // Create or reuse shared channel state. A channel whose VCs span
         // multiple outbound ports must reference the *same* state across
@@ -2430,19 +2412,9 @@ pub async fn build_outbound_port_router(
             let mut states = outbound_channel_states
                 .write()
                 .expect("outbound_channel_states lock poisoned");
-            get_or_create_outbound_channel_state(
-                &mut states,
-                &config_id,
-                surface,
-                identity_rules_engine,
-                identity_selector,
-            )
+            get_or_create_outbound_channel_state(&mut states, &config_id, new_channel_state)
         } else {
-            Arc::new(std::sync::RwLock::new(crate::state::OutboundSurfaceState {
-                surface: Arc::new(surface.clone()),
-                identity_rules_engine,
-                identity_selector,
-            }))
+            Arc::new(std::sync::RwLock::new(new_channel_state))
         };
 
         metadata_surfaces.push(channel_state.clone());
@@ -3342,12 +3314,16 @@ mod tests {
         }
     }
 
+    fn channel_state_of(surface: &crate::config::agent_surface::AgentSurface) -> crate::state::OutboundSurfaceState {
+        crate::state::OutboundSurfaceState::new(Arc::new(surface.clone()), None)
+    }
+
     #[test]
     fn outbound_state_creates_entry_for_new_config_id() {
         let mut states = std::collections::HashMap::new();
         let surface = outbound_surface_with_transit_point("cfg-1", "http://localhost:9000", None);
 
-        let created_state = get_or_create_outbound_channel_state(&mut states, "cfg-1", &surface, None, None);
+        let created_state = get_or_create_outbound_channel_state(&mut states, "cfg-1", channel_state_of(&surface));
 
         assert_eq!(states.len(), 1);
         assert!(states.contains_key("cfg-1"));
@@ -3365,7 +3341,7 @@ mod tests {
     fn outbound_state_keeps_variant_catalog_on_reload() {
         let mut states = std::collections::HashMap::new();
         let mut surface = outbound_surface_with_transit_point("cfg-1", "https://base.example/mcp", None);
-        let handler_state = get_or_create_outbound_channel_state(&mut states, "cfg-1", &surface, None, None);
+        let handler_state = get_or_create_outbound_channel_state(&mut states, "cfg-1", channel_state_of(&surface));
         for revision in ["initial", "updated"] {
             let mut default_point = surface.transit_points()[0].clone();
             default_point.target_endpoint = format!("https://default.example/{revision}");
@@ -3381,7 +3357,7 @@ mod tests {
             ]))
             .unwrap();
             surface.default_variant_id = Some("default".into());
-            let reloaded = get_or_create_outbound_channel_state(&mut states, "cfg-1", &surface, None, None);
+            let reloaded = get_or_create_outbound_channel_state(&mut states, "cfg-1", channel_state_of(&surface));
             assert!(Arc::ptr_eq(&handler_state, &reloaded));
             let live = handler_state
                 .read()
@@ -3425,7 +3401,8 @@ mod tests {
         let original_surface = outbound_surface_with_transit_point("cfg-1", original_tp_target, None);
         assert_eq!(original_surface.target_endpoint(), SURFACE_TARGET_ENDPOINT);
         assert_eq!(original_surface.transit_points()[0].target_endpoint, original_tp_target);
-        let handler_state = get_or_create_outbound_channel_state(&mut states, "cfg-1", &original_surface, None, None);
+        let handler_state =
+            get_or_create_outbound_channel_state(&mut states, "cfg-1", channel_state_of(&original_surface));
 
         assert_eq!(states.len(), 1);
         assert_eq!(
@@ -3442,7 +3419,8 @@ mod tests {
         let reloaded_surface = outbound_surface_with_transit_point("cfg-1", reloaded_tp_target, None);
         assert_eq!(reloaded_surface.target_endpoint(), SURFACE_TARGET_ENDPOINT);
         assert_eq!(reloaded_surface.transit_points()[0].target_endpoint, reloaded_tp_target);
-        let reloaded_state = get_or_create_outbound_channel_state(&mut states, "cfg-1", &reloaded_surface, None, None);
+        let reloaded_state =
+            get_or_create_outbound_channel_state(&mut states, "cfg-1", channel_state_of(&reloaded_surface));
 
         assert_eq!(states.len(), 1);
         assert!(Arc::ptr_eq(&handler_state, &reloaded_state));
@@ -3488,7 +3466,8 @@ mod tests {
                 .as_deref(),
             Some(original_listen_path)
         );
-        let handler_state = get_or_create_outbound_channel_state(&mut states, "cfg-1", &original_surface, None, None);
+        let handler_state =
+            get_or_create_outbound_channel_state(&mut states, "cfg-1", channel_state_of(&original_surface));
 
         assert_eq!(
             handler_state
@@ -3509,7 +3488,8 @@ mod tests {
                 .as_deref(),
             Some(reloaded_listen_path)
         );
-        let reloaded_state = get_or_create_outbound_channel_state(&mut states, "cfg-1", &reloaded_surface, None, None);
+        let reloaded_state =
+            get_or_create_outbound_channel_state(&mut states, "cfg-1", channel_state_of(&reloaded_surface));
 
         assert_eq!(states.len(), 1);
         assert!(Arc::ptr_eq(&handler_state, &reloaded_state));
@@ -3550,8 +3530,8 @@ mod tests {
         let surface_a = outbound_surface_with_transit_point("cfg-a", "http://localhost:9000", None);
         let surface_b = outbound_surface_with_transit_point("cfg-b", "http://localhost:9001", None);
 
-        let state_a = get_or_create_outbound_channel_state(&mut states, "cfg-a", &surface_a, None, None);
-        let state_b = get_or_create_outbound_channel_state(&mut states, "cfg-b", &surface_b, None, None);
+        let state_a = get_or_create_outbound_channel_state(&mut states, "cfg-a", channel_state_of(&surface_a));
+        let state_b = get_or_create_outbound_channel_state(&mut states, "cfg-b", channel_state_of(&surface_b));
 
         assert_eq!(states.len(), 2);
         assert!(!Arc::ptr_eq(&state_a, &state_b));

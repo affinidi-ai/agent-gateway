@@ -74,34 +74,19 @@ async fn legacy_department_did_308_handler(
     axum::response::Redirect::permanent(&location).into_response()
 }
 
-/// Create the identity API router with all routes configured
-/// A2A-proxy management routes for a deployment with **no auth backend**.
-///
-/// `create`/`update` set the proxy `base_url`, an egress target the dispatch
-/// layer trusts with the tenant credential, so on a no-auth deploy they are
-/// intentionally **not** mounted — an unauthenticated caller must not be able to
-/// set `base_url`. A POST/PUT therefore returns 405; read and delete stay
-/// available. When an auth backend is present these routes are RBAC-gated
-/// instead (see the `A2aProxiesEdit` branch in `create_identity_api_router`).
-fn build_a2a_proxy_router_unauthenticated(
-    store: std::sync::Arc<crate::a2a_proxies::FileSystemA2aProxyStore>,
-    secrets_store: Option<std::sync::Arc<dyn crate::secrets::SecretsStore>>,
-) -> Router {
+/// The A2A proxy routes when there is no user storage to check a role
+/// against: every request is refused.
+fn build_a2a_proxy_router_unguarded() -> Router {
+    let refused = || async {};
     Router::new()
-        .route(
-            "/v1/a2a-proxies",
-            get(crate::a2a_proxies::handlers::list_a2a_proxies::<crate::a2a_proxies::FileSystemA2aProxyStore>),
-        )
+        .route("/v1/a2a-proxies", get(refused).post(refused))
         .route(
             "/v1/a2a-proxies/{id}",
-            get(crate::a2a_proxies::handlers::get_a2a_proxy::<crate::a2a_proxies::FileSystemA2aProxyStore>),
+            get(refused)
+                .put(refused)
+                .delete(refused),
         )
-        .route(
-            "/v1/a2a-proxies/{id}",
-            delete(crate::a2a_proxies::handlers::delete_a2a_proxy::<crate::a2a_proxies::FileSystemA2aProxyStore>),
-        )
-        .layer(Extension(store))
-        .layer(Extension(secrets_store))
+        .route_layer(axum::middleware::from_fn(crate::auth_manager::middleware::deny_unguarded_request))
 }
 
 /// Give the appliance a persistent VTA identity, and make it the key `[vta]`
@@ -323,6 +308,7 @@ pub(crate) fn oidc_auth_routes(
         )
 }
 
+/// Create the identity API router with all routes configured
 pub async fn create_identity_api_router(
     state: IdentityApiState,
     dashboard_state: crate::observability::DashboardState,
@@ -2420,7 +2406,7 @@ pub async fn create_identity_api_router(
                 .layer(Extension(secrets_store.clone()))
                 .layer(Extension(crate::auth_manager::middleware::RbacGuard::new(s, r)))
         } else {
-            build_a2a_proxy_router_unauthenticated(store, secrets_store.clone())
+            build_a2a_proxy_router_unguarded()
         }
     } else {
         Router::new()
@@ -3556,66 +3542,35 @@ async fn adopt_declared_contexts(
 
 #[cfg(test)]
 mod a2a_proxy_gating_tests {
-    use super::build_a2a_proxy_router_unauthenticated;
+    use super::build_a2a_proxy_router_unguarded;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use tower::ServiceExt;
 
-    async fn store() -> std::sync::Arc<crate::a2a_proxies::FileSystemA2aProxyStore> {
-        let dir = tempfile::tempdir().expect("tempdir");
-        std::sync::Arc::new(
-            crate::a2a_proxies::FileSystemA2aProxyStore::new(dir.path().to_path_buf())
-                .await
-                .expect("build a2a proxy store"),
-        )
-    }
-
     #[tokio::test]
-    async fn no_auth_backend_refuses_create_and_update_but_allows_read() {
-        let router = build_a2a_proxy_router_unauthenticated(store().await, None);
+    async fn without_user_storage_every_a2a_proxy_route_is_refused() {
+        let router = build_a2a_proxy_router_unguarded();
 
-        // create (POST) is not mounted → 405, so an unauthenticated caller cannot set base_url.
-        let create = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/v1/a2a-proxies")
-                    .header("content-type", "application/json")
-                    .body(Body::from("{}"))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(create.status(), StatusCode::METHOD_NOT_ALLOWED, "create must be refused with no auth backend");
-
-        // update (PUT) is not mounted → 405.
-        let update = router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("PUT")
-                    .uri("/v1/a2a-proxies/some-id")
-                    .header("content-type", "application/json")
-                    .body(Body::from("{}"))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(update.status(), StatusCode::METHOD_NOT_ALLOWED, "update must be refused with no auth backend");
-
-        // read (GET list) stays available.
-        let list = router
-            .oneshot(
-                Request::builder()
-                    .method("GET")
-                    .uri("/v1/a2a-proxies")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(list.status(), StatusCode::OK, "list must remain available");
+        for (method, uri) in [
+            ("GET", "/v1/a2a-proxies"),
+            ("POST", "/v1/a2a-proxies"),
+            ("GET", "/v1/a2a-proxies/some-id"),
+            ("PUT", "/v1/a2a-proxies/some-id"),
+            ("DELETE", "/v1/a2a-proxies/some-id"),
+        ] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method} {uri}");
+        }
     }
 }
 

@@ -202,6 +202,14 @@ fn transit_point_json(
             "inject_vp": true,
         });
     }
+    if transit_point.managed_identity_schema_invalid {
+        transit_point_json["managed_identity"] = serde_json::json!({
+            "type": "payload_extraction",
+            "extension_uri": DEFAULT_HEADER_METADATA_EXTENSION_URI,
+            "meta_field": "agentIdentity",
+            "json_schema": { "type": "not-a-type" }
+        });
+    }
     if transit_point.identity_from_caller_api_key {
         transit_point_json["managed_identity"] = serde_json::json!({ "type": "from_api_key" });
         transit_point_json["identity_injection"] = serde_json::json!({ "inject_vp": true });

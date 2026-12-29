@@ -103,5 +103,17 @@ changes:
         never read the example.
   fixed: []
   removed: []
-  security: []
+  security:
+    - timestamp: '2026-12-29T09:00:00Z'
+      title: Refuse Transit Point requests whose identity check cannot be compiled
+      description: >-
+        A Transit Point whose identity schema or rules do not compile, its own or
+        the surface's it inherits, now refuses its requests with 503. It used to
+        log the failure and forward them without that identity check.
+    - timestamp: '2026-12-29T09:00:00Z'
+      title: Refuse A2A proxy routes when there is no user storage to check roles
+      description: >-
+        On a gateway with no sign-in user storage, listing, reading and deleting
+        A2A proxies were served without any check. Every A2A proxy route there
+        now answers 403, as other role-gated routes do.
   breaking: []

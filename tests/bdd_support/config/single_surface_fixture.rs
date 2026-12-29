@@ -606,6 +606,7 @@ pub struct SurfaceTransitPointConfig {
     /// The managed agent's identity is the DID of the API key the Transit
     /// Point's caller presented (`from_api_key` with no `api_key_id`).
     pub identity_from_caller_api_key: bool,
+    pub managed_identity_schema_invalid: bool,
     /// The managed agent's identity is the DID of this claim of the JWT the
     /// Transit Point's caller presented (`from_jwt_claim`).
     pub identity_from_jwt_claim: Option<String>,
@@ -657,6 +658,7 @@ impl SurfaceTransitPointConfig {
             per_caller_rate_limit_per_minute: None,
             inject_vp: false,
             identity_from_caller_api_key: false,
+            managed_identity_schema_invalid: false,
             identity_from_jwt_claim: None,
             identity_from_caller_certificate: false,
             bound_caller_claims: Vec::new(),

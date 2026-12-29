@@ -798,6 +798,7 @@ impl OutboundPipelineContext {
             .identity_rules_engine
             .clone();
         let identity_selector = cs.identity_selector.clone();
+        let identity_unavailable = cs.identity_unavailable;
         drop(cs);
 
         let outbound_shared = match cs_surface_for_resolve
@@ -930,18 +931,24 @@ impl OutboundPipelineContext {
         // Point so per-variant managed identity and header mapping stay
         // coherent.
         let (identity_rules_engine, identity_selector) = if let Some(ref mi) = virtual_channel.managed_identity {
-            match crate::proxy::compile_identity_engines_from_managed_identity(mi, state.vc_issuer.as_ref()) {
-                Ok(per_vc) => (per_vc.rules_engine, per_vc.selector),
-                Err(e) => {
+            let per_vc = crate::proxy::compile_identity_engines_from_managed_identity(mi, state.vc_issuer.as_ref())
+                .map_err(|e| {
                     tracing::warn!(
                         surface = %cs_surface_for_resolve.name,
                         vc = %virtual_channel.alias,
                         error = %e,
-                        "Failed to compile per-VC identity engines; falling back to channel-wide engines"
+                        "Refusing the request: the Transit Point's identity engines do not compile"
                     );
-                    (identity_rules_engine, identity_selector)
-                }
-            }
+                    OutboundPipelineError::TransitPointUnavailable { mcp_request_id: None }
+                })?;
+            (per_vc.rules_engine, per_vc.selector)
+        } else if identity_unavailable {
+            tracing::warn!(
+                surface = %cs_surface_for_resolve.name,
+                vc = %virtual_channel.alias,
+                "Refusing the request: the surface's identity engines do not compile"
+            );
+            return Err(OutboundPipelineError::TransitPointUnavailable { mcp_request_id: None });
         } else {
             (identity_rules_engine, identity_selector)
         };
@@ -9311,6 +9318,85 @@ mod tests {
         }
     }
 
+    fn resolve_partner_a(state: &OutboundProxyState) -> Result<OutboundPipelineContext, OutboundPipelineError> {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/outbound/surfaces/order/partner-a")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        OutboundPipelineContext::new(
+            "127.0.0.1:12345"
+                .parse()
+                .unwrap(),
+            req,
+            state,
+            crate::mcp::request_validation::MODERN_CAPABLE_POLICY,
+        )
+    }
+
+    fn set_partner_a_identity(
+        state: &OutboundProxyState,
+        schema: serde_json::Value,
+    ) {
+        let mut surface = test_surface();
+        surface
+            .transit
+            .as_mut()
+            .unwrap()
+            .points[0]
+            .managed_identity = Some(
+            serde_json::from_value(json!({
+                "type": "payload_extraction",
+                "extension_uri": "https://example.com/identity",
+                "meta_field": "agentIdentity",
+                "extension_rules": { "rules": [], "json_schema": schema }
+            }))
+            .unwrap(),
+        );
+        state
+            .channel_state
+            .write()
+            .unwrap()
+            .surface = Arc::new(surface);
+    }
+
+    fn mark_surface_identity_unavailable(state: &OutboundProxyState) {
+        let mut channel_state = state
+            .channel_state
+            .write()
+            .unwrap();
+        *channel_state = crate::state::OutboundSurfaceState::new(Arc::clone(&channel_state.surface), None);
+    }
+
+    #[test]
+    fn a_transit_point_relying_on_surface_engines_that_do_not_compile_is_unavailable() {
+        let state = test_outbound_state();
+        mark_surface_identity_unavailable(&state);
+
+        let result = resolve_partner_a(&state);
+
+        assert!(matches!(result, Err(OutboundPipelineError::TransitPointUnavailable { .. })));
+    }
+
+    #[test]
+    fn a_transit_point_whose_own_identity_schema_does_not_compile_is_unavailable() {
+        let state = test_outbound_state();
+        set_partner_a_identity(&state, json!({ "type": "not-a-type" }));
+
+        let result = resolve_partner_a(&state);
+
+        assert!(matches!(result, Err(OutboundPipelineError::TransitPointUnavailable { .. })));
+    }
+
+    #[test]
+    fn a_transit_point_with_its_own_identity_does_not_rely_on_the_surface_engines() {
+        let state = test_outbound_state();
+        set_partner_a_identity(&state, json!({ "type": "object" }));
+        mark_surface_identity_unavailable(&state);
+
+        assert!(resolve_partner_a(&state).is_ok());
+    }
+
     pub(super) fn test_outbound_state() -> OutboundProxyState {
         let network_config: crate::config::NetworkConfig = serde_json::from_value(json!({
             "did": { "domain": "test.example.com" },
@@ -9327,6 +9413,7 @@ mod tests {
                 surface: Arc::new(test_surface()),
                 identity_rules_engine: None,
                 identity_selector: None,
+                identity_unavailable: false,
             })),
             metrics_store: None,
             secrets_store: None,
