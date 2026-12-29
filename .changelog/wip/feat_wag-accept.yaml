@@ -104,6 +104,20 @@ changes:
   fixed: []
   removed: []
   security:
+    - timestamp: '2026-12-29T16:00:00Z'
+      title: Bound the lifetime of untyped workload grants and refuse odd typ headers
+      description: >-
+        An untyped grant is now refused when its exp is more than
+        sts.id_jag_max_lifetime_secs (900 by default) after its iat, so a
+        long-lived token the platform signed cannot become a grant as it nears
+        its expiry. A grant whose typ header is not a string is refused.
+    - timestamp: '2026-12-29T16:00:00Z'
+      title: Let tenants register one agent platform for their own resources
+      description: >-
+        A workload issuer URL can be registered more than once when the
+        registrations list no resource in common, and a token request is matched
+        by the resource it asks for. One tenant's registration no longer blocks
+        another tenant's.
     - timestamp: '2026-12-29T09:00:00Z'
       title: Refuse Transit Point requests whose identity check cannot be compiled
       description: >-

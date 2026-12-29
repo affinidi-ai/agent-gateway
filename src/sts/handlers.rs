@@ -1977,11 +1977,23 @@ pub(crate) fn parse_jose_typ(token: &str) -> Option<String> {
     jose_header_string(token, "typ")
 }
 
+/// Whether a compact JWS's JOSE header has a `typ` member of any JSON type.
+pub(crate) fn has_jose_typ(token: &str) -> bool {
+    jose_header(token).is_some_and(|header| header.get("typ").is_some())
+}
+
 /// Read a string member of a compact JWS's JOSE header, unverified.
 fn jose_header_string(
     token: &str,
     member: &str,
 ) -> Option<String> {
+    jose_header(token)?
+        .get(member)
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+fn jose_header(token: &str) -> Option<Value> {
     let mut parts = token.split('.');
     let header = parts.next()?;
     let _payload = parts.next()?;
@@ -1989,11 +2001,7 @@ fn jose_header_string(
     let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(header)
         .ok()?;
-    let value: Value = serde_json::from_slice(&decoded).ok()?;
-    value
-        .get(member)?
-        .as_str()
-        .map(|s| s.to_string())
+    serde_json::from_slice(&decoded).ok()
 }
 
 /// Whether a compact JWS declares the ID-JAG JOSE `typ`, compared as an RFC 7515

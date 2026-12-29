@@ -458,13 +458,19 @@ A workload issuer (`src/sts/workload_issuers.rs`) is one registered agent platfo
   `typ` or `typ: JWT`, for a platform that does not type its grants as the draft requires, such
   as Claude Tag, whose documentation names no `typ`. Explicit typing stops a token the platform
   signed for another purpose from being presented as a grant; without it, the grant's `aud`,
-  which must name this MCP issuer alone, does that job, along with its short lifetime and
-  single use. Turn it on only for a platform whose issuer signs nothing but agent tokens.
+  which must name this MCP issuer alone, does that job, along with single use and a limit on the
+  grant's whole lifetime: an untyped grant whose `exp` is more than
+  `sts.id_jag_max_lifetime_secs` after its `iat` is refused. A `typ` that is not a string counts
+  as another kind of token and is refused.
+  Turn it on only for a platform whose issuer signs nothing but agent tokens.
 - `allowed_resources` lists 1 to 64 canonical https resources; a tenant's workload issuer cannot
   list one another tenant serves. `allowed_scopes` lists up to 128 scopes.
-- Two workload issuers that could accept the same grant cannot both be saved (`409`): one issuer
-  URL is registered once, unless every registration of it requires the same claim with a
-  different value. A create or update fails the same way whichever tenant holds the other.
+- Two workload issuers that could accept the same token request cannot both be saved (`409`).
+  One issuer URL may be registered more than once when the registrations list no resource in
+  common, or every one of them requires the same claim with a different value. A request is
+  matched by the grant's issuer, its required claim and the `resource` asked for, so tenants
+  register a shared platform for their own resources without seeing each other. Registrations
+  that share a resource, such as one no tenant owns, still need the claim.
 - A workload issuer has no secret, and nothing authenticates as it. Deleting it refuses its
   agents' grants at once and the tokens already issued for them wherever they are presented.
 

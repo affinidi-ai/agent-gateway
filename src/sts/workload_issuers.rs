@@ -155,14 +155,23 @@ impl WorkloadIssuer {
         Ok(())
     }
 
-    /// Whether one grant could belong to both this issuer and `other`: they
-    /// name the same issuer and no claim tells their grants apart, which only
-    /// one claim of the same name with different values does.
+    /// Whether one token request could belong to both this issuer and `other`:
+    /// they name the same issuer, list a resource in common, and no claim tells
+    /// their grants apart, which only one claim of the same name with different
+    /// values does.
     pub fn overlaps(
         &self,
         other: &Self,
     ) -> bool {
         self.issuer == other.issuer
+            && self
+                .allowed_resources
+                .iter()
+                .any(|resource| {
+                    other
+                        .allowed_resources
+                        .contains(resource)
+                })
             && !matches!(
                 (&self.required_claim, &other.required_claim),
                 (Some(mine), Some(theirs)) if mine.name == theirs.name && mine.value != theirs.value
@@ -488,6 +497,15 @@ pub(crate) mod tests {
             ..workload_issuer()
         };
         assert!(!open.overlaps(&elsewhere));
+    }
+
+    #[test]
+    fn issuers_with_no_resource_in_common_do_not_overlap() {
+        let elsewhere = WorkloadIssuer {
+            allowed_resources: vec!["https://elsewhere.example/mcp".into()],
+            ..workload_issuer()
+        };
+        assert!(!workload_issuer().overlaps(&elsewhere));
     }
 
     #[tokio::test]

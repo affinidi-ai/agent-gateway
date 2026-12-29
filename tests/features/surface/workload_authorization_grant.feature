@@ -73,6 +73,22 @@ Feature: Workload Authorization Grants at the MCP issuer
     And the response is an "invalid_grant" error
     And no token is issued
 
+  Scenario: An untyped grant that has lived longer than a grant may is refused
+    Given the operator registers workload issuer "shared" for agents whose "tenant" claim is "org_1", accepting untyped grants
+    And agent "triage" of workload issuer "shared" holds an untyped grant issued an hour ago with "tenant" set to "org_1"
+    When agent "triage" presents its workload authorization grant for the MCP Access Point
+    Then the response status is 400
+    And the response is an "invalid_grant" error
+    And no token is issued
+
+  Scenario: A platform registered for two resources is matched by the resource asked for
+    Given the operator registers workload issuer "platform" for the MCP Access Point with scope "read"
+    And the operator also registers workload issuer "platform" for resource "https://gateway.bdd.example/other"
+    And agent "triage" of workload issuer "platform" holds a workload authorization grant
+    When agent "triage" presents its workload authorization grant for the MCP Access Point
+    Then the response status is 200
+    And the issued token is scoped to the MCP Access Point
+
   Scenario: A grant presented with a secret is refused
     Given the operator registers workload issuer "platform" for the MCP Access Point with scope "read"
     And agent "triage" of workload issuer "platform" holds a workload authorization grant

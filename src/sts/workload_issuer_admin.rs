@@ -166,8 +166,8 @@ async fn save(
     {
         return Err(refusal(
             StatusCode::CONFLICT,
-            "another workload issuer already accepts grants from this issuer; give each a required_claim with the same \
-             name and a different value",
+            "another workload issuer already accepts grants from this issuer for one of these resources; list different \
+             resources, or give each a required_claim with the same name and a different value",
         ));
     }
     let saved = match existing {
@@ -538,6 +538,20 @@ mod tests {
                 .0,
             StatusCode::CONFLICT
         );
+    }
+
+    #[tokio::test]
+    async fn tenants_register_one_platform_for_their_own_resources() {
+        let fixture = fixture().await;
+        for (tenant, resource) in [("tenant-a", "https://a.example/mcp"), ("tenant-b", "https://b.example/mcp")] {
+            let registration = WorkloadIssuerRequest {
+                tenant_id: Some(tenant.into()),
+                allowed_resources: vec![resource.into()],
+                ..body()
+            };
+            let (status, response) = create(&fixture, registration, None).await;
+            assert_eq!(status, StatusCode::CREATED, "{tenant}: {response}");
+        }
     }
 
     #[tokio::test]

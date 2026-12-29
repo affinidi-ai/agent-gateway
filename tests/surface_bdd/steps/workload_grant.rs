@@ -110,12 +110,23 @@ fn hold_grant(
     extra: Option<(&str, &str)>,
     typ: &str,
 ) {
+    hold_grant_issued_at(world, agent, platform, extra, typ, crate::bdd_support::jwt::now_secs());
+}
+
+fn hold_grant_issued_at(
+    world: &mut SurfaceWorld,
+    agent: &str,
+    platform: &str,
+    extra: Option<(&str, &str)>,
+    typ: &str,
+    issued_at: u64,
+) {
     let now = crate::bdd_support::jwt::now_secs();
     let mut claims = json!({
         "iss": platform_issuer(platform),
         "sub": format!("{}/agent/{agent}", platform_issuer(platform)),
         "aud": [mcp_issuer()],
-        "iat": now,
+        "iat": issued_at,
         "nbf": now - 15,
         "exp": now + 45,
         "jti": uuid::Uuid::new_v4().to_string(),
@@ -259,6 +270,33 @@ fn agent_holds_untyped_grant_with_claim(
     value: String,
 ) {
     hold_grant(world, &agent, &platform, Some((&claim, &value)), "JWT");
+}
+
+#[given(
+    expr = "agent {string} of workload issuer {string} holds an untyped grant issued an hour ago with {string} set to {string}"
+)]
+fn agent_holds_old_untyped_grant_with_claim(
+    world: &mut SurfaceWorld,
+    agent: String,
+    platform: String,
+    claim: String,
+    value: String,
+) {
+    let issued_at = crate::bdd_support::jwt::now_secs() - 3600;
+    hold_grant_issued_at(world, &agent, &platform, Some((&claim, &value)), "JWT", issued_at);
+}
+
+#[given(expr = "the operator also registers workload issuer {string} for resource {string}")]
+async fn operator_also_registers_workload_issuer_for_resource(
+    world: &mut SurfaceWorld,
+    platform: String,
+    resource: String,
+) {
+    let mut body = workload_issuer_body(world, &platform, None, &["read"], false);
+    body["name"] = json!(format!("BDD platform {platform}, second resource"));
+    body["allowed_resources"] = json!([resource]);
+    let response = send_as_administrator(world, reqwest::Method::POST, WORKLOAD_ISSUERS, Some(&body)).await;
+    assert_eq!(response.status, 201, "second registration: {}", response.body);
 }
 
 #[given(expr = "agent {string} has presented its workload authorization grant for the MCP Access Point")]
