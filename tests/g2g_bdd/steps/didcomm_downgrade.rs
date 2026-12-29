@@ -255,25 +255,6 @@ async fn gateway_holds_ml_kem_webvh_connection_points(
 ) {
     let did = peer_did(world, gw_index, toward);
     assert!(did.starts_with("did:webvh:"), "gateway {toward}'s Connection Point DID {did} is not did:webvh");
-    let remote_id = world
-        .harness()
-        .remote_id(gw_index, toward)
-        .unwrap_or_else(|| panic!("gateway {gw_index} has no record of gateway {toward}"))
-        .to_string();
-    let record = world
-        .harness()
-        .gw(gw_index)
-        .admin
-        .get_gateway(&remote_id)
-        .await
-        .unwrap_or_else(|error| panic!("read gateway {gw_index}'s record of gateway {toward}: {error:#}"));
-    assert_eq!(
-        record
-            .didcomm_key_agreement
-            .as_deref(),
-        Some("post_quantum"),
-        "gateway {gw_index}'s Connection Points toward gateway {toward} should publish ML-KEM-1024"
-    );
 }
 
 #[then(expr = "gateway {int} shows no DIDComm envelope from gateway {int}")]

@@ -32,18 +32,7 @@ pub(crate) async fn connect_with(
     agent: CustomTrustAgent,
     verify: bool,
 ) {
-    connect_with_algorithm(world, control_identity, None, agent, verify).await;
-}
-
-/// [`connect_with`], asking for a control key of `algorithm` when named.
-pub(crate) async fn connect_with_algorithm(
-    world: &mut SurfaceWorld,
-    control_identity: &str,
-    algorithm: Option<&str>,
-    agent: CustomTrustAgent,
-    verify: bool,
-) {
-    let mut body = json!({
+    let body = json!({
         "name": NAME,
         "enabled": true,
         "transport": "https",
@@ -52,9 +41,6 @@ pub(crate) async fn connect_with_algorithm(
         "default_context_id": "custom",
         "control_identity": control_identity,
     });
-    if let Some(algorithm) = algorithm {
-        body["control_key_algorithm"] = json!(algorithm);
-    }
     let created = send(world, Method::POST, "/v1/vta/connections", Some(&body)).await;
     assert_eq!(created.status, 201, "creating the connection: {}", created.body);
     let id = created.body["id"]
@@ -117,21 +103,6 @@ async fn connected_custom_agent(world: &mut SurfaceWorld) {
     connect(world, "webvh").await;
 }
 
-#[given("the operator has connected a custom trust agent with an ML-DSA-87 key that reads the gateway's published DID")]
-async fn connected_custom_agent_with_ml_dsa_87(world: &mut SurfaceWorld) {
-    connect_with_algorithm(world, "webvh", Some("mldsa87"), CustomTrustAgent::start().await, true).await;
-}
-
-#[given("the operator has connected a custom trust agent with an Ed25519 key that reads the gateway's published DID")]
-async fn connected_custom_agent_with_ed25519(world: &mut SurfaceWorld) {
-    connect_with_algorithm(world, "webvh", Some("ed25519"), CustomTrustAgent::start().await, true).await;
-}
-
-#[given("the custom trust agent refuses to move a grant")]
-async fn custom_agent_refuses_swaps(world: &mut SurfaceWorld) {
-    agent(world).refuse_swaps();
-}
-
 #[given("the custom trust agent does not take a new key")]
 async fn custom_agent_does_not_take_a_new_key(world: &mut SurfaceWorld) {
     agent(world).only_accept("key-1");
@@ -166,18 +137,6 @@ async fn operator_has_rotated(world: &mut SurfaceWorld) {
     assert_eq!(response.status, 200, "{}", response.body);
 }
 
-#[given("the operator has rotated the custom connection's control key to ML-DSA-87")]
-async fn operator_has_rotated_to_ml_dsa_87(world: &mut SurfaceWorld) {
-    let id = connection_id(world);
-    let response =
-        send(world, Method::POST, &format!("/v1/vta/connections/{id}/control-key/rotate"), Some(&to_ml_dsa_87())).await;
-    assert_eq!(response.status, 200, "{}", response.body);
-}
-
-fn to_ml_dsa_87() -> Value {
-    json!({ "algorithm": "mldsa87" })
-}
-
 #[given(expr = "human user {string} lacks permission to manage keys on the custom connection")]
 async fn human_user_lacks_permission(
     world: &mut SurfaceWorld,
@@ -193,11 +152,15 @@ async fn operator_rotates(world: &mut SurfaceWorld) {
     world.admin_response = Some(response);
 }
 
-#[when("the operator rotates the custom connection's control key to ML-DSA-87")]
-async fn operator_rotates_to_ml_dsa_87(world: &mut SurfaceWorld) {
+#[when(expr = "the operator rotates the custom connection's control key to algorithm {string}")]
+async fn operator_rotates_to_algorithm(
+    world: &mut SurfaceWorld,
+    algorithm: String,
+) {
     let id = connection_id(world);
+    let body = json!({ "algorithm": algorithm });
     let response =
-        send(world, Method::POST, &format!("/v1/vta/connections/{id}/control-key/rotate"), Some(&to_ml_dsa_87())).await;
+        send(world, Method::POST, &format!("/v1/vta/connections/{id}/control-key/rotate"), Some(&body)).await;
     world.admin_response = Some(response);
 }
 
@@ -372,11 +335,8 @@ async fn shows_rotation_time(world: &mut SurfaceWorld) {
     );
 }
 
-#[then(expr = "the custom connection names its control key's algorithm as {string}")]
-async fn names_control_key_algorithm(
-    world: &mut SurfaceWorld,
-    algorithm: String,
-) {
+#[then("the custom connection names no control key algorithm")]
+async fn names_no_control_key_algorithm(world: &mut SurfaceWorld) {
     let list = body(world)
         .as_array()
         .expect("a list");
@@ -384,7 +344,13 @@ async fn names_control_key_algorithm(
         .iter()
         .find(|c| c["name"] == NAME)
         .expect("the custom connection");
-    assert_eq!(custom["control_key_state"]["control_key_algorithm"], algorithm.as_str(), "{custom}");
+    assert!(custom["control_did"].is_string(), "{custom}");
+    assert!(
+        custom
+            .pointer("/control_key_state/control_key_algorithm")
+            .is_none(),
+        "{custom}"
+    );
 }
 
 #[then("the custom connection is no longer connected and names the DID that answered")]
@@ -427,31 +393,6 @@ async fn can_still_sign(world: &mut SurfaceWorld) {
     assert_eq!(connection.body["status"], "connected", "{}", connection.body);
 }
 
-fn is_ml_dsa_87(multibase: &str) -> bool {
-    use affinidi_secrets_resolver::multicodec::{ML_DSA_87_PUB, MultiEncoded};
-    multibase::decode(multibase)
-        .ok()
-        .and_then(|(_, bytes)| {
-            MultiEncoded::new(&bytes)
-                .ok()
-                .map(|key| key.codec() == ML_DSA_87_PUB)
-        })
-        .unwrap_or(false)
-}
-
-#[then("the trust agent finds only an ML-DSA-87 key published for that DID")]
-async fn only_an_ml_dsa_87_key(world: &mut SurfaceWorld) {
-    let did = body(world)["control_did"]
-        .as_str()
-        .expect("the connection's DID")
-        .to_string();
-    let keys = agent(world)
-        .published_keys(&did)
-        .await;
-    assert_eq!(keys.len(), 1, "{keys:?}");
-    assert!(is_ml_dsa_87(&keys[0].1), "{keys:?}");
-}
-
 #[then("the trust agent finds only a new Ed25519 key published for that DID")]
 async fn only_a_new_ed25519_key(world: &mut SurfaceWorld) {
     let did = world
@@ -467,8 +408,8 @@ async fn only_a_new_ed25519_key(world: &mut SurfaceWorld) {
     assert!(keys[0].1.starts_with("z6Mk"), "an Ed25519 key: {keys:?}");
 }
 
-#[then("the custom connection offers a rotation to ML-DSA-87")]
-async fn offers_a_rotation_to_ml_dsa_87(world: &mut SurfaceWorld) {
+#[then("the custom connection offers no rotation to post-quantum keys")]
+async fn offers_no_post_quantum_rotation(world: &mut SurfaceWorld) {
     let custom = body(world)
         .as_array()
         .expect("a list")
@@ -476,7 +417,12 @@ async fn offers_a_rotation_to_ml_dsa_87(world: &mut SurfaceWorld) {
         .find(|c| c["name"] == NAME)
         .cloned()
         .expect("the custom connection");
-    assert_eq!(custom["control_key_state"]["pqc_rotation_available"], true, "{custom}");
+    assert!(
+        custom["control_key_state"]
+            .get("pqc_rotation_available")
+            .is_none(),
+        "{custom}"
+    );
 }
 
 #[then("the published DID commits to its next update key without revealing it")]
@@ -557,33 +503,6 @@ async fn updated_only_by_a_separate_key(world: &mut SurfaceWorld) {
     assert_eq!(update_keys.len(), 1, "{update_keys:?}");
     assert!(update_keys[0].starts_with("z6Mk"), "an Ed25519 update key: {update_keys:?}");
     assert!(!declared.contains(&update_keys[0]), "the update key is not a control key: {declared:?}");
-}
-
-#[then(expr = "the gateway signed in with {string} last")]
-async fn signed_in_with_last(
-    world: &mut SurfaceWorld,
-    suite: String,
-) {
-    let suites = agent(world).proof_suites();
-    assert_eq!(suites.last(), Some(&suite), "{suites:?}");
-}
-
-#[then("the trust agent knows the connection by its new did:webvh")]
-async fn knows_the_connection_by_its_webvh(world: &mut SurfaceWorld) {
-    let did_key = world
-        .trust_agent_connections
-        .get(DID_KEY)
-        .cloned()
-        .expect("the granted did:key");
-    let webvh = body(world)["control_did"]
-        .as_str()
-        .expect("the connection's DID")
-        .to_string();
-    assert!(webvh.starts_with("did:webvh:"), "{}", body(world));
-    let agent = agent(world);
-    assert_eq!(agent.swaps(), vec![(did_key.clone(), webvh.clone())]);
-    assert!(agent.grants(&webvh));
-    assert!(!agent.grants(&did_key));
 }
 
 #[then("the trust agent still knows the connection by its did:key")]

@@ -237,10 +237,8 @@ no signing tier banner. The tab's Control key card, shown while `GET /v1/vta/sta
 reports a `control_key`, shows the key the gateway signs in to its trust agent with, when it was
 last rotated and when it is next due, and a Rotate control key button for key management editors.
 A connection added by hand with a `did:webvh` identity has a Rotate control key action on its
-row, with a rotation-under-way state and Cancel. Both, and a `did:key` connection's row, show key
-management editors a warning line, **Rotate key to be PQC safe**, while the gateway reports `pqc_rotation_available` and a
-`control_key_algorithm` other than `mldsa87`; it opens the rotate confirmation and rotates with
-`{"algorithm": "mldsa87"}`. **Revoke** needs `vta_connections.delete`: the
+row, with a rotation-under-way state and Cancel. Neither offers, warns about or mentions a
+post-quantum rotation, and a rotation request sends no body. **Revoke** needs `vta_connections.delete`: the
 first click arms it with a toast, the next sends it, and a `409` naming what stops signing needs
 one more click to acknowledge. The connect wizard's grant step names the four capabilities the
 grant gives, never "sign-only", and says to run its `pnm acl create` command with `pnm` 0.58.0 or
@@ -251,11 +249,6 @@ enabled and nothing is chosen, and is saved only after a confirmation dialog tha
 changing the gateway signer does. See
 _Verifiable Trust Agent tab and Gateway signing_ in
 [`www/default/AGENTS.md`](www/default/AGENTS.md#verifiable-trust-agent-tab-and-gateway-signing).
-
-A remote gateway on the Gateways list whose `didcomm_key_agreement` is `classical` shows a
-`gateways.edit` user **Make DIDComm PQC safe**, which confirms and posts to
-`POST /v1/gateways/{id}/didcomm/ml-kem`; `needs_webvh_domain` says ML-KEM is not yet supported for did:peer and did:key connection points.
-See [`docs/FABRIC.md`](docs/FABRIC.md#moving-a-connection-to-ml-kem-key-agreement).
 
 Wherever a signing key is chosen (a surface, an issuer, Gateway signing) the field is **Signing key
 source**, with **Gateway secret** and **Verifiable Trust Agent**, which picks a connected agent.

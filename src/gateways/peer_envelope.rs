@@ -324,6 +324,7 @@ impl PeerEnvelopeStore {
 
     /// Records that `did` started publishing ML-KEM keys at `added_at`: until its peers' DID
     /// caches expire, their classical messages to it are not downgrades.
+    #[cfg(test)]
     pub async fn ml_kem_keys_added(
         &self,
         did: &str,
@@ -336,25 +337,6 @@ impl PeerEnvelopeStore {
                 added_at,
             })
             .await
-    }
-
-    /// When `did` started publishing ML-KEM keys, if recorded.
-    pub fn keys_added_at(
-        &self,
-        did: &str,
-    ) -> Option<DateTime<Utc>> {
-        self.keys_added
-            .get_cached(&keys_added_id(did))
-            .map(|added| added.added_at)
-    }
-
-    /// Whether `did`'s start of publishing ML-KEM keys is recorded.
-    pub fn has_keys_added(
-        &self,
-        did: &str,
-    ) -> bool {
-        self.keys_added_at(did)
-            .is_some()
     }
 
     /// Lets a peer's classical messages through for `seconds` after an ML-KEM update; see
@@ -907,23 +889,6 @@ mod tests {
                 .last_envelope,
             Envelope::PostQuantum
         );
-    }
-
-    #[tokio::test]
-    async fn the_start_of_publishing_ml_kem_keys_is_known_once_recorded() {
-        let tmp = tempfile::tempdir().unwrap();
-        let store = PeerEnvelopeStore::new(tmp.path().to_path_buf(), false)
-            .await
-            .unwrap();
-        assert!(!store.has_keys_added(US));
-
-        store
-            .ml_kem_keys_added(US, Utc::now())
-            .await
-            .unwrap();
-
-        assert!(store.has_keys_added(US));
-        assert!(!store.has_keys_added("did:web:other.example.com"));
     }
 
     #[tokio::test]

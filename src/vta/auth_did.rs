@@ -546,17 +546,6 @@ pub fn room_for_rotation(
     )
 }
 
-/// Whether `raw` has room for a rotation to an ML-DSA-87 key, the largest
-/// control key, as [`room_for_rotation`] counts it.
-pub fn room_for_ml_dsa_87_rotation(raw: &str) -> bool {
-    static MULTIBASE_LEN: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
-        ControlKey::generate_for(crate::config::vta::ControlKeyAlgorithm::MlDsa87)
-            .public_key_multibase()
-            .len()
-    });
-    room_for_key_of(raw, *MULTIBASE_LEN)
-}
-
 fn room_for_key_of(
     raw: &str,
     multibase_len: usize,

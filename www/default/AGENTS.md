@@ -3398,12 +3398,8 @@ absent. **Rotate control key** (`vta-control-key-rotate`) is shown only with
 `key_management.edit`. It asks first (an inline confirmation, `vta-control-key-confirm` /
 `-cancel`) and then posts to `POST /v1/vta/control-key/rotate`; a `429` reads "Try again in N
 minutes" from `Retry-After`, any other refusal shows the gateway's message, and a success toasts
-the new DID and reloads. The card says rotation changes no signing key; keep that true. Under the
-DID, while `control_key.pqc_rotation_available` is `true` and `control_key.control_key_algorithm`
-is present and not `mldsa87` (`offersPqcRotation`), a key management editor sees **Rotate key to
-be PQC safe** (`vta-control-key-pqc-rotate`), which opens the same inline confirmation, worded for
-ML-DSA-87, and is hidden while it is open; confirming posts `{"algorithm": "mldsa87"}`. The plain
-button posts no body.
+the new DID and reloads. The card says rotation changes no signing key; keep that true. The
+request posts no body, and the card offers, warns about and mentions no post-quantum rotation.
 
 The table reads `GET /v1/vta/connections`:
 
@@ -3413,25 +3409,15 @@ The table reads `GET /v1/vta/connections`:
   (`vta-row-rotate-control-key`, `canRotateControlKey`: not the `[vta]` block's record, enabled,
   connected, no rotation under way; only with `key_management.edit`). It asks first, in a row
   under the connection (`vta-row-rotate-confirm-row`, `-confirm-text`, `-confirm`, `-confirm-cancel`),
-  and posts to `POST /v1/vta/connections/{id}/control-key/rotate`: `200` toasts that the key
-  rotated and the DID did not change (for a `did:key` connection, which moves to a `did:webvh`,
-  that it now signs in as a new `did:webvh`), `202` that it is under way, any other status shows the
+  and posts to `POST /v1/vta/connections/{id}/control-key/rotate` with no body: `200` toasts that
+  the key rotated and the DID did not change, `202` that it is under way, any other status shows the
   gateway's message. While `control_key_state.rotation` is present the row shows "Rotating control
   key…" (`vta-row-rotation-status`), the last error (`vta-row-rotation-error`, also shown after
   a rollback) and **Cancel rotation** (`vta-row-rotate-cancel`, until the phase is `switched`),
   and the tab reads the connections again every 10 seconds. A `did:key` connection shows
-  none of this: its key changes only by a rotation to ML-DSA-87, which moves it to a did:webvh
-  (below).
-- Under the control key line, for a key management editor, a row whose `control_key_state`
-  has `pqc_rotation_available: true` and a `control_key_algorithm` present and not `mldsa87`
-  (`offersPqcRotation`) shows **Rotate key to be PQC safe** (`vta-row-pqc-rotate`), a `did:key`
-  connection included, since the server moves it to a `did:webvh`. It opens the row's rotate
-  confirmation, worded for ML-DSA-87 (for a `did:key` connection: a `did:webvh` is published and
-  the grant moves to it), and confirming calls `onRotateKey(connection, 'mldsa87')`,
-  which posts `{"algorithm": "mldsa87"}`. The server decides availability; do not re-derive it.
-- The **Rotate key to be PQC safe** line (`PqcRotatePrompt`, row and card) is a link button with
-  a warning triangle in `text-warning` small text, like the "Over-privileged grant" line; never an
-  amber `alert-warning` box.
+  none of this: its key does not rotate.
+- No row offers, warns about or mentions a post-quantum rotation, whatever `control_key_state`
+  holds.
 - The `vta-bootstrap` record is the `[vta]` configuration block's; the backend reports its
   pairing state, and the tab offers no Revoke on it (`canRevoke`) or Verify (`canVerify`), since
   the server refuses both. It has no row rotate button either: its control key is rotated from
@@ -4128,21 +4114,6 @@ The **Remote** tab of a remote gateway starts with the **Issuer DIDs** card
   list uses too): "Peer seen <relative time>" with the absolute time as the tooltip, or
   "Peer not heard from since this gateway started" (testid `gateway-peer-last-seen-<id>`). It
   is separate from the row's own status, which reflects this gateway's mediator link.
-- Under the status of a remote row, `DidcommPqcPrompt` (`components/gateways/`) reads the list's
-  `didcomm_key_agreement`. `classical` shows a `gateways.edit` user **Make DIDComm PQC safe**
-  (the shared `PqcRotatePrompt`, `gateway-didcomm-pqc-<id>`), which opens an inline confirmation
-  naming the peer cache delays, a day or longer for a gateway that caches DID documents longer (`-confirm-text-`, `-confirm-`, `-cancel-<id>`) and posts to
-  `POST /v1/gateways/{id}/didcomm/ml-kem`; per-connection-point `error`s, `restart_error`s,
-  `publish_error`s (a did:webvh log updated but its did:web form or log storage not; the toast says
-  to send the update again) and `grace_error`s, each a short fixed message, are toasted, then the
-  list reloads. A point with the outcome `unsupported` (did:peer or did:key) is no failure: the
-  success toast gets a note naming the skipped points. A `409` or
-  `500` answer carries the same body, so its per-point errors are toasted too. The success toast
-  says how long peers may take to see the keys, from the returned `peer_cache_seconds` (hours, or
-  days from 48 hours). `needs_webvh_domain` shows a warning line instead
-  (`gateway-didcomm-needs-webvh-<id>`) saying ML-KEM is not yet supported for did:peer and did:key
-  connection points and that a did:webvh domain is the way to get it today. Clicks inside it do
-  not open the row.
 
 ## Remote gateway exposure
 

@@ -21,13 +21,10 @@ lets the Gateway *ask* the trust agent to sign.
 There are two ways to replace a control key, one for each kind of ID. Neither is needed for the
 Gateway to sign with its own keys.
 
-A control key is Ed25519 or ML-DSA-87, a post-quantum signature. A new key is Ed25519 unless
-`control_key_algorithm` asks for ML-DSA-87, since no released trust agent accepts ML-DSA-87 sign-ins
-yet. A rotation keeps the current key's algorithm (for an on-demand rotation of the `[vta]`
-block, unless `control_key_algorithm` is set) unless it asks for ML-DSA-87, so
-rotating is also how an existing Gateway moves to ML-DSA-87. ML-DSA-87 is used only behind a
-`did:webvh`: its public key is too large for a `did:key`. A Gateway with no domain to publish a
-`did:webvh` under keeps its Ed25519 key.
+Every control key the Gateway mints is Ed25519, and so is the new key of every rotation. A
+Gateway that holds an ML-DSA-87 control key, a post-quantum signature an earlier release could
+mint behind a `did:webvh`, keeps signing in with it until its next rotation replaces it with an
+Ed25519 key.
 
 ## Rotating a `did:key` control key (`acl/swap-key`)
 
@@ -61,8 +58,7 @@ Rotation gives the Gateway a new Ed25519 control key and moves its access entry 
 
 The **Control key** card on Connections → Verifiable Trust Agent shows the current control ID, when it was last rotated and when the next
 rotation is due. `GET /v1/vta/status` reports the same under `control_key`
-(`control_did`, `control_key_algorithm`, `rotated_at`, `next_rotation_at`, `rotation_days`,
-`pqc_rotation_available`); it is absent when the Gateway holds no control key it can rotate.
+(`control_did`, `rotated_at`, `next_rotation_at`, `rotation_days`, `did_log_nearly_full`); it is absent when the Gateway holds no control key it can rotate.
 
 The Gateway keeps running during a rotation. Requests that are in flight finish normally, and
 the next request uses the new key.
@@ -139,8 +135,7 @@ entry is untouched. This is done by hand, from the **Rotate control key** action
 connection's row on Connections → Verifiable Trust Agent (or `POST /v1/vta/connections/{id}/control-key/rotate`).
 There is no schedule for it.
 
-1. The Gateway adds a new key to the published document, beside the old one: ML-DSA-87 when the
-   rotation asks for it (`{"algorithm": "mldsa87"}`), otherwise one like the old key.
+1. The Gateway adds a new key to the published document, beside the old one, like the old key.
 2. It signs in to the trust agent with the new key, through the connection it already has.
 3. It removes the old key and deletes its secret.
 
@@ -153,9 +148,8 @@ cannot be changed again and the connection has to be added again.
 
 The `[vta]` block's own `did:webvh`, published at `/vta-auth/did.jsonl` when its key is kept in a
 file, rotates the same way, from the **Control key** card or `POST /v1/vta/control-key/rotate`, on
-demand or on the `control_key_rotation_days` schedule. On demand the new key is of the algorithm
-asked for, else of `control_key_algorithm` when set, else of the current key's algorithm; on the
-schedule it keeps the current key's algorithm. If the trust agent
+demand or on the `control_key_rotation_days` schedule, with a new Ed25519 key either way. If the
+trust agent
 refuses the new key, the
 old one is put back at once and stays the only one published. The key file and the published log
 are all the state it needs: if the Gateway stops halfway, the next start keeps whichever key is in
@@ -163,11 +157,11 @@ the file and removes the other from the document. A key from `env://` or one mad
 cannot be rotated (there is nowhere to keep the new key), nor can a `did:webvh` you host yourself
 (`auth_did`), which you rotate where you publish it.
 
-### Moving a `did:key` connection to a `did:webvh`
+### A move of a `did:key` connection left under way
 
-A connection created through the API as a `did:key` moves to a `did:webvh` when it is rotated to
-ML-DSA-87, **still without a new grant** (a rotation that asks for no algorithm is refused, since a
-`did:key` cannot hold an ML-DSA-87 key):
+A connection created through the API as a `did:key` keeps its key: a rotation request for it is
+refused. An earlier release could move such a connection to a `did:webvh` with an ML-DSA-87 key,
+without a new grant, and the Gateway still finishes a move it left under way:
 
 1. The Gateway publishes a `did:webvh` for the connection with the current Ed25519 key as
    `#key-1` and a new ML-DSA-87 key as `#key-2`.
@@ -196,5 +190,4 @@ can last up to 15 minutes.
 ## Not covered
 
 Scheduled rotation of a connection you added is not done. The `[vta]` block's `did:key` rotates
-to a new Ed25519 `did:key`; to sign in with ML-DSA-87, give the gateway a `did:webvh`
-(`control_did_method = "did_webvh"`) and grant that DID on the trust agent.
+to a new Ed25519 `did:key`.

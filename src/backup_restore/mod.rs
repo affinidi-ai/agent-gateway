@@ -1614,7 +1614,7 @@ mod tests {
         let target = TempDir::new().unwrap();
         extract_zip_bytes_to_dir(&zip_bytes, target.path()).expect("restore");
         let restored_dir = crate::vta::auth_did::auth_did_dir(target.path());
-        let next = ControlKey::generate_for(crate::config::vta::ControlKeyAlgorithm::MlDsa87);
+        let next = ControlKey::generate();
         crate::vta::auth_did::introduce_key(&restored_dir, &did, &key, "key-2", &next)
             .await
             .expect("the restored log takes its next entry");

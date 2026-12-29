@@ -243,8 +243,8 @@ peer that should accept it, add the context's DID to that connection with
 A token key's type decides the algorithm of every token it signs (RFC 9964): an Ed25519 key signs
 `EdDSA`, an ML-DSA-87 key (`mldsa87`) signs `ML-DSA-87`. Naming an ML-DSA-87 key as the signing
 key (`signing_key_id`, a `signing` block or **Rotate**) is the opt-in. It does not depend on the
-control key: a connection, or the `[vta]` block on a `did:key`, whose control key is Ed25519 signs
-with and publishes an ML-DSA-87 key it names, as one with an ML-DSA-87 control key does.
+control key: a connection, or the `[vta]` block, whose control key is Ed25519 signs with and
+publishes an ML-DSA-87 key it names.
 
 An ML-DSA-87 `did:key` is about 3.5 KB, so the issuer would not fit a token. An ML-DSA-87 token key
 must therefore be a verification method of a `did:webvh`, which is how the trust agent names such
@@ -255,8 +255,8 @@ the same key; otherwise it signs nothing with it. A trust agent also records the
 DID under `#key-N` ids the document need not list (its Ed25519 update key is `#key-0`), so a name
 alone does not say which key it is.
 
-An ML-DSA-87 key named by its trust agent record instead, such as the one the gateway provisions
-for a context (`…-issuer-mldsa87`, published as `{did}#mldsa87-0`), signs as its context's
+An ML-DSA-87 key named by its trust agent record instead, such as the one an earlier release
+provisioned for a context (`…-issuer-mldsa87`, published as `{did}#mldsa87-0`), signs as its context's
 `did:webvh`: the gateway reads the key's context from `keys/show`, verifies that context's DID log,
 and uses the `assertionMethod` carrying the key's public key as `kid`, with `iss: {did}`. A context
 with no `did:webvh`, or one that publishes no such method, signs nothing. A key the trust agent does
@@ -407,19 +407,14 @@ for the whole deployment by `[vta] context_did_method`:
   (`webvh/dids/rotate-keys`, an administrator's task) without changing the DID, so peers keep
   working.
 
-`[vta] context_key_algorithm` (`"ed25519"` or `"mldsa87"`, default `"ed25519"`) is the issuer key
-of a `did:webvh` context the gateway creates from then on, on every connection, independent of the
-control key. A context that already has a DID keeps its key: signing reads the key type the
-context holds. With `mldsa87` the context signs with ML-DSA-87: the gateway first mints an `mldsa87` key in
-the context (`keys/create/0.3`, the first version that lists `mldsa87`, derived from the trust agent's seed, since the trust agent mints no
-internal ML-DSA-87 key), then asks for the `did:webvh` with a document that lists only that key,
-under `assertionMethod` and `authentication`, as `#mldsa87-0`, a name no key the trust agent mints
-for the DID takes, and checks that the published document lists it. The trust agent still signs the
-log with an Ed25519 update key of its own, which it records as `#key-0`. With `ed25519` the gateway leaves the document to the trust agent, as before.
-An ML-DSA-87 context needs a trust agent that serves `keys/create/0.3`, `keys/sign-document/0.3`,
-`keys/sign-jws/0.3`, `keys/list/0.4` and `keys/show/0.3`; against one that does not, every credential and presentation it signs fails with
-`UnsupportedTaskType`. No released trust agent serves them yet, so the default stays `ed25519`: set
-`context_key_algorithm = "mldsa87"` only against a trust agent you know serves them.
+A context the gateway creates signs with an Ed25519 key, whatever its control key: for a
+`did:webvh` context the gateway leaves the document, and its key, to the trust agent. A context
+that already has a DID keeps its key, since signing reads the key type the context holds. A
+`did:webvh` context an earlier release created with an ML-DSA-87 key, which its document lists
+under `assertionMethod` and `authentication` as `#mldsa87-0`, therefore still signs with ML-DSA-87;
+it needs a trust agent that serves `keys/sign-document/0.3`, `keys/sign-jws/0.3`, `keys/list/0.4`
+and `keys/show/0.3`, and against one that does not, every credential and presentation it signs
+fails with `UnsupportedTaskType`.
 Such a context signs its tokens, including the fabric issuer attestation, with `ML-DSA-87`, and
 names its `did:webvh` as their issuer, so a peer verifies the attestation against that DID's key.
 A `did:key` context is always Ed25519: an ML-DSA-87 `did:key` is longer than a DID resolver or
@@ -487,12 +482,10 @@ means `did_key`), otherwise `did_webvh`, published at `/vta-auth/did.jsonl`.
 
 #### Control key algorithm
 
-A new control key is Ed25519 unless ML-DSA-87 is asked for. ML-DSA-87 needs a trust agent that
-accepts `mldsa87-jcs-2024` sign-ins and serves `keys/sign-document/0.3`. No released trust agent
-does yet, and a refused ML-DSA-87 sign-in has no fallback, so an ML-DSA-87 default would leave a
-fresh install unable to sign in. ML-DSA-87 is used only behind a `did:webvh`: an ML-DSA-87 public
-key is about 2.6 KB, so its `did:key` is too large for a trust agent's resolver and for request
-headers. An ML-DSA-87 key signs the sign-in and
+Every control key the gateway mints is Ed25519. An ML-DSA-87 control key an earlier release
+minted, which is always behind a `did:webvh` (an ML-DSA-87 public key is about 2.6 KB, so its
+`did:key` is too large for a trust agent's resolver and for request headers), keeps working until
+it is rotated. An ML-DSA-87 key signs the sign-in and
 every Trust Task with the `mldsa87-jcs-2024` cryptosuite (ML-DSA-87 over JCS, SHA-512, `proofValue`
 in base58btc); an Ed25519 key signs `eddsa-jcs-2022` as before. Its DID document declares it as a
 `Multikey` at `{did}#key-N`. A `did:webvh` log is signed with `eddsa-jcs-2022`, so an ML-DSA-87
@@ -537,33 +530,24 @@ lock; on a volume without file locks its repair waits for the next start or prom
 control key's log is appended to only under the `.did_log.lock` beside it: on a volume without
 file locks its rotation is refused.
 
-- A connection created through the API takes `"control_key_algorithm": "ed25519" | "mldsa87"`.
-  Absent, it is `ed25519`. `mldsa87` for a connection that would authenticate as a `did:key`
-  (`"control_identity": "did_key"`, or a gateway whose own DID names no domain) is refused with
-  `400` before a key is stored.
-- The `[vta]` block takes `control_key_algorithm = "ed25519" | "mldsa87"`. Absent, a key the
-  gateway mints is `ed25519`. `mldsa87` with `control_did_method = "did_key"` stops
-  startup. An ML-DSA-87 key whose `did:webvh` cannot be published leaves the connector unable to
-  start, instead of authenticating as a `did:key`.
+Every control key the gateway mints is Ed25519, for a connection and for the `[vta]` block, and
+nothing chooses another algorithm. A connection create whose body names `control_key_algorithm`
+is refused with `400`, and a `[vta]` block that sets `control_key_algorithm` or
+`context_key_algorithm` stops startup with an error that names the setting, whether or not the
+block is enabled: remove the setting.
 
-The key is stored with its algorithm: an Ed25519 key as its bare 64-character hex seed, as before,
-and an ML-DSA-87 key as `mldsa87:<seed>:<log key seed>`, in the secrets store for a connection and
-in the `auth_key_source` file or variable for the `[vta]` block. The setting only chooses the
-algorithm of a key the gateway mints; a stored key is always read as the algorithm it was stored
-with, so changing the setting never changes an existing key.
+The key is stored with its algorithm: an Ed25519 key as its bare 64-character hex seed, and an
+ML-DSA-87 key an earlier release minted as `mldsa87:<seed>:<log key seed>`, in the secrets store
+for a connection and in the `auth_key_source` file or variable for the `[vta]` block. A stored
+key is always read as the algorithm it was stored with, so a gateway holding an ML-DSA-87 key
+keeps signing in with it, with the `mldsa87-jcs-2024` cryptosuite, until a rotation, scheduled
+or on demand, replaces it with an Ed25519 key.
 
 A trust agent answers a sign-in whose cryptosuite it does not have exactly as it answers a proof
 that does not verify. When it refuses an ML-DSA-87 sign-in, verifying the connection fails with
 `VTA refused the ML-DSA-87 sign-in (HTTP …): this VTA may not support ML-DSA-87 control keys
 (mldsa87-jcs-2024), or has not granted this control DID`, the connection stays unusable, and the
 gateway never signs in with Ed25519 instead.
-
-> **Check the trust agent first.** Opt in to ML-DSA-87 with `control_key_algorithm = "mldsa87"`
-> (`[vta]`) or `"control_key_algorithm": "mldsa87"` (the connection) only against a trust agent
-> that verifies `mldsa87-jcs-2024`. A key already minted keeps its algorithm, so changing the
-> setting afterwards does not help: add the connection again with Ed25519, or give `[vta]` a new
-> key in its `auth_key_source`. An existing Ed25519 key moves to ML-DSA-87 by a rotation that asks
-> for it (below), once the trust agent accepts it.
 
 The trust agent resolves a published `did:webvh` on every authentication, so that path must be
 reachable from it and publicly resolvable: a trust agent's DID resolver blocks loopback and
@@ -703,10 +687,7 @@ control key** on the connection's row on Connections → Verifiable Trust Agent,
 Three steps, each saved on the connection record before the action that follows it, so a restart
 resumes the rotation instead of repeating it. A Standby node promoted to Active resumes the
 rotations it finds under way, and **Rotate control key** on a connection whose rotation is under way
-answers `409` and drives that rotation again. The connection's `control_key_state` reports
-`pqc_rotation_available`, derived when it is read and never stored: `true` when a rotation to
-ML-DSA-87 can be attempted now (a connection you added, enabled, connected, holding its key, with
-no rotation under way, on a gateway that can publish a `did:webvh` for it):
+answers `409` and drives that rotation again:
 
 1. **Introduce**: a log entry adds the new key to the DID document
    beside the old one. A trust agent re-reads a cached document that does not define the key a
@@ -715,8 +696,7 @@ no rotation under way, on a gateway that can publish a `did:webvh` for it):
    call that took the old token a moment earlier is retried once.
 3. **Retire**: a log entry removes the old key, and the old seed is deleted.
 
-The new key has the algorithm of the key it replaces, unless the request names another with
-`{"algorithm": "ed25519" | "mldsa87"}`. Each log entry is signed by the update key the entry before committed to (see
+The new key has the algorithm of the key it replaces, and the request names none. Each log entry is signed by the update key the entry before committed to (see
 [Update keys and pre-rotation](#update-keys-and-pre-rotation)); an entry of a log that predates
 pre-rotation is signed by the current key, or its Ed25519 update key for ML-DSA-87.
 
@@ -728,26 +708,16 @@ connection; **Cancel** (`POST …/control-key/rotate/cancel`) puts the old key b
 has happened. The request answers `200` when the rotation finished within 15 seconds, `202` while
 it carries on, `502` when it was rolled back. It is refused with `409` for a connection that is
 disabled or not connected, one already rotating, and `vta-bootstrap`, and on a gateway with no
-domain to publish a `did:webvh` under, where the connection keeps its Ed25519 key. A body that is
-not `{"algorithm": …}` with a known algorithm is refused with `400`.
+domain to publish a `did:webvh` under, where the connection keeps its key. The body must be empty
+or `{}`; any other body, one naming an `algorithm` included, is refused with `400`.
 
 A connection that authenticates as a `did:key` (created through the API with
-`"control_identity": "did_key"`) rotates only to ML-DSA-87 (`{"algorithm": "mldsa87"}`; without
-it the request is refused with `409`), and moves to a `did:webvh` on the same request, with no new
-grant:
+`"control_identity": "did_key"`) keeps its key: a rotation of it is refused with `409`.
 
-1. The gateway publishes a `did:webvh` for the connection declaring the current Ed25519 key as
-   `#key-1` and the new ML-DSA-87 key as `#key-2`.
-2. It saves the rotation as `swapping`, then sends `acl/swap-key` once through the connection's
-   session, from the `did:key` to the `did:webvh`, with a link proof (an EdDSA JWS) signed by
-   `#key-1`. The trust agent resolves the `did:webvh` to check that proof and moves the grant
-   exactly as it is.
-3. The connection now authenticates as the `did:webvh`; switch and retire follow as above, so it
-   ends with only the ML-DSA-87 key published. The `did:webvh`'s first entry is signed by
-   a fresh update key, not `#key-1`, and commits to the next one, as in
-   [Update keys and pre-rotation](#update-keys-and-pre-rotation).
-
-A swap the trust agent refuses (`400`, `401`, `403`) takes the `did:webvh` down, deletes the new
+An earlier release could move such a connection to a `did:webvh` on a rotation to ML-DSA-87: it
+published a `did:webvh` declaring the Ed25519 key as `#key-1` and the new key as `#key-2`, saved
+the rotation as `swapping`, and sent `acl/swap-key` once, from the `did:key` to the `did:webvh`,
+with a link proof signed by `#key-1`. A move it left under way is still settled. A swap the trust agent refuses (`400`, `401`, `403`) takes the `did:webvh` down, deletes the new
 seed and leaves the connection on its `did:key` (`502`). Any other answer may follow an applied
 swap, so the rotation stays `swapping` and the next attempt signs in to find out. It signs in as the
 `did:key` first: accepted means the grant did not move, and the move is undone. Refused, it signs in
@@ -758,13 +728,6 @@ refused the `did:webvh` stays published, the rotation stays `swapping` with the 
 `connection_key_switch_timeout_secs` has passed; after that it is left for the next
 **Rotate control key** or restart. A rotation that is `swapping` cannot be cancelled.
 
-`GET /v1/vta/connections` reports, for a connection whose control key is in the secrets store,
-`control_key_state.control_key_algorithm`: the algorithm of that key (`ed25519` or `mldsa87`). It
-is derived when the connection is shown, from the key's public half (its `did:key`, or the key its
-published `did:webvh` declares), never by reading the secret, and never stored. When `pqc_rotation_available` is `true`
-and the algorithm is not `mldsa87`, the connection's row asks a key management editor to
-**Rotate key to be PQC safe**, which rotates with `{"algorithm": "mldsa87"}`.
-
 ### The `[vta]` block's control key
 
 The gateway rotates the `[vta]` block's control key while it runs when it holds that key in a file
@@ -773,11 +736,8 @@ The gateway rotates the `[vta]` block's control key while it runs when it holds 
 - Behind a `did:key` (`control_did_method = "did_key"`, no `auth_did`), it moves the access entry
   to a new Ed25519 `did:key` with `acl/swap-key`, as below.
 - Behind the `did:webvh` the gateway publishes at `/vta-auth/did.jsonl`, it keeps the DID and
-  replaces the key inside it with a new key of the algorithm the request names
-  (`{"algorithm": "ed25519" | "mldsa87"}`), else of `control_key_algorithm` when it is set, else
-  of the current key's algorithm. A scheduled rotation always keeps the current key's algorithm,
-  so it never undoes a move to ML-DSA-87 made on demand; moving between algorithms is an
-  on-demand rotation. This is as for a
+  replaces the key inside it with a new Ed25519 key, whatever the algorithm of the current one,
+  on demand and on a schedule alike. The request names no algorithm. This is as for a
   connection you added: a log entry adds the new key beside the current one, the running client
   signs in with it, the new key is saved over the old one in the key file and a log entry retires
   the old one. Both entries are signed by pre-rotated update keys. A refused sign-in puts the current key back as the only one published, and nothing
@@ -791,10 +751,8 @@ The gateway rotates the `[vta]` block's control key while it runs when it holds 
 It is refused with `409` and the reason when the key cannot be rotated here: a key from
 `env://` or one generated at each start has nowhere to keep a new key, a `did:webvh` the
 operator hosts (`auth_did`) is rotated where it is published, and a `did:key` rotates only to
-another Ed25519 `did:key`, so `{"algorithm": "mldsa87"}` is refused for it.
-`GET /v1/vta/status` reports `control_key.pqc_rotation_available`, derived when it is read:
-`true` only behind the `did:webvh` the gateway publishes, on the active node, with no rotation
-running and none in the last 10 minutes (when an on-demand rotation would answer `429`).
+another Ed25519 `did:key`. A request body other than empty or `{}`, one naming an `algorithm`
+included, is refused with `400`.
 
 - **On demand**: the **Rotate control key** button on the tab's Control key card, or
   `POST /v1/vta/control-key/rotate` (`key_management.edit`). It answers `404` when `[vta]` holds
@@ -807,9 +765,10 @@ running and none in the last 10 minutes (when an on-demand rotation would answer
   after three failures in a row.
 
 **The `did:webvh` log has a size budget.** Each rotation behind a `did:webvh` adds two entries,
-and each entry carries the whole document: a rotation between ML-DSA-87 keys adds about 13.5 KB.
-A resolver fetches at most 200 KiB of log (the `didwebvh-rs` cap), so a log allows about 14 such
-rotations: about 3.5 years on a 90-day schedule, about a year on a monthly one. From 75% of the
+and each entry carries the whole document: a rotation between Ed25519 keys adds about 2.8 KB.
+A resolver fetches at most 200 KiB of log (the `didwebvh-rs` cap), so a fresh log allows about 70
+rotations: about 17 years on a 90-day schedule, about 6 years on a monthly one. A log that holds
+ML-DSA-87 keys from an earlier release grew about 13.5 KB a rotation, so it has less room left. From 75% of the
 budget every entry written logs `did_log_nearly_full` (`vta_audit`) and the status reports
 `control_key.did_log_nearly_full: true`. A rotation, scheduled or on demand, whose entries would
 pass the budget is refused before anything is written (`409`, "log nearly full; move the
@@ -828,10 +787,8 @@ Standby sharing storage leaves the pending key alone, since the Active node may 
 
 `vta_control_key_rotation.json`, beside the key file, records when the gateway began holding the
 key and when it last rotated. `GET /v1/vta/status` reports it as
-`control_key: {control_did, control_key_algorithm, rotated_at?, next_rotation_at?, rotation_days,
-pqc_rotation_available, did_log_nearly_full}`, or `null` when the gateway holds no key it can rotate;
-`control_key_algorithm` is the algorithm of the key it signs in with now (`ed25519` or `mldsa87`).
-A `did:webvh` rotation keeps `control_did`. Each rotation logs `vta_control_key_rotated` (old and new DID, what
+`control_key: {control_did, rotated_at?, next_rotation_at?, rotation_days, did_log_nearly_full}`,
+or `null` when the gateway holds no key it can rotate. A `did:webvh` rotation keeps `control_did`. Each rotation logs `vta_control_key_rotated` (old and new DID, what
 triggered it) on the `vta_audit` target. After restoring a backup taken before the last rotation,
 print the stored key's DID with `agent-gateway --vta-print-control-did` (the `auth_key_source`
 file, or the appliance's stored key when `[vta]` names none), grant that DID on the

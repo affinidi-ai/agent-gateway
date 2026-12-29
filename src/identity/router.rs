@@ -124,8 +124,7 @@ async fn ensure_appliance_vta_identity(
     let storage = vc_issuer
         .get_storage_path()
         .await;
-    let algorithm = crate::vta::appliance_control_key_algorithm(&config);
-    match crate::vta::ensure_appliance_control_key(&storage, algorithm).await {
+    match crate::vta::ensure_appliance_control_key(&storage).await {
         Ok(_) => crate::vta::with_default_control_key_source(config, &storage),
         Err(e) => {
             tracing::warn!(
@@ -231,8 +230,7 @@ async fn ensure_vta_auth_did(
         .get_storage_path()
         .await;
 
-    let algorithm = crate::vta::appliance_control_key_algorithm(&config);
-    let control_key = match crate::vta::build_control_key_material(&config, algorithm).await {
+    let control_key = match crate::vta::build_control_key_material(&config).await {
         Ok(key) => key,
         Err(e) => {
             tracing::warn!(error = %e.log_detail(), "could not source the VTA control key to publish an auth DID");
@@ -1394,13 +1392,6 @@ pub async fn create_identity_api_router(
                 "/v1/gateways/{id}",
                 peer_gate(
                     put(crate::gateways::handlers::update_gateway::<crate::gateways::FileSystemGatewayStore>),
-                    Feature::GatewaysEdit,
-                ),
-            )
-            .route(
-                "/v1/gateways/{id}/didcomm/ml-kem",
-                peer_gate(
-                    post(crate::gateways::handlers::add_gateway_ml_kem_keys::<crate::gateways::FileSystemGatewayStore>),
                     Feature::GatewaysEdit,
                 ),
             )

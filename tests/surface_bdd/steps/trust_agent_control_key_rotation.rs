@@ -44,11 +44,11 @@ async fn trust_agent_that_knows_a_webvh_gateway(world: &mut SurfaceWorld) {
     trust_agent(world, Behaviour::Accepting, "did_webvh").await;
 }
 
-#[given("the gateway is set to mint ML-DSA-87 control keys")]
-async fn gateway_mints_ml_dsa_87_control_keys(world: &mut SurfaceWorld) {
-    world
-        .surface_config
-        .control_key_algorithm = Some("mldsa87");
+/// The control key file holds an ML-DSA-87 key, as an earlier release could mint one.
+#[given("the gateway holds a stored ML-DSA-87 control key")]
+async fn gateway_holds_a_stored_ml_dsa_87_control_key(world: &mut SurfaceWorld) {
+    let path = agent(world).control_key_path();
+    std::fs::write(path, format!("mldsa87:{}:{}", "11".repeat(32), "22".repeat(32))).expect("store the key");
 }
 
 #[given("the trust agent does not take a new key inside the gateway's did:webvh")]
@@ -89,13 +89,6 @@ async fn operator_lists_trust_agent_connections(world: &mut SurfaceWorld) {
 #[when("the operator rotates the control key")]
 async fn operator_rotates_the_control_key(world: &mut SurfaceWorld) {
     let response = send(world, Method::POST, "/v1/vta/control-key/rotate", None).await;
-    world.admin_response = Some(response);
-}
-
-#[when("the operator rotates the control key to ML-DSA-87")]
-async fn operator_rotates_the_control_key_to_ml_dsa_87(world: &mut SurfaceWorld) {
-    let body = serde_json::json!({ "algorithm": "mldsa87" });
-    let response = send(world, Method::POST, "/v1/vta/control-key/rotate", Some(&body)).await;
     world.admin_response = Some(response);
 }
 
@@ -185,9 +178,17 @@ async fn trust_agent_refused_no_sign_in(world: &mut SurfaceWorld) {
     assert_eq!(agent(world).refused_sign_ins(), 0, "the gateway signed in as a key that no longer holds the entry");
 }
 
-#[then("the status offers a rotation to ML-DSA-87")]
-async fn status_offers_a_rotation_to_ml_dsa_87(world: &mut SurfaceWorld) {
-    assert_eq!(status(world)["control_key"]["pqc_rotation_available"], true, "{}", status(world));
+#[then("the status offers no rotation to post-quantum keys")]
+async fn status_offers_no_post_quantum_rotation(world: &mut SurfaceWorld) {
+    let control_key = &status(world)["control_key"];
+    assert!(control_key.is_object(), "{}", status(world));
+    assert!(
+        control_key
+            .get("pqc_rotation_available")
+            .is_none(),
+        "{}",
+        status(world)
+    );
 }
 
 #[then("the trust agent was asked to move nothing")]
@@ -201,12 +202,6 @@ async fn trust_agent_was_asked_to_move_nothing(world: &mut SurfaceWorld) {
     );
 }
 
-#[then("the status does not offer a rotation to ML-DSA-87")]
-async fn status_does_not_offer_a_rotation_to_ml_dsa_87(world: &mut SurfaceWorld) {
-    let response = send(world, Method::GET, "/v1/vta/status", None).await;
-    assert_eq!(response.body["control_key"]["pqc_rotation_available"], false, "{}", response.body);
-}
-
 #[then("the status shows the control key was rotated just now")]
 async fn status_shows_rotated_just_now(world: &mut SurfaceWorld) {
     let control_key = &status(world)["control_key"];
@@ -218,13 +213,16 @@ async fn status_shows_rotated_just_now(world: &mut SurfaceWorld) {
     assert!(age < chrono::Duration::minutes(1) && age > chrono::Duration::minutes(-1), "{age}");
 }
 
-#[then(expr = "the status names the control key's algorithm as {string}")]
-async fn status_names_control_key_algorithm(
-    world: &mut SurfaceWorld,
-    algorithm: String,
-) {
+#[then("the status names no control key algorithm")]
+async fn status_names_no_control_key_algorithm(world: &mut SurfaceWorld) {
     let control_key = &status(world)["control_key"];
-    assert_eq!(control_key["control_key_algorithm"], algorithm.as_str(), "{control_key}");
+    assert!(control_key["control_did"].is_string(), "{control_key}");
+    assert!(
+        control_key
+            .get("control_key_algorithm")
+            .is_none(),
+        "{control_key}"
+    );
 }
 
 #[then(expr = "the next rotation is due in {int} days")]
@@ -377,7 +375,7 @@ async fn published_log_is_nearly_full(world: &mut SurfaceWorld) {
         .expect("open the log");
     std::io::Write::write_all(
         &mut log,
-        "\n".repeat(200_000usize.saturating_sub(len))
+        "\n".repeat(203_000usize.saturating_sub(len))
             .as_bytes(),
     )
     .expect("pad the log");
@@ -422,12 +420,12 @@ async fn keeps_its_did_webvh(world: &mut SurfaceWorld) {
     assert!(agent.swaps().is_empty(), "the access entry did not move");
 }
 
-#[then("the gateway's did:webvh declares only a new ML-DSA-87 key, which the trust agent took")]
-async fn declares_only_a_new_ml_dsa_87_key(world: &mut SurfaceWorld) {
+#[then("the gateway's did:webvh declares only a new Ed25519 key, which the trust agent took")]
+async fn declares_only_a_new_ed25519_key(world: &mut SurfaceWorld) {
     let keys = published_keys(world).await;
     assert_eq!(keys.len(), 1, "{keys:?}");
     assert_eq!(keys[0].0, "key-2", "{keys:?}");
-    assert!(is_ml_dsa_87(&keys[0].1), "{keys:?}");
+    assert!(keys[0].1.starts_with("z6Mk"), "an Ed25519 multikey: {keys:?}");
     assert_eq!(
         agent(world)
             .signed_in_as()
@@ -467,15 +465,33 @@ async fn still_declares_only_its_first_key(world: &mut SurfaceWorld) {
     );
 }
 
-#[then(expr = "the VP Audit Log records the control key rotated from {string} to {string}")]
-async fn audit_log_records_the_rotation_algorithms(
-    world: &mut SurfaceWorld,
-    previous: String,
-    current: String,
-) {
-    crate::steps::trust_agent_security_records::security_record(world, "trust_agent_control_key_rotated", |rotated| {
-        rotated["previous_control_key_algorithm"] == previous.as_str()
-            && rotated["control_key_algorithm"] == current.as_str()
-    })
+#[then("the gateway signed in to the trust agent with its stored ML-DSA-87 key")]
+async fn signed_in_with_its_stored_ml_dsa_87_key(world: &mut SurfaceWorld) {
+    let keys = published_keys(world).await;
+    assert_eq!(keys.len(), 1, "{keys:?}");
+    assert_eq!(keys[0].0, "key-1", "{keys:?}");
+    assert!(is_ml_dsa_87(&keys[0].1), "{keys:?}");
+    let agent = agent(world);
+    assert!(
+        agent
+            .signed_in_as()
+            .contains(&"key-1".to_string()),
+        "signed in as {:?}, refused {}",
+        agent.signed_in_as(),
+        agent.refused_sign_ins()
+    );
+    assert_eq!(agent.refused_sign_ins(), 0);
+}
+
+#[then("the VP Audit Log records the control key rotation without a key algorithm")]
+async fn audit_log_records_the_rotation_without_an_algorithm(world: &mut SurfaceWorld) {
+    let rotated = crate::steps::trust_agent_security_records::security_record(
+        world,
+        "trust_agent_control_key_rotated",
+        |rotated| rotated["outcome"] == "rotated",
+    )
     .await;
+    for field in ["previous_control_key_algorithm", "control_key_algorithm"] {
+        assert!(rotated.get(field).is_none(), "{rotated}");
+    }
 }
