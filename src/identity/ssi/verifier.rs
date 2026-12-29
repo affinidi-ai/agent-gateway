@@ -154,8 +154,11 @@ impl CompositeResolver {
             .resolve(did.as_str())
             .await
             .map_err(|e| resolution::Error::Internal(e.to_string()))?;
-        let doc_bytes =
-            serde_json::to_vec(&resolve_result.doc).map_err(|e| resolution::Error::Internal(e.to_string()))?;
+        let document =
+            serde_json::to_value(&resolve_result.doc).map_err(|e| resolution::Error::Internal(e.to_string()))?;
+        super::di_jcs::ensure_keys_are_short_enough_to_decode(&document)
+            .map_err(|e| resolution::Error::Internal(e.to_string()))?;
+        let doc_bytes = serde_json::to_vec(&document).map_err(|e| resolution::Error::Internal(e.to_string()))?;
         let output = resolution::Output::new(
             doc_bytes,
             document::Metadata::default(),
@@ -1101,6 +1104,28 @@ async fn documents_for_ssi(
     Ok((vp_for_ssi, vcs_for_ssi))
 }
 
+/// The longest `proofValue` or `jws` the gateway decodes. Decoding base58 takes time in proportion to
+/// the square of its length. The longest signature of an accepted format, ML-DSA-87, takes about
+/// 6,320 characters.
+const MAX_SIGNATURE_TEXT_BYTES: usize = 8 * 1024;
+
+/// Refuses a proof whose signature is longer than [`MAX_SIGNATURE_TEXT_BYTES`], before it is decoded.
+fn check_signature_length(
+    proof: &Value,
+    what: &str,
+) -> Result<()> {
+    for member in ["proofValue", "jws"] {
+        anyhow::ensure!(
+            proof
+                .get(member)
+                .and_then(Value::as_str)
+                .is_none_or(|signature| signature.len() <= MAX_SIGNATURE_TEXT_BYTES),
+            "{what} has a signature longer than the {MAX_SIGNATURE_TEXT_BYTES} bytes the gateway decodes"
+        );
+    }
+    Ok(())
+}
+
 /// The most credentials a presentation may carry.
 const MAX_PRESENTATION_CREDENTIALS: usize = 16;
 /// The most proofs a credential may carry, as many as a presentation may.
@@ -1410,6 +1435,7 @@ impl LocalVerifier {
             };
             for proof in proofs {
                 verify_vc_proof_dates(proof, &what)?;
+                check_signature_length(proof, &what)?;
             }
         }
 
@@ -1427,6 +1453,7 @@ impl LocalVerifier {
         super::vp_replay::check_proof_count(proofs.len())?;
         for proof in &proofs {
             verify_vp_proof_lifetime(proof).map_err(|error| VpLifetimeRefusal(format!("{error:#}")))?;
+            check_signature_length(proof, "VP")?;
         }
         let replay_keys = proofs
             .iter()
@@ -3193,6 +3220,39 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn refuses_a_presentation_whose_signature_is_too_long_to_decode() {
+        let f = fixture().await;
+        for (member, prefix) in [("proofValue", "z"), ("jws", "")] {
+            let (mut vp, _) = mint_vp().await;
+            let proof = first_proof_mut(&mut vp)
+                .as_object_mut()
+                .expect("a proof");
+            proof.remove("proofValue");
+            proof.insert(member.to_string(), json!(format!("{prefix}{}", "2".repeat(8 * 1024 + 1))));
+
+            let Err(refusal) = verify(&f, &vp).await else {
+                panic!("a {member} no accepted format has is refused");
+            };
+
+            assert!(refusal.contains("VP has a signature longer than the 8192 bytes"), "{member}: {refusal}");
+        }
+    }
+
+    #[tokio::test]
+    async fn refuses_a_credential_whose_signature_is_too_long_to_decode() {
+        let f = fixture().await;
+        let mut credential = issue_vc(&f, &f.holder_did).await;
+        first_proof_mut(&mut credential)["proofValue"] = json!(format!("z{}", "2".repeat(8 * 1024)));
+        let vp = present(&f.holder_key, &f.holder_did, vec![credential]).await;
+
+        let Err(refusal) = verify(&f, &vp).await else {
+            panic!("a credential with such a signature is refused");
+        };
+
+        assert!(refusal.contains("VC[0] has a signature longer than the 8192 bytes"), "{refusal}");
+    }
+
     /// `document` with its first proof made an EIP-712 one that declares a member type of `depth`
     /// nested arrays.
     fn with_nested_eip712_type(
@@ -4587,6 +4647,51 @@ mod tests {
             client: verifier_with(&[issuer]).await,
             vp,
             vc,
+        }
+    }
+
+    #[tokio::test]
+    async fn refuses_a_signer_whose_did_document_holds_a_key_too_long_to_decode() {
+        let issuer_key = JWK::generate_ed25519().unwrap();
+        let (issuer_did, document) = did_web_signer(&issuer_key, &["assertionMethod"]);
+        let holder_key = JWK::generate_ed25519().unwrap();
+        let holder_did = two_key_peer_did(&holder_key);
+        let f = Fixture {
+            issuer_config: signer_config(&issuer_did, &issuer_key),
+            issuer_did: issuer_did.clone(),
+            holder_key,
+            holder_did,
+            verifier: LocalVerifier::new(verifier_with(&[]).await),
+        };
+        let long = "2".repeat(100_000);
+        let keys = [
+            json!({ "type": "Multikey", "publicKeyMultibase": format!("z{long}") }),
+            json!({ "type": "JsonWebKey2020", "publicKeyJwk": { "kty": "RSA", "e": "AQAB", "n": long } }),
+        ];
+        for key in keys {
+            let mut document = serde_json::to_value(&document).unwrap();
+            let method = &mut document["verificationMethod"][0];
+            *method = json!({ "id": method["id"], "controller": method["controller"] });
+            method
+                .as_object_mut()
+                .unwrap()
+                .extend(
+                    key.as_object()
+                        .unwrap()
+                        .clone(),
+                );
+            let client = verifier_with(&[(issuer_did.clone(), serde_json::from_value(document).unwrap())]).await;
+            for cryptosuite in ["eddsa-rdfc-2022", "eddsa-jcs-2022"] {
+                let mut credential = issue_vc(&f, &f.holder_did).await;
+                first_proof_mut(&mut credential)["cryptosuite"] = json!(cryptosuite);
+                let vp = present(&f.holder_key, &f.holder_did, vec![credential]).await;
+
+                let Err(refusal) = verify_under(&client, &vp).await else {
+                    panic!("{cryptosuite}: a signer with such a key is refused");
+                };
+
+                assert!(refusal.contains("has a key longer than the 8192 bytes"), "{cryptosuite}: {refusal}");
+            }
         }
     }
 

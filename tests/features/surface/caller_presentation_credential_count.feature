@@ -2,7 +2,7 @@ Feature: Caller presentation size and credential count
   A caller's presentation may take at most 256 KiB written as JSON and carry at most 16
   credentials, each with at most 4 proofs and 8 status entries. A presentation that is larger or
   carries more is refused before any credential in it is verified, like a bad signature, so the
-  request carries no caller identity.
+  request carries no caller identity. So is one whose signature is longer than any accepted format's.
 
   Background:
     Given an A2A surface targeting managed agent "bravo"
@@ -31,3 +31,14 @@ Feature: Caller presentation size and credential count
     Then the response status is 403
     And managed agent "bravo" was not called
     And the gateway answered the presentation within 2 seconds
+
+  Scenario Outline: A presentation whose signature is too long to decode is refused at once
+    When the caller sends a request with a presentation whose <document> has a signature of 200000 characters
+    Then the response status is 403
+    And managed agent "bravo" was not called
+    And the gateway answered the presentation within 2 seconds
+
+    Examples:
+      | document     |
+      | presentation |
+      | credential   |

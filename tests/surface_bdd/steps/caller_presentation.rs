@@ -722,6 +722,29 @@ async fn caller_sends_presentation_with_many_receivers(
     send_timed_presentation(world, presentation).await;
 }
 
+#[when(
+    regex = r"^the caller sends a request with a presentation whose (presentation|credential) has a signature of (\d+) characters$"
+)]
+async fn caller_sends_presentation_with_a_long_signature(
+    world: &mut SurfaceWorld,
+    document: String,
+    length: usize,
+) {
+    let receiver = access_point_origin(world).await;
+    let mut presentation = presentation_signer(world)
+        .present_own_credential_in_jcs_whose_subject_carries_addressed_to(
+            &receiver,
+            ("https://vocab.example/name", json!("alpha")),
+        )
+        .await;
+    let signed = match document.as_str() {
+        "presentation" => &mut presentation,
+        _ => &mut presentation["verifiableCredential"][0],
+    };
+    signed["proof"]["proofValue"] = json!(format!("z{}", "2".repeat(length - 1)));
+    send_timed_presentation(world, presentation).await;
+}
+
 async fn send_timed_presentation(
     world: &mut SurfaceWorld,
     presentation: Value,

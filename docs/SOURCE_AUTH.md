@@ -1819,6 +1819,11 @@ credential and proofs, and is checked before the binding presentation is verifie
 request passes through adds its own credential, so a binding of 15 credentials is passed on by the
 first gateway and gives no binding at the next.
 
+A signature (`proofValue` or `jws`) on a presentation or credential may take at most 8 KiB, and so
+may each text in the verification methods of a DID document the gateway fetches to verify one, since
+decoding base58 takes time in proportion to the square of its length. A longer one is refused before it
+is decoded. An ML-DSA-87 signature takes about 6,320 characters and its public key about 3,550.
+
 Before it canonicalises a presentation or credential signed in an RDF-canonicalised format
 (`eddsa-rdfc-2022` and the other `ssi` formats; not the JCS ones), the gateway runs the same
 canonicalisation on each graph `ssi` builds for it, counting its steps: the document without its

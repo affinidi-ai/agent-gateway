@@ -137,6 +137,7 @@ impl GatewayVmResolver {
             .await
             .map_err(|e| anyhow::anyhow!("resolve {did}: {e}"))?;
         let doc = serde_json::to_value(&resolved.doc).context("serialize DID document")?;
+        ensure_keys_are_short_enough_to_decode(&doc)?;
         if !relationship_lists(&doc, purpose, vm) {
             anyhow::bail!("DID document for {did} does not list {vm} under {purpose}");
         }
@@ -145,6 +146,41 @@ impl GatewayVmResolver {
         public_key_from_method(&method, vm).map_err(|e| anyhow::anyhow!("{e}"))
     }
 }
+
+/// The members of a DID document that can hold a verification method: `verificationMethod`, and
+/// every relationship a proof can use, which may embed one.
+const METHOD_SECTIONS: &[&str] =
+    &["verificationMethod", "authentication", "assertionMethod", "capabilityInvocation", "capabilityDelegation"];
+
+/// Refuses a DID document with a verification method holding a text longer than
+/// [`MAX_KEY_TEXT_BYTES`], before any key in it is decoded. The document's owner chooses its
+/// keys, and decoding base58 takes time in proportion to the square of its length.
+pub(super) fn ensure_keys_are_short_enough_to_decode(document: &Value) -> Result<()> {
+    fn holds_long_text(value: &Value) -> bool {
+        match value {
+            Value::String(text) => text.len() > MAX_KEY_TEXT_BYTES,
+            Value::Array(items) => items
+                .iter()
+                .any(holds_long_text),
+            Value::Object(members) => members
+                .values()
+                .any(holds_long_text),
+            _ => false,
+        }
+    }
+    anyhow::ensure!(
+        !METHOD_SECTIONS
+            .iter()
+            .filter_map(|section| document.get(section))
+            .any(holds_long_text),
+        "the DID document has a key longer than the {MAX_KEY_TEXT_BYTES} bytes the gateway decodes"
+    );
+    Ok(())
+}
+
+/// The longest text a DID document's verification method may hold. An ML-DSA-87 public key, the
+/// longest the gateway accepts, takes about 3,550 characters.
+const MAX_KEY_TEXT_BYTES: usize = 8 * 1024;
 
 /// The verification relationships a Data Integrity proof's `proofPurpose` can name.
 const PROOF_RELATIONSHIPS: &[&str] =
@@ -196,12 +232,7 @@ fn find_verification_method(
         id == vm || fragment.is_some_and(|f| id.strip_prefix('#') == Some(f))
     };
 
-    // Embedded methods can appear under `verificationMethod` or inline in any
-    // relationship array, so all of them are searched.
-    const SECTIONS: &[&str] =
-        &["verificationMethod", "authentication", "assertionMethod", "capabilityInvocation", "capabilityDelegation"];
-
-    for section in SECTIONS {
+    for section in METHOD_SECTIONS {
         let entries = doc
             .get(section)
             .and_then(|s| s.as_array());
