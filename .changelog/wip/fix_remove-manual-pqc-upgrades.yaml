@@ -14,15 +14,22 @@ changes:
         feature flag instead of a per-connection action. Connection points already moved keep
         their ML-KEM keys and keep working.
     - timestamp: '2026-12-29T15:00:00Z'
-      title: Remove the manual rotation of trust agent control keys to ML-DSA-87
+      title: Remove the manual ML-DSA-87 choice for trust agent control and context keys
       description: >-
         The Verifiable Trust Agent tab no longer shows Rotate key to be PQC safe on the control
         key card or on a connection's row, `GET /v1/vta/status` and `GET /v1/vta/connections` no
         longer report `pqc_rotation_available`, and `POST /v1/vta/control-key/rotate` and
         `POST /v1/vta/connections/{id}/control-key/rotate` no longer take an `algorithm`: a body
         naming one is refused with `400`, and an empty body or `{}` rotates as before. A
-        connection on a `did:key` can no longer be moved to a `did:webvh` by a rotation.
-        Post-quantum control keys will come from a gateway-wide feature flag instead of a
-        per-key action.
+        connection on a `did:key` can no longer be moved to a `did:webvh` by a rotation. The
+        `[vta]` settings `control_key_algorithm` and `context_key_algorithm` are removed: a block
+        that sets either stops startup with an error naming it, whether or not it is enabled, and
+        `POST /v1/vta/connections` refuses a body naming `control_key_algorithm` with `400`. Every
+        control key and context key the gateway mints is Ed25519, and every rotation, scheduled
+        or on demand, mints an Ed25519 key; a stored ML-DSA-87 control key keeps signing in until
+        it is rotated, and ML-DSA-87 token and context keys keep signing. `GET /v1/vta/status`,
+        `GET /v1/vta/connections` and the control key rotation audit record no longer report a
+        control key algorithm. Post-quantum keys will come from a gateway-wide feature flag
+        instead of a per-key choice.
   security: []
   breaking: []

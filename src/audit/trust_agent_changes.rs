@@ -57,8 +57,6 @@ pub fn details(actor: Actor) -> TrustAgentChangeDetails {
         outcome: None,
         previous_control_did: None,
         control_did: None,
-        previous_control_key_algorithm: None,
-        control_key_algorithm: None,
         acknowledge_signing_users: None,
         acknowledge_stranded_agents: None,
         chain: None,
@@ -237,14 +235,12 @@ pub fn signing_key_rotated(
     change("trust_agent_signing_key_rotated", record, DelegationAuditAction::TrustAgentSigningKeyRotated);
 }
 
-/// The DIDs and key algorithms a control key rotation moved between: public
-/// identifiers, never keys.
+/// The DIDs a control key rotation moved between: public identifiers, never
+/// keys.
 #[derive(Debug, Clone, Default)]
 pub struct ControlDids {
     pub previous: Option<String>,
     pub current: Option<String>,
-    pub previous_algorithm: Option<crate::config::vta::ControlKeyAlgorithm>,
-    pub algorithm: Option<crate::config::vta::ControlKeyAlgorithm>,
 }
 
 /// A control key rotation by `actor`: of `connection`, or of the `[vta]` block when `None`.
@@ -262,8 +258,6 @@ pub fn control_key_rotated(
     record.outcome = Some(outcome);
     record.previous_control_did = dids.previous;
     record.control_did = dids.current;
-    record.previous_control_key_algorithm = dids.previous_algorithm;
-    record.control_key_algorithm = dids.algorithm;
     change("trust_agent_control_key_rotated", record, DelegationAuditAction::TrustAgentControlKeyRotated);
 }
 
@@ -552,8 +546,6 @@ mod tests {
                 ControlDids {
                     previous: Some("did:key:z6Mkold".to_string()),
                     current: Some("did:key:z6Mknew".to_string()),
-                    previous_algorithm: Some(crate::config::vta::ControlKeyAlgorithm::MlDsa87),
-                    algorithm: Some(crate::config::vta::ControlKeyAlgorithm::Ed25519),
                 },
             );
             control_key_rotated(
@@ -572,8 +564,18 @@ mod tests {
         );
         assert_eq!(appliance["outcome"], "rotated");
         assert_eq!(appliance["previous_control_did"], "did:key:z6Mkold");
-        assert_eq!(appliance["previous_control_key_algorithm"], "mldsa87");
-        assert_eq!(appliance["control_key_algorithm"], "ed25519");
+        assert!(
+            appliance
+                .get("previous_control_key_algorithm")
+                .is_none(),
+            "{appliance}"
+        );
+        assert!(
+            appliance
+                .get("control_key_algorithm")
+                .is_none(),
+            "{appliance}"
+        );
         let (category, connection) = stored(&records[1]);
         assert_eq!(connection["connection_id"], "c-1");
         assert_eq!(connection["outcome"], "rolled_back");

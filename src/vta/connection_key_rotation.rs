@@ -17,11 +17,13 @@
 //! behind a remote resolver can lag) and then rolled back: the old key is the
 //! only one left, signing never stopped, and nothing falls back to local signing.
 //!
-//! The new key has the algorithm of the key it replaces unless the rotation
-//! names one. A rotation to ML-DSA-87 of a connection that authenticates as a
-//! `did:key` first moves it to a `did:webvh`:
-//! the gateway publishes one declaring the old key as `#key-1` and the new key
-//! as `#key-2`, then moves the grant to it with `acl/swap-key`, sent once with a
+//! The new key is Ed25519, whatever the algorithm of the key it replaces. A
+//! connection on a `did:key` keeps its key.
+//!
+//! An earlier release could move a connection from its `did:key` to a
+//! `did:webvh`, and a move it left under way is still carried out: the gateway
+//! publishes a `did:webvh` declaring the old key as `#key-1` and the new key as
+//! `#key-2`, then moves the grant to it with `acl/swap-key`, sent once with a
 //! link proof signed by `#key-1`. The swap is the introduce step; switch and
 //! retire follow as above. A swap the trust agent refuses takes the DID down
 //! and leaves the connection on its `did:key`. A swap whose answer was lost is
@@ -41,7 +43,6 @@ use super::connections::{ControlKeyRotation, RotationPhase, VtaConnection, VtaCo
 use super::control_key::{ControlKey, SignerKeyProvider};
 use super::error::VtaError;
 use super::registry::ConnectionClients;
-use crate::config::vta::ControlKeyAlgorithm;
 use crate::secrets::{CreateSecretRequest, SecretsStore};
 
 /// Time, so the retry waits do not need a real clock in tests.
@@ -91,13 +92,6 @@ pub struct RotationView {
     pub control_key_rotated_at: Option<DateTime<Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
-}
-
-/// The algorithm of the key a rotation replaces and of the key it mints.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RotationAlgorithms {
-    pub previous: ControlKeyAlgorithm,
-    pub next: ControlKeyAlgorithm,
 }
 
 pub fn view_of(connection: &VtaConnection) -> RotationView {
@@ -336,15 +330,13 @@ impl ConnectionKeyRotator {
         }
     }
 
-    /// Check the connection can be rotated and store the new key, of
-    /// `algorithm` or else of the current key's algorithm. Nothing is published
-    /// yet; call [`drive`](Self::drive) to carry it out.
+    /// Check the connection can be rotated and store the new Ed25519 key.
+    /// Nothing is published yet; call [`drive`](Self::drive) to carry it out.
     pub async fn start(
         &self,
         id: &str,
         user: Option<&str>,
-        algorithm: Option<ControlKeyAlgorithm>,
-    ) -> Result<RotationAlgorithms, StartError> {
+    ) -> Result<(), StartError> {
         let _running = Running::begin(&self.running, id).ok_or(StartError::Busy)?;
         let mut connection = self
             .load(id)
@@ -371,67 +363,33 @@ impl ConnectionKeyRotator {
             .control_key_ref
             .clone()
             .ok_or_else(|| StartError::NotUsable("the connection has no control key".to_string()))?;
-        let current = self
-            .plain_key(&key_ref)
-            .await
-            .map_err(StartError::Failed)?;
-        let algorithms = RotationAlgorithms {
-            previous: current.algorithm(),
-            next: algorithm.unwrap_or_else(|| current.algorithm()),
-        };
-        let algorithm = algorithms.next;
-
-        let webvh = connection
+        if !connection
             .control_did
+            .as_deref()
+            .is_some_and(|d| d.starts_with("did:webvh:"))
+        {
+            return Err(StartError::Unsupported("a connection on a did:key keeps its key".to_string()));
+        }
+        let dir = self
+            .publisher
+            .dir(id)
+            .map_err(StartError::Failed)?;
+        let published_log = crate::storage::did_artifacts::read_did_log_raw(&dir)
+            .await
+            .map_err(|e| StartError::Failed(VtaError::Config(format!("read the auth DID log: {e}"))))?
+            .ok_or_else(|| StartError::Failed(VtaError::Config("the connection's DID is not published".to_string())))?;
+        let previous_vm = connection
+            .control_key_state
+            .verification_method
             .clone()
-            .filter(|d| d.starts_with("did:webvh:"));
-        let (moving_from, next_fragment, previous_vm, published_log) = match webvh {
-            Some(_) => {
-                let dir = self
-                    .publisher
-                    .dir(id)
-                    .map_err(StartError::Failed)?;
-                let raw = crate::storage::did_artifacts::read_did_log_raw(&dir)
-                    .await
-                    .map_err(|e| StartError::Failed(VtaError::Config(format!("read the auth DID log: {e}"))))?
-                    .ok_or_else(|| {
-                        StartError::Failed(VtaError::Config("the connection's DID is not published".to_string()))
-                    })?;
-                let previous_vm = connection
-                    .control_key_state
-                    .verification_method
-                    .clone()
-                    .unwrap_or_else(|| "#key-1".to_string());
-                (None, next_key_fragment(&raw), previous_vm, Some(raw))
-            }
-            None if algorithm != ControlKeyAlgorithm::MlDsa87 => {
-                return Err(StartError::Unsupported(
-                    "a connection on a did:key keeps its key; only a rotation to ML-DSA-87, which moves it to a \
-                     did:webvh, replaces it"
-                        .to_string(),
-                ));
-            }
-            None => {
-                let from = current
-                    .clone()
-                    .identified()
-                    .map_err(StartError::Failed)?
-                    .did()
-                    .to_string();
-                // Nothing authenticates as a log left by a move that did not happen.
-                self.publisher
-                    .unpublish(id)
-                    .await
-                    .map_err(StartError::Failed)?;
-                (Some(from), "key-2".to_string(), "#key-1".to_string(), None)
-            }
-        };
+            .unwrap_or_else(|| "#key-1".to_string());
+        let next_fragment = next_key_fragment(&published_log);
         let did = connection
             .control_did
             .clone()
             .unwrap_or_else(|| id.to_string());
-        let next_key = ControlKey::generate_for(algorithm);
-        if published_log.is_some_and(|raw| !super::auth_did::room_for_rotation(&raw, &next_key)) {
+        let next_key = ControlKey::generate();
+        if !super::auth_did::room_for_rotation(&published_log, &next_key) {
             return Err(StartError::Unsupported(super::auth_did::LOG_NEARLY_FULL.to_string()));
         }
         let next_key_ref = format!("vta-control-key-{id}-{next_fragment}");
@@ -440,7 +398,7 @@ impl ConnectionKeyRotator {
                 tenant_id: connection.tenant_id.clone(),
                 name: format!("VTA control key ({id}, {next_fragment})"),
                 secret_id: next_key_ref.clone(),
-                description: Some(format!("{} control key for the next key of {did}.", algorithm.as_str())),
+                description: Some(format!("{} control key for the next key of {did}.", next_key.algorithm().as_str())),
                 value: next_key
                     .stored_value()
                     .to_string(),
@@ -468,7 +426,7 @@ impl ConnectionKeyRotator {
             give_up_at: now
                 + chrono::Duration::from_std(self.switch_timeout).unwrap_or_else(|_| chrono::Duration::seconds(330)),
             attempts: 0,
-            moving_from,
+            moving_from: None,
         });
         self.save(connection.clone())
             .await
@@ -481,7 +439,7 @@ impl ConnectionKeyRotator {
             user_id = user.unwrap_or(""),
             "started rotating a connection's control key",
         );
-        Ok(algorithms)
+        Ok(())
     }
 
     /// Carry a rotation through every remaining phase.
@@ -1110,6 +1068,7 @@ enum Step {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::vta::ControlKeyAlgorithm;
     use crate::secrets::{Secret, SecretListItem, UpdateSecretRequest};
     use crate::vta::auth_did::{declared_keys, ensure_connection_auth_did};
     use crate::vta::connections::{VtaConnectionStatus, VtaConnectionTransport};
@@ -1498,8 +1457,15 @@ mod tests {
         accepted: &[&str],
         clock: Arc<dyn Clock>,
     ) -> Fixture {
+        fixture_holding(accepted, clock, ControlKey::from_seed([61u8; 32])).await
+    }
+
+    async fn fixture_holding(
+        accepted: &[&str],
+        clock: Arc<dyn Clock>,
+        old: ControlKey,
+    ) -> Fixture {
         let storage = tempfile::tempdir().unwrap();
-        let old = ControlKey::from_seed([61u8; 32]);
         let did = ensure_connection_auth_did(storage.path(), "example.com", ID, &old)
             .await
             .unwrap();
@@ -1510,7 +1476,7 @@ mod tests {
                 name: "key".to_string(),
                 secret_id: format!("vta-control-key-{ID}"),
                 description: None,
-                value: old.seed_hex(),
+                value: old.stored_value().to_string(),
                 secret_type: "General".to_string(),
                 tags: vec![],
             })
@@ -1575,6 +1541,53 @@ mod tests {
                 .unwrap()
         }
 
+        /// Leave the move to a `did:webvh` with an ML-DSA-87 key under way as an
+        /// earlier release started it: the new key stored, nothing published.
+        async fn begin_left_move(&self) {
+            let from = self
+                .old
+                .clone()
+                .identified()
+                .unwrap()
+                .did()
+                .to_string();
+            let next = ControlKey::ml_dsa_87_from_seeds([62u8; 32], [63u8; 32]);
+            let next_key_ref = format!("vta-control-key-{ID}-key-2");
+            self.secrets
+                .create(CreateSecretRequest {
+                    tenant_id: None,
+                    name: "next key".to_string(),
+                    secret_id: next_key_ref.clone(),
+                    description: None,
+                    value: next
+                        .stored_value()
+                        .to_string(),
+                    secret_type: "General".to_string(),
+                    tags: vec![],
+                })
+                .await
+                .unwrap();
+            let now = self.rotator.clock.now();
+            let mut record = self.record().await;
+            record
+                .control_key_state
+                .rotation = Some(ControlKeyRotation {
+                phase: RotationPhase::Prepared,
+                next_key_ref,
+                next_verification_method: "#key-2".to_string(),
+                previous_key_ref: format!("vta-control-key-{ID}"),
+                previous_verification_method: "#key-1".to_string(),
+                started_at: now,
+                give_up_at: now + chrono::Duration::from_std(self.rotator.switch_timeout).unwrap(),
+                attempts: 0,
+                moving_from: Some(from),
+            });
+            self.store
+                .update(record)
+                .await
+                .unwrap();
+        }
+
         async fn log(&self) -> String {
             let dir = crate::vta::auth_did::connection_auth_did_dir(self.storage.path(), ID).unwrap();
             crate::storage::did_artifacts::read_did_log_raw(&dir)
@@ -1589,7 +1602,7 @@ mod tests {
         let f = fixture(&["key-1", "key-2"]).await;
 
         f.rotator
-            .start(ID, Some("ada"), Some(ControlKeyAlgorithm::MlDsa87))
+            .start(ID, Some("ada"))
             .await
             .expect("start");
         let outcome = f
@@ -1643,7 +1656,7 @@ mod tests {
             .unwrap() = Some(f.store.clone());
 
         f.rotator
-            .start(ID, Some("ada"), Some(ControlKeyAlgorithm::MlDsa87))
+            .start(ID, Some("ada"))
             .await
             .expect("start");
         f.rotator
@@ -1668,7 +1681,7 @@ mod tests {
     async fn the_new_secret_holds_the_key_the_document_declares() {
         let f = fixture(&["key-1", "key-2"]).await;
         f.rotator
-            .start(ID, None, Some(ControlKeyAlgorithm::MlDsa87))
+            .start(ID, None)
             .await
             .unwrap();
         f.rotator
@@ -1683,7 +1696,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let key = ControlKey::from_stored(&stored.value).unwrap();
-        assert_eq!(key.algorithm(), ControlKeyAlgorithm::MlDsa87);
+        assert_eq!(key.algorithm(), ControlKeyAlgorithm::Ed25519);
         assert_eq!(declared_keys(&f.log().await)[0].multibase, key.public_key_multibase());
     }
 
@@ -1706,14 +1719,13 @@ mod tests {
             .collect()
     }
 
-    /// An Ed25519 connection rotates to ML-DSA-87, and the key that may update
-    /// the DID afterwards is the new key's own Ed25519 update key, not the
-    /// control key.
+    /// The key that may update the DID after a rotation is a separate update
+    /// key, never the new control key.
     #[tokio::test]
-    async fn an_ed25519_connection_rotates_to_ml_dsa_87_with_a_separate_update_key() {
+    async fn the_new_control_key_never_updates_the_did() {
         let f = fixture(&["key-1", "key-2"]).await;
         f.rotator
-            .start(ID, None, Some(ControlKeyAlgorithm::MlDsa87))
+            .start(ID, None)
             .await
             .unwrap();
         assert_eq!(
@@ -1729,7 +1741,7 @@ mod tests {
             .plain_key("vta-control-key-conn-r-key-2")
             .await
             .unwrap();
-        assert_eq!(new.algorithm(), ControlKeyAlgorithm::MlDsa87);
+        assert_eq!(new.algorithm(), ControlKeyAlgorithm::Ed25519);
         let log = f.log().await;
         assert_eq!(declared_keys(&log)[0].multibase, new.public_key_multibase());
         let update_keys = last_update_keys(&log);
@@ -1745,32 +1757,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_ml_dsa_87_connection_rotates_to_a_new_ml_dsa_87_key() {
-        let f = fixture(&["key-1", "key-2", "key-3"]).await;
-        for _ in 0..2 {
-            f.rotator
-                .start(ID, None, Some(ControlKeyAlgorithm::MlDsa87))
-                .await
-                .unwrap();
-            assert_eq!(
-                f.rotator
-                    .drive(ID)
-                    .await
-                    .unwrap(),
-                Outcome::Finished
-            );
-        }
-        let third = f
-            .rotator
-            .plain_key("vta-control-key-conn-r-key-3")
+    async fn a_connection_holding_an_ml_dsa_87_key_rotates_to_ed25519() {
+        let f = fixture_holding(
+            &["key-1", "key-2"],
+            Arc::new(FakeClock(Mutex::new(Utc::now()))),
+            ControlKey::ml_dsa_87_from_seeds([64u8; 32], [65u8; 32]),
+        )
+        .await;
+        f.rotator
+            .start(ID, None)
             .await
             .unwrap();
-        assert_eq!(third.algorithm(), ControlKeyAlgorithm::MlDsa87);
+        assert_eq!(
+            f.rotator
+                .drive(ID)
+                .await
+                .unwrap(),
+            Outcome::Finished
+        );
+        let next = f
+            .rotator
+            .plain_key("vta-control-key-conn-r-key-2")
+            .await
+            .unwrap();
+        assert_eq!(next.algorithm(), ControlKeyAlgorithm::Ed25519);
         let keys = declared_keys(&f.log().await);
         assert_eq!(keys.len(), 1);
-        assert_eq!(keys[0].fragment, "key-3");
-        assert_eq!(keys[0].multibase, third.public_key_multibase());
-        assert_eq!(f.secrets.ids(), vec!["vta-control-key-conn-r-key-3".to_string()]);
+        assert_eq!(keys[0].fragment, "key-2");
+        assert_eq!(keys[0].multibase, next.public_key_multibase());
+        assert_eq!(f.clients.switches(), vec!["key-2".to_string()]);
+        assert_eq!(f.secrets.ids(), vec!["vta-control-key-conn-r-key-2".to_string()]);
     }
 
     /// A connection on its `did:key`: nothing published, no DID on the record.
@@ -1808,10 +1824,7 @@ mod tests {
             .did()
             .to_string();
 
-        f.rotator
-            .start(ID, Some("ada"), Some(ControlKeyAlgorithm::MlDsa87))
-            .await
-            .expect("start");
+        f.begin_left_move().await;
         assert_eq!(
             f.rotator
                 .drive(ID)
@@ -1859,10 +1872,7 @@ mod tests {
     #[tokio::test]
     async fn a_refused_move_takes_the_did_down_and_keeps_the_did_key() {
         let f = did_key_fixture(&["key-1", "key-2"], SwapAnswer::Refuses(403)).await;
-        f.rotator
-            .start(ID, None, Some(ControlKeyAlgorithm::MlDsa87))
-            .await
-            .unwrap();
+        f.begin_left_move().await;
         assert_eq!(
             f.rotator
                 .drive(ID)
@@ -1910,10 +1920,7 @@ mod tests {
     #[tokio::test]
     async fn a_move_whose_answer_was_lost_is_finished_once_the_old_key_signs_in_as_the_new_did() {
         let f = did_key_fixture(&["key-1", "key-2"], SwapAnswer::MovesThenLost(504)).await;
-        f.rotator
-            .start(ID, None, Some(ControlKeyAlgorithm::MlDsa87))
-            .await
-            .unwrap();
+        f.begin_left_move().await;
         assert!(
             f.rotator
                 .drive(ID)
@@ -1957,10 +1964,7 @@ mod tests {
             .refusal_status
             .lock()
             .unwrap() = 403;
-        f.rotator
-            .start(ID, None, Some(ControlKeyAlgorithm::MlDsa87))
-            .await
-            .unwrap();
+        f.begin_left_move().await;
         assert!(
             f.rotator
                 .drive(ID)
@@ -1998,10 +2002,7 @@ mod tests {
             .webvh_refusals
             .lock()
             .unwrap() = 2;
-        f.rotator
-            .start(ID, None, Some(ControlKeyAlgorithm::MlDsa87))
-            .await
-            .unwrap();
+        f.begin_left_move().await;
         assert!(
             f.rotator
                 .drive(ID)
@@ -2034,10 +2035,7 @@ mod tests {
             .webvh_refusals
             .lock()
             .unwrap() = u32::MAX;
-        f.rotator
-            .start(ID, None, Some(ControlKeyAlgorithm::MlDsa87))
-            .await
-            .unwrap();
+        f.begin_left_move().await;
         assert!(
             f.rotator
                 .drive(ID)
@@ -2071,83 +2069,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_connection_rotates_to_the_algorithm_of_its_key_unless_another_is_asked_for() {
-        let f = fixture(&["key-1", "key-2", "key-3"]).await;
-        let kept = f
-            .rotator
-            .start(ID, None, None)
-            .await
-            .unwrap();
-        assert_eq!(
-            kept,
-            RotationAlgorithms {
-                previous: ControlKeyAlgorithm::Ed25519,
-                next: ControlKeyAlgorithm::Ed25519
-            }
+    async fn a_did_key_connection_keeps_its_key() {
+        let f = did_key_fixture(&["key-1", "key-2"], SwapAnswer::Moves).await;
+        assert!(matches!(
+            f.rotator
+                .start(ID, None)
+                .await,
+            Err(StartError::Unsupported(_))
+        ));
+        assert_eq!(f.secrets.ids(), vec!["vta-control-key-conn-r".to_string()], "no key was stored");
+        let record = f.record().await;
+        assert!(
+            record
+                .control_key_state
+                .rotation
+                .is_none()
         );
-        f.rotator
-            .drive(ID)
-            .await
-            .unwrap();
-        let second = f
-            .rotator
-            .plain_key("vta-control-key-conn-r-key-2")
-            .await
-            .unwrap();
-        assert_eq!(second.algorithm(), ControlKeyAlgorithm::Ed25519);
-
-        let moved = f
-            .rotator
-            .start(ID, None, Some(ControlKeyAlgorithm::MlDsa87))
-            .await
-            .unwrap();
-        assert_eq!(
-            moved,
-            RotationAlgorithms {
-                previous: ControlKeyAlgorithm::Ed25519,
-                next: ControlKeyAlgorithm::MlDsa87
-            }
-        );
-        f.rotator
-            .drive(ID)
-            .await
-            .unwrap();
-        let third = f
-            .rotator
-            .plain_key("vta-control-key-conn-r-key-3")
-            .await
-            .unwrap();
-        assert_eq!(third.algorithm(), ControlKeyAlgorithm::MlDsa87);
-    }
-
-    #[tokio::test]
-    async fn a_did_key_connection_rotates_only_to_ml_dsa_87() {
-        for algorithm in [None, Some(ControlKeyAlgorithm::Ed25519)] {
-            let f = did_key_fixture(&["key-1", "key-2"], SwapAnswer::Moves).await;
-            assert!(matches!(
-                f.rotator
-                    .start(ID, None, algorithm)
-                    .await,
-                Err(StartError::Unsupported(_))
-            ));
-            assert_eq!(f.secrets.ids(), vec!["vta-control-key-conn-r".to_string()], "no key was stored");
-            assert!(
-                f.record()
-                    .await
-                    .control_key_state
-                    .rotation
-                    .is_none()
-            );
-        }
+        assert_eq!(record.control_did, None);
     }
 
     #[tokio::test]
     async fn cancelling_a_move_before_the_swap_takes_the_did_down() {
         let f = did_key_fixture(&["key-1", "key-2"], SwapAnswer::Moves).await;
-        f.rotator
-            .start(ID, None, Some(ControlKeyAlgorithm::MlDsa87))
-            .await
-            .unwrap();
+        f.begin_left_move().await;
         f.rotator
             .cancel(ID)
             .await
@@ -2192,7 +2136,7 @@ mod tests {
         });
         let f = fixture_with_clock(&["key-1"], clock.clone()).await;
         f.rotator
-            .start(ID, None, Some(ControlKeyAlgorithm::MlDsa87))
+            .start(ID, None)
             .await
             .unwrap();
         let rotator = Arc::clone(&f.rotator);
@@ -2233,7 +2177,7 @@ mod tests {
         });
         let f = fixture_with_clock(&["key-1"], clock.clone()).await;
         f.rotator
-            .start(ID, None, Some(ControlKeyAlgorithm::MlDsa87))
+            .start(ID, None)
             .await
             .unwrap();
         let rotator = Arc::clone(&f.rotator);
@@ -2274,7 +2218,7 @@ mod tests {
         let f = fixture(&["key-1"]).await;
 
         f.rotator
-            .start(ID, None, Some(ControlKeyAlgorithm::MlDsa87))
+            .start(ID, None)
             .await
             .unwrap();
         let outcome = f
@@ -2343,7 +2287,7 @@ mod tests {
             .unwrap() = 2;
 
         f.rotator
-            .start(ID, None, Some(ControlKeyAlgorithm::MlDsa87))
+            .start(ID, None)
             .await
             .unwrap();
         let outcome = f
@@ -2372,7 +2316,7 @@ mod tests {
             .unwrap() = 1000;
 
         f.rotator
-            .start(ID, None, Some(ControlKeyAlgorithm::MlDsa87))
+            .start(ID, None)
             .await
             .unwrap();
         let stalled = f
@@ -2403,7 +2347,7 @@ mod tests {
         for crash_after in ["prepared", "introduced", "switched"] {
             let f = fixture(&["key-1", "key-2"]).await;
             f.rotator
-                .start(ID, None, Some(ControlKeyAlgorithm::MlDsa87))
+                .start(ID, None)
                 .await
                 .unwrap();
             let mut record = f.record().await;
@@ -2469,7 +2413,7 @@ mod tests {
     async fn a_promoted_node_finishes_a_rotation_left_under_way() {
         let f = fixture(&["key-1", "key-2"]).await;
         f.rotator
-            .start(ID, None, Some(ControlKeyAlgorithm::MlDsa87))
+            .start(ID, None)
             .await
             .unwrap();
         f.rotator.publish();
@@ -2508,7 +2452,7 @@ mod tests {
     async fn resume_all_finishes_a_rotation_a_restart_interrupted() {
         let f = fixture(&["key-1", "key-2"]).await;
         f.rotator
-            .start(ID, None, Some(ControlKeyAlgorithm::MlDsa87))
+            .start(ID, None)
             .await
             .unwrap();
 
@@ -2538,7 +2482,7 @@ mod tests {
     async fn cancelling_before_the_switch_puts_the_old_key_back() {
         let f = fixture(&["key-1", "key-2"]).await;
         f.rotator
-            .start(ID, None, Some(ControlKeyAlgorithm::MlDsa87))
+            .start(ID, None)
             .await
             .unwrap();
         // introduce only
@@ -2594,7 +2538,7 @@ mod tests {
         assert!(matches!(f.rotator.cancel(ID).await, Err(CancelError::NothingToCancel)));
 
         f.rotator
-            .start(ID, None, Some(ControlKeyAlgorithm::MlDsa87))
+            .start(ID, None)
             .await
             .unwrap();
         let mut record = f.record().await;
@@ -2619,13 +2563,13 @@ mod tests {
     async fn a_second_rotation_while_one_is_under_way_is_refused() {
         let f = fixture(&["key-1", "key-2"]).await;
         f.rotator
-            .start(ID, None, Some(ControlKeyAlgorithm::MlDsa87))
+            .start(ID, None)
             .await
             .unwrap();
 
         let err = f
             .rotator
-            .start(ID, None, Some(ControlKeyAlgorithm::MlDsa87))
+            .start(ID, None)
             .await
             .expect_err("in progress");
 
@@ -2644,7 +2588,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             f.rotator
-                .start(ID, None, Some(ControlKeyAlgorithm::MlDsa87))
+                .start(ID, None)
                 .await,
             Err(StartError::NotUsable(_))
         ));
@@ -2657,14 +2601,14 @@ mod tests {
             .unwrap();
         assert!(matches!(
             f.rotator
-                .start(ID, None, Some(ControlKeyAlgorithm::MlDsa87))
+                .start(ID, None)
                 .await,
             Err(StartError::NotUsable(_))
         ));
 
         assert!(matches!(
             f.rotator
-                .start("missing", None, None)
+                .start("missing", None)
                 .await,
             Err(StartError::NotFound)
         ));
@@ -2677,7 +2621,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             f.rotator
-                .start(crate::vta::connections::BOOTSTRAP_CONNECTION_ID, None, None)
+                .start(crate::vta::connections::BOOTSTRAP_CONNECTION_ID, None)
                 .await,
             Err(StartError::ConfiguredBlock)
         ));
@@ -2687,7 +2631,7 @@ mod tests {
     async fn the_view_never_carries_a_secret_reference() {
         let f = fixture(&["key-1", "key-2"]).await;
         f.rotator
-            .start(ID, None, Some(ControlKeyAlgorithm::MlDsa87))
+            .start(ID, None)
             .await
             .unwrap();
         let view = view_of(&f.record().await);
@@ -2711,7 +2655,7 @@ mod tests {
     async fn the_next_rotation_numbers_the_key_after_the_last_one() {
         let f = fixture(&["key-1", "key-2", "key-3"]).await;
         f.rotator
-            .start(ID, None, Some(ControlKeyAlgorithm::MlDsa87))
+            .start(ID, None)
             .await
             .unwrap();
         f.rotator
@@ -2720,7 +2664,7 @@ mod tests {
             .unwrap();
 
         f.rotator
-            .start(ID, None, Some(ControlKeyAlgorithm::MlDsa87))
+            .start(ID, None)
             .await
             .expect("second rotation");
         let view = view_of(&f.record().await);

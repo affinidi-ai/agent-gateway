@@ -32,17 +32,14 @@ fn replace_id_jag(
         .insert(owner.to_string(), change(header, payload, signature));
 }
 
-#[given(
-    expr = "the operator has connected, with control_key_algorithm {string}, a trust agent whose context {string} signs tokens with an ML-DSA-87 key"
-)]
+#[given(expr = "the operator has connected a trust agent whose context {string} signs tokens with an ML-DSA-87 key")]
 async fn operator_has_connected_an_ml_dsa_87_trust_agent(
     world: &mut SurfaceWorld,
-    algorithm: String,
     context_id: String,
 ) {
     crate::steps::when::ensure_gateway_running(world).await;
     let agent = SigningTrustAgent::start_with_ml_dsa_87_token_key(&context_id).await;
-    let control = json!({ "control_identity": "webvh", "control_key_algorithm": algorithm });
+    let control = json!({ "control_identity": "webvh" });
     connect_signing_trust_agent(world, agent, control).await;
 }
 
@@ -52,7 +49,7 @@ async fn operator_has_connected_an_ml_dsa_87_trust_agent(
 async fn operator_has_connected_a_trust_agent_naming_its_update_key_as_the_ml_dsa_87_method(world: &mut SurfaceWorld) {
     crate::steps::when::ensure_gateway_running(world).await;
     let agent = SigningTrustAgent::start_with_update_key_named_as_its_ml_dsa_87_method("orders").await;
-    let control = json!({ "control_identity": "webvh", "control_key_algorithm": "ed25519" });
+    let control = json!({ "control_identity": "webvh" });
     connect_signing_trust_agent(world, agent, control).await;
 }
 
@@ -65,7 +62,7 @@ async fn operator_has_connected_an_ml_dsa_87_trust_agent_naming_its_key_by_recor
 ) {
     crate::steps::when::ensure_gateway_running(world).await;
     let agent = SigningTrustAgent::start_with_ml_dsa_87_token_key_by_record(&context_id).await;
-    let control = json!({ "control_identity": "webvh", "control_key_algorithm": "ed25519" });
+    let control = json!({ "control_identity": "webvh" });
     connect_signing_trust_agent(world, agent, control).await;
 }
 

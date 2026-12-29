@@ -157,10 +157,6 @@ pub struct ControlKeyState {
     /// redacted: never VTA internals.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
-    /// The control key's algorithm, filled in only when the API shows the
-    /// connection; never stored.
-    #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
-    pub control_key_algorithm: Option<crate::config::vta::ControlKeyAlgorithm>,
 }
 
 impl ControlKeyState {

@@ -172,6 +172,7 @@ impl VtaRestClient {
     }
 
     /// The algorithm of the control key this client currently authenticates with.
+    #[cfg(test)]
     pub fn control_algorithm(&self) -> crate::config::vta::ControlKeyAlgorithm {
         self.current_control()
             .1

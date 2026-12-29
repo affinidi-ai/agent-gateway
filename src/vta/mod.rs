@@ -63,7 +63,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::config::vta::{ControlKeyAlgorithm, VtaConfig};
+use crate::config::vta::VtaConfig;
 use crate::identity::authority::CredentialAuthority;
 use authority::VtaCredentialAuthority;
 use client::VtaRestClient;
@@ -364,7 +364,7 @@ fn onboarding_record_path(config: &VtaConfig) -> Option<std::path::PathBuf> {
 /// - `file://path` → a seed persisted **encrypted at rest** (whole-file `.enc`
 ///   via the shared secret-file helper) and generated on first boot.
 async fn build_control_key(config: &VtaConfig) -> Result<Arc<dyn SignerKeyProvider>, VtaError> {
-    let key = build_control_key_material(config, appliance_control_key_algorithm(config)).await?;
+    let key = build_control_key_material(config).await?;
     // A stable identifier is applied *after* the key is sourced, because the
     // two are independent by design: the key rotates, the identifier does not.
     // Nothing here rewrites the DID document; only `auth_did` appends to a log
@@ -462,17 +462,14 @@ async fn verify_stable_did_declares_key(key: &ControlKey) -> Result<(), VtaError
 
 /// Source the control key material itself, before any identifier is applied.
 ///
-/// A key minted here gets `algorithm`; a key read back keeps the algorithm it
-/// was stored with.
-pub(crate) async fn build_control_key_material(
-    config: &VtaConfig,
-    algorithm: ControlKeyAlgorithm,
-) -> Result<ControlKey, VtaError> {
+/// A key minted here is Ed25519; a key read back keeps the algorithm it was
+/// stored with.
+pub(crate) async fn build_control_key_material(config: &VtaConfig) -> Result<ControlKey, VtaError> {
     let Some(source) = config
         .auth_key_source
         .as_deref()
     else {
-        return Ok(ControlKey::generate_for(algorithm));
+        return Ok(ControlKey::generate());
     };
     if let Some(var) = source.strip_prefix("env://") {
         let value = zeroize::Zeroizing::new(
@@ -482,17 +479,9 @@ pub(crate) async fn build_control_key_material(
         return ControlKey::from_stored(&value);
     }
     if let Some(path) = source.strip_prefix("file://") {
-        return load_or_create_file_key(std::path::Path::new(path), algorithm).await;
+        return load_or_create_file_key(std::path::Path::new(path)).await;
     }
     Err(VtaError::Config(format!("[vta] auth_key_source scheme is not supported (use env:// or file://): {source}")))
-}
-
-/// The algorithm the `[vta]` block's control key gets when the gateway mints
-/// it: `control_key_algorithm` when set, otherwise Ed25519.
-pub fn appliance_control_key_algorithm(config: &VtaConfig) -> ControlKeyAlgorithm {
-    config
-        .control_key_algorithm
-        .unwrap_or(ControlKeyAlgorithm::TRUST_AGENT_DEFAULT)
 }
 
 /// Where the appliance's own VTA control key is persisted.
@@ -520,46 +509,31 @@ pub fn with_default_control_key_source(
     config
 }
 
-/// Mint the appliance's VTA control key with `algorithm`, or adopt the one
-/// already stored, whatever its algorithm.
+/// Mint the appliance's VTA control key (Ed25519), or adopt the one already
+/// stored, whatever its algorithm.
 ///
 /// **Idempotent, and that is the whole point.** This key is the gateway's
 /// identity to a trust agent, and an operator grants that identity by hand. A
 /// restart that minted a second key would silently invalidate a grant that had
 /// already been made, and the failure would surface later as an
 /// authentication error with no obvious cause.
-pub async fn ensure_appliance_control_key(
-    issuer_storage: &std::path::Path,
-    algorithm: ControlKeyAlgorithm,
-) -> Result<ControlKey, VtaError> {
-    load_or_create_file_key(&appliance_control_key_path(issuer_storage), algorithm).await
+pub async fn ensure_appliance_control_key(issuer_storage: &std::path::Path) -> Result<ControlKey, VtaError> {
+    load_or_create_file_key(&appliance_control_key_path(issuer_storage)).await
 }
 
-/// Load the control key from `path`, generating and persisting a fresh one of
-/// `algorithm` on first boot. A stored key keeps its own algorithm.
+/// Load the control key from `path`, generating and persisting a fresh Ed25519
+/// one on first boot. A stored key keeps its own algorithm.
 /// Persistence goes through the encrypted secret-file helper, so the key is
 /// written as a whole-file `.enc` blob when encryption at rest is active and
 /// never lingers in plaintext.
-async fn load_or_create_file_key(
-    path: &std::path::Path,
-    algorithm: ControlKeyAlgorithm,
-) -> Result<ControlKey, VtaError> {
+async fn load_or_create_file_key(path: &std::path::Path) -> Result<ControlKey, VtaError> {
     match crate::encryption::secret_file::read_secret_file(path).await {
         Ok(Some(stored)) => {
             let stored = zeroize::Zeroizing::new(stored);
-            let key = ControlKey::from_stored(&stored)?;
-            if key.algorithm() != algorithm {
-                tracing::debug!(
-                    target: "vta_audit",
-                    stored = key.algorithm().as_str(),
-                    configured = algorithm.as_str(),
-                    "the stored control key keeps its algorithm; the setting applies to keys minted from now on",
-                );
-            }
-            Ok(key)
+            ControlKey::from_stored(&stored)
         }
         Ok(None) => {
-            let key = ControlKey::generate_for(algorithm);
+            let key = ControlKey::generate();
             crate::encryption::secret_file::write_secret_file(path, &key.stored_value())
                 .await
                 .map_err(|e| VtaError::Config(format!("[vta] persist control key: {e}")))?;
@@ -607,6 +581,7 @@ fn hex_nibble(c: u8) -> Result<u8, VtaError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::vta::ControlKeyAlgorithm;
     use crate::identity::authority::LocalCredentialAuthority;
 
     async fn local_authority() -> (Arc<dyn CredentialAuthority>, tempfile::TempDir) {
@@ -627,7 +602,7 @@ mod tests {
     #[tokio::test]
     async fn the_stored_appliance_key_is_the_control_key_when_none_is_named() {
         let storage = tempfile::tempdir().expect("tempdir");
-        let key = ensure_appliance_control_key(storage.path(), ControlKeyAlgorithm::Ed25519)
+        let key = ensure_appliance_control_key(storage.path())
             .await
             .expect("key");
         let config = with_default_control_key_source(did_key_block("control_did_method = \"did_key\""), storage.path());
@@ -793,10 +768,10 @@ mod tests {
     async fn the_appliance_control_key_survives_a_restart() {
         let tmp = tempfile::tempdir().expect("tempdir");
 
-        let first = ensure_appliance_control_key(tmp.path(), ControlKeyAlgorithm::Ed25519)
+        let first = ensure_appliance_control_key(tmp.path())
             .await
             .expect("mints on first boot");
-        let second = ensure_appliance_control_key(tmp.path(), ControlKeyAlgorithm::Ed25519)
+        let second = ensure_appliance_control_key(tmp.path())
             .await
             .expect("adopts on the next boot");
 
@@ -810,7 +785,7 @@ mod tests {
         let path = appliance_control_key_path(tmp.path());
         assert!(!path.exists(), "nothing is created before it is asked for");
 
-        let key = ensure_appliance_control_key(tmp.path(), ControlKeyAlgorithm::Ed25519)
+        let key = ensure_appliance_control_key(tmp.path())
             .await
             .expect("mints");
 
@@ -822,43 +797,45 @@ mod tests {
         );
     }
 
+    /// A gateway that stored an ML-DSA-87 key keeps signing in with it.
     #[tokio::test]
-    async fn an_ml_dsa_87_appliance_key_survives_a_restart_with_its_algorithm() {
+    async fn a_stored_ml_dsa_87_appliance_key_survives_a_restart_with_its_algorithm() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let first = ensure_appliance_control_key(tmp.path(), ControlKeyAlgorithm::MlDsa87)
-            .await
-            .expect("mints");
-        let second = ensure_appliance_control_key(tmp.path(), ControlKeyAlgorithm::Ed25519)
+        let stored = ControlKey::ml_dsa_87_from_seeds([3u8; 32], [4u8; 32]);
+        crate::encryption::secret_file::write_secret_file(
+            &appliance_control_key_path(tmp.path()),
+            &stored.stored_value(),
+        )
+        .await
+        .expect("store");
+
+        let adopted = ensure_appliance_control_key(tmp.path())
             .await
             .expect("adopts");
 
-        assert_eq!(second.algorithm(), ControlKeyAlgorithm::MlDsa87, "the stored algorithm wins over the setting");
-        assert_eq!(first.public_key_multibase(), second.public_key_multibase());
+        assert_eq!(adopted.algorithm(), ControlKeyAlgorithm::MlDsa87);
+        assert_eq!(adopted.public_key_multibase(), stored.public_key_multibase());
     }
 
-    /// A gateway that already holds an Ed25519 key keeps it when the setting
-    /// asks new keys to be ML-DSA-87.
     #[tokio::test]
-    async fn a_stored_ed25519_appliance_key_is_not_read_as_ml_dsa_87() {
+    async fn every_control_key_the_gateway_mints_is_ed25519() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let ed25519 = ensure_appliance_control_key(tmp.path(), ControlKeyAlgorithm::Ed25519)
+        let appliance = ensure_appliance_control_key(tmp.path())
             .await
             .expect("mints");
-        let adopted = ensure_appliance_control_key(tmp.path(), ControlKeyAlgorithm::MlDsa87)
+        assert_eq!(appliance.algorithm(), ControlKeyAlgorithm::Ed25519);
+
+        let ephemeral = build_control_key_material(&did_key_block(""))
             .await
-            .expect("adopts");
+            .expect("mints");
+        assert_eq!(ephemeral.algorithm(), ControlKeyAlgorithm::Ed25519);
 
-        assert_eq!(adopted.algorithm(), ControlKeyAlgorithm::Ed25519);
-        assert_eq!(adopted.did(), ed25519.did());
-    }
-
-    #[test]
-    fn a_new_appliance_key_is_ed25519_unless_ml_dsa_87_is_named() {
-        assert_eq!(appliance_control_key_algorithm(&did_key_block("")), ControlKeyAlgorithm::Ed25519);
-        let own = did_key_block("auth_did = \"did:webvh:Qm:gw.example:vta-auth\"");
-        assert_eq!(appliance_control_key_algorithm(&own), ControlKeyAlgorithm::Ed25519);
-        let named = did_key_block("control_key_algorithm = \"mldsa87\"");
-        assert_eq!(appliance_control_key_algorithm(&named), ControlKeyAlgorithm::MlDsa87);
+        let path = tmp.path().join("named.key");
+        let named = did_key_block(&format!("auth_key_source = \"file://{}\"", path.display()));
+        let file = build_control_key_material(&named)
+            .await
+            .expect("mints");
+        assert_eq!(file.algorithm(), ControlKeyAlgorithm::Ed25519);
     }
 
     #[test]

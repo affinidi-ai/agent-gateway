@@ -32,18 +32,7 @@ pub(crate) async fn connect_with(
     agent: CustomTrustAgent,
     verify: bool,
 ) {
-    connect_with_algorithm(world, control_identity, None, agent, verify).await;
-}
-
-/// [`connect_with`], asking for a control key of `algorithm` when named.
-pub(crate) async fn connect_with_algorithm(
-    world: &mut SurfaceWorld,
-    control_identity: &str,
-    algorithm: Option<&str>,
-    agent: CustomTrustAgent,
-    verify: bool,
-) {
-    let mut body = json!({
+    let body = json!({
         "name": NAME,
         "enabled": true,
         "transport": "https",
@@ -52,9 +41,6 @@ pub(crate) async fn connect_with_algorithm(
         "default_context_id": "custom",
         "control_identity": control_identity,
     });
-    if let Some(algorithm) = algorithm {
-        body["control_key_algorithm"] = json!(algorithm);
-    }
     let created = send(world, Method::POST, "/v1/vta/connections", Some(&body)).await;
     assert_eq!(created.status, 201, "creating the connection: {}", created.body);
     let id = created.body["id"]
@@ -115,16 +101,6 @@ pub(crate) fn agent(world: &SurfaceWorld) -> &CustomTrustAgent {
 #[given("the operator has connected a custom trust agent that reads the gateway's published DID")]
 async fn connected_custom_agent(world: &mut SurfaceWorld) {
     connect(world, "webvh").await;
-}
-
-#[given("the operator has connected a custom trust agent with an ML-DSA-87 key that reads the gateway's published DID")]
-async fn connected_custom_agent_with_ml_dsa_87(world: &mut SurfaceWorld) {
-    connect_with_algorithm(world, "webvh", Some("mldsa87"), CustomTrustAgent::start().await, true).await;
-}
-
-#[given("the operator has connected a custom trust agent with an Ed25519 key that reads the gateway's published DID")]
-async fn connected_custom_agent_with_ed25519(world: &mut SurfaceWorld) {
-    connect_with_algorithm(world, "webvh", Some("ed25519"), CustomTrustAgent::start().await, true).await;
 }
 
 #[given("the custom trust agent does not take a new key")]
@@ -359,11 +335,8 @@ async fn shows_rotation_time(world: &mut SurfaceWorld) {
     );
 }
 
-#[then(expr = "the custom connection names its control key's algorithm as {string}")]
-async fn names_control_key_algorithm(
-    world: &mut SurfaceWorld,
-    algorithm: String,
-) {
+#[then("the custom connection names no control key algorithm")]
+async fn names_no_control_key_algorithm(world: &mut SurfaceWorld) {
     let list = body(world)
         .as_array()
         .expect("a list");
@@ -371,7 +344,13 @@ async fn names_control_key_algorithm(
         .iter()
         .find(|c| c["name"] == NAME)
         .expect("the custom connection");
-    assert_eq!(custom["control_key_state"]["control_key_algorithm"], algorithm.as_str(), "{custom}");
+    assert!(custom["control_did"].is_string(), "{custom}");
+    assert!(
+        custom
+            .pointer("/control_key_state/control_key_algorithm")
+            .is_none(),
+        "{custom}"
+    );
 }
 
 #[then("the custom connection is no longer connected and names the DID that answered")]

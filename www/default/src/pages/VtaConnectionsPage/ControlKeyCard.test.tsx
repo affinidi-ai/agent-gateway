@@ -146,7 +146,8 @@ describe('ControlKeyCard', () => {
 
   describe('post-quantum rotation', () => {
     const fromAnOlderGateway = {
-      ...controlKey({ control_key_algorithm: 'ed25519' }),
+      ...controlKey(),
+      control_key_algorithm: 'ed25519',
       pqc_rotation_available: true,
     } as VtaControlKeyStatus;
 

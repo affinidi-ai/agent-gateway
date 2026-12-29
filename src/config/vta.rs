@@ -104,10 +104,6 @@ impl ControlKeyAlgorithm {
             Self::MlDsa87 => "mldsa87",
         }
     }
-
-    /// The algorithm of a key minted to work with a trust agent when none is
-    /// named: Ed25519, since no released trust agent accepts ML-DSA-87 yet.
-    pub const TRUST_AGENT_DEFAULT: Self = Self::Ed25519;
 }
 
 impl ControlDidMethod {
@@ -338,12 +334,10 @@ pub struct VtaConfig {
     #[serde(default)]
     pub context_did_method: ContextDidMethod,
 
-    /// The algorithm of the issuer key a new `did:webvh` context signs with:
-    /// `ed25519` or `mldsa87`. Absent means `ed25519`. Independent of the
-    /// control key; a context that already has a DID keeps its key, and a
-    /// `did:key` context is always Ed25519.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub context_key_algorithm: Option<ControlKeyAlgorithm>,
+    /// Read only to refuse it: the setting was removed, and every context key
+    /// the gateway creates is Ed25519.
+    #[serde(default, skip_serializing)]
+    pub context_key_algorithm: Option<serde::de::IgnoredAny>,
 
     /// Where a context's `did:webvh` log is hosted. Read only with
     /// `context_did_method = "did_webvh"`.
@@ -373,11 +367,11 @@ pub struct VtaConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publish_auth_did: Option<bool>,
 
-    /// The algorithm of a control key the gateway mints: `ed25519` or
-    /// `mldsa87`. Absent means `ed25519`. A key already stored keeps its own
+    /// Read only to refuse it: the setting was removed, and every control key
+    /// the gateway mints is Ed25519. A key already stored keeps its own
     /// algorithm.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub control_key_algorithm: Option<ControlKeyAlgorithm>,
+    #[serde(default, skip_serializing)]
+    pub control_key_algorithm: Option<serde::de::IgnoredAny>,
 
     /// The verification method id within [`auth_did`](Self::auth_did) that the
     /// held signing key corresponds to — the fragment the auth proof names.
@@ -513,6 +507,16 @@ impl VtaConfig {
                     .to_string(),
             );
         }
+        for (setting, value) in [
+            ("control_key_algorithm", &self.control_key_algorithm),
+            ("context_key_algorithm", &self.context_key_algorithm),
+        ] {
+            if value.is_some() {
+                return Err(format!(
+                    "[vta] {setting} was removed: every key the gateway mints is Ed25519; remove the setting"
+                ));
+            }
+        }
         if !self.enabled {
             return Ok(());
         }
@@ -541,13 +545,6 @@ impl VtaConfig {
                     method.as_str()
                 ));
             }
-        }
-        if self.control_key_algorithm == Some(ControlKeyAlgorithm::MlDsa87)
-            && self.effective_control_did_method() == ControlDidMethod::DidKey
-        {
-            return Err("[vta] control_key_algorithm = \"mldsa87\" needs a did:webvh control identity; an ML-DSA-87 \
-                 key is too large for a did:key"
-                .to_string());
         }
         if self.timeout_ms == 0 {
             return Err("[vta] timeout_ms must be greater than zero".to_string());
@@ -715,29 +712,25 @@ mod tests {
     }
 
     #[test]
-    fn a_new_control_key_is_ed25519_unless_ml_dsa_87_is_named() {
-        assert_eq!(ControlKeyAlgorithm::TRUST_AGENT_DEFAULT, ControlKeyAlgorithm::Ed25519);
-        assert_eq!(block("").control_key_algorithm, None);
-        assert_eq!(
-            block("control_key_algorithm = \"mldsa87\"").control_key_algorithm,
-            Some(ControlKeyAlgorithm::MlDsa87)
-        );
-    }
+    fn a_removed_key_algorithm_setting_stops_startup_and_is_named() {
+        for setting in ["control_key_algorithm", "context_key_algorithm"] {
+            for value in ["mldsa87", "ed25519", "mldsa44"] {
+                let line = format!("{setting} = \"{value}\"");
+                let err = block(&line)
+                    .validate()
+                    .expect_err("an enabled block that sets it is refused");
+                assert!(err.contains(setting) && err.contains("removed"), "{err}");
 
-    #[test]
-    fn ml_dsa_87_behind_a_did_key_is_refused() {
-        let err = block("control_did_method = \"did_key\"\ncontrol_key_algorithm = \"mldsa87\"")
+                let disabled: VtaConfig = toml::from_str(&line).expect("parse");
+                let err = disabled
+                    .validate()
+                    .expect_err("refused even while the block is off");
+                assert!(err.contains(setting) && err.contains("removed"), "{err}");
+            }
+        }
+        block("")
             .validate()
-            .expect_err("ML-DSA-87 needs a did:webvh");
-        assert!(err.contains("control_key_algorithm") && err.contains("did:webvh"), "{err}");
-        block("control_key_algorithm = \"mldsa87\"")
-            .validate()
-            .expect("valid behind a did:webvh");
-    }
-
-    #[test]
-    fn an_unknown_control_key_algorithm_is_refused() {
-        assert!(toml::from_str::<VtaConfig>("control_key_algorithm = \"mldsa44\"").is_err());
+            .expect("a block without them starts");
     }
 
     #[test]

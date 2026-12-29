@@ -209,7 +209,6 @@ describe('TrustAgentsPage', () => {
       const connection = {
         ...agent,
         control_did: 'did:webvh:QmScid:gw.example.com:vta-auth:agent-1',
-        control_key_state: { control_key_algorithm: 'ed25519' },
       };
       mockFetch.mockImplementation((url: string) =>
         Promise.resolve({

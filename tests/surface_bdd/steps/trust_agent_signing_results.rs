@@ -88,12 +88,12 @@ async fn operator_has_connected_a_signing_trust_agent(
 ) {
     crate::steps::when::ensure_gateway_running(world).await;
     let agent = SigningTrustAgent::start(&context_id, &key_id).await;
-    let control = json!({ "control_identity": "did_key", "control_key_algorithm": "ed25519" });
+    let control = json!({ "control_identity": "did_key" });
     connect_signing_trust_agent(world, agent, control).await;
 }
 
 /// Add, pair and verify a connection to `agent`, which signs from then on,
-/// with the control identity and key algorithm `control` names.
+/// with the control identity `control` names.
 pub(crate) async fn connect_signing_trust_agent(
     world: &mut SurfaceWorld,
     agent: SigningTrustAgent,

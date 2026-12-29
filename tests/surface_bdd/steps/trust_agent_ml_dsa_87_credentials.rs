@@ -6,16 +6,15 @@ use crate::steps::trust_agent_signing_results::{agent, connect_signing_trust_age
 use crate::world::SurfaceWorld;
 
 #[given(
-    expr = "the operator has connected, with control_key_algorithm {string}, a trust agent whose context {string} signs as a did:webvh with an ML-DSA-87 key"
+    expr = "the operator has connected a trust agent whose context {string} signs as a did:webvh with an ML-DSA-87 key"
 )]
 async fn operator_has_connected_an_ml_dsa_87_context(
     world: &mut SurfaceWorld,
-    algorithm: String,
     context_id: String,
 ) {
     crate::steps::when::ensure_gateway_running(world).await;
     let agent = SigningTrustAgent::start_with_ml_dsa_87_context(&context_id).await;
-    let control = json!({ "control_identity": "webvh", "control_key_algorithm": algorithm });
+    let control = json!({ "control_identity": "webvh" });
     connect_signing_trust_agent(world, agent, control).await;
 }
 
