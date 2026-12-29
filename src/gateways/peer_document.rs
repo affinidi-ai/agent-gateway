@@ -14,12 +14,13 @@ use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use affinidi_did_common::{Document, DocumentExt, key_negotiation::recipient_ml_kem_key};
+use affinidi_did_common::Document;
 use affinidi_did_resolver_cache_sdk::DIDCacheClient;
 use affinidi_tdk_common::TDKSharedState;
 use tracing::{info, warn};
 
 use crate::gateways::did_cache::DIDCache;
+use crate::identity::key_agreement::peer_accepts_post_quantum;
 
 /// The shortest time between two refreshes of one peer's document.
 pub const PEER_DOCUMENT_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
@@ -62,12 +63,6 @@ impl Refreshes {
     }
 }
 
-/// Whether `document` opts in to the hybrid post-quantum envelope, as a sender packing to it
-/// would see it.
-pub fn opts_in_to_pq_hybrid(document: &Document) -> bool {
-    recipient_ml_kem_key(document, &document.find_key_agreement(None)).is_some()
-}
-
 /// Whether the persistent `cache`, the `shared` resolver or any of `clients`' resolvers holds a
 /// document of `did` that does not opt in to the hybrid envelope.
 async fn holds_classical(
@@ -79,7 +74,7 @@ async fn holds_classical(
     if cache
         .peek(did)
         .await
-        .is_some_and(|document| !opts_in_to_pq_hybrid(&document))
+        .is_some_and(|document| !peer_accepts_post_quantum(&document))
     {
         return true;
     }
@@ -96,7 +91,7 @@ async fn holds_classical(
         if resolver
             .get(&key)
             .await
-            .is_some_and(|document| !opts_in_to_pq_hybrid(&document))
+            .is_some_and(|document| !peer_accepts_post_quantum(&document))
         {
             return true;
         }
@@ -134,7 +129,7 @@ pub async fn on_post_quantum_from(peer_did: &str) {
         replace_where_cached(&clients, &peer_did, &document).await;
         info!(
             peer = %peer_did,
-            post_quantum = opts_in_to_pq_hybrid(&document),
+            post_quantum = peer_accepts_post_quantum(&document),
             "Re-resolved the DID document of a peer that sent a post-quantum message"
         );
     });
@@ -185,12 +180,6 @@ mod tests {
         });
         add_ml_kem_keys(&mut doc, PEER, 1, algorithm).unwrap();
         serde_json::from_value(doc).unwrap()
-    }
-
-    #[test]
-    fn only_a_document_with_ml_kem_keys_and_the_hybrid_profile_opts_in() {
-        assert!(opts_in_to_pq_hybrid(&document(KeyAgreementAlgorithm::Mlkem1024)));
-        assert!(!opts_in_to_pq_hybrid(&document(KeyAgreementAlgorithm::X25519)));
     }
 
     #[test]
@@ -313,7 +302,7 @@ mod tests {
             .get(&key)
             .await
             .unwrap();
-        assert!(opts_in_to_pq_hybrid(&cached));
+        assert!(peer_accepts_post_quantum(&cached));
         assert!(
             empty
                 .did_resolver()
