@@ -23,6 +23,11 @@ use super::vp_issuer::VP_LIFETIME_MINUTES;
 /// [`super::di_jcs`] instead.
 const JCS_CRYPTOSUITES: &str = "eddsa-jcs-2022 or mldsa87-jcs-2024";
 
+/// The most `.`-separated parts of a `did:peer` signer the gateway resolves: the leading `2`, its
+/// keys and its services. Some SDKs list a key once for each of its five purposes, so six such keys fit.
+/// The DID cache, which resolves the signers of JCS proofs, has lower limits.
+const MAX_DID_PEER_PARTS: usize = 32;
+
 #[allow(dead_code)]
 pub struct VcVerificationResult {
     pub issuer_did: String,
@@ -119,6 +124,12 @@ impl CompositeResolver {
         &self,
         did_str: &str,
     ) -> Result<Vec<u8>, resolution::Error> {
+        let parts = did_str.matches('.').count() + 1;
+        if parts > MAX_DID_PEER_PARTS {
+            return Err(resolution::Error::Internal(format!(
+                "the did:peer has {parts} parts, more than the {MAX_DID_PEER_PARTS} the gateway resolves"
+            )));
+        }
         let doc_json = resolve_did_peer(did_str)
             .await
             .map_err(|e| resolution::Error::Internal(format!("Failed to resolve did:peer: {:?}", e)))?;
@@ -413,17 +424,16 @@ fn proofs_of(
     Ok(proofs)
 }
 
-/// The DID that controls a proof, taken from its `verificationMethod`.
+/// The DID that controls a proof, taken from its `verificationMethod`. One with a query is refused:
+/// a key is named by its signer's DID and a fragment.
 fn proof_controller(proof: &Value) -> Result<String> {
     let vm = proof
         .get("verificationMethod")
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("proof has no verificationMethod"))?;
-    let did = DIDURL::new(vm.as_bytes())
-        .map_err(|_| anyhow::anyhow!("invalid proof verificationMethod {}", vm))?
-        .did()
-        .to_string();
-    Ok(did)
+    let url = DIDURL::new(vm.as_bytes()).map_err(|_| anyhow::anyhow!("invalid proof verificationMethod {}", vm))?;
+    anyhow::ensure!(url.query().is_none(), "proof names its key with a query");
+    Ok(url.did().to_string())
 }
 
 /// `document` with its `proof` member removed.
@@ -1689,18 +1699,150 @@ mod tests {
         assert!(err.contains("does not belong to holder"), "{err}");
     }
 
-    fn two_key_peer_did(key: &JWK) -> String {
+    /// A `did:peer` listing `key` `keys` times, then `services` mediator services, each with ten
+    /// routing keys.
+    fn peer_did_listing(
+        key: &JWK,
+        keys: usize,
+        services: usize,
+    ) -> String {
         let public_key = jwk_to_multibase_ed25519(key).unwrap();
-        let keys = (0..2)
+        let keys = (0..keys)
             .map(|_| did_peer::DIDPeerCreateKeys {
                 purpose: did_peer::DIDPeerKeys::Verification,
                 type_: None,
                 public_key_multibase: Some(public_key.clone()),
             })
             .collect::<Vec<_>>();
-        did_peer::DIDPeer::create_peer_did(&keys, None)
+        let services = (0..services)
+            .map(|_| {
+                let routing_keys = (0..10)
+                    .map(|n| format!("did:web:mediator-{n}.example:tenants:shared#key-agreement-1"))
+                    .collect::<Vec<_>>();
+                serde_json::from_value(json!({
+                    "t": "dm",
+                    "s": { "uri": "https://mediator.example/agents/inbox", "a": ["didcomm/v2"], "r": routing_keys },
+                }))
+                .unwrap()
+            })
+            .collect::<Vec<did_peer::DIDPeerService>>();
+        did_peer::DIDPeer::create_peer_did(&keys, (!services.is_empty()).then_some(&services))
             .unwrap()
             .0
+    }
+
+    /// A presentation of a credential its holder issued itself, whose holder and issuer is `did`.
+    async fn present_own_credential_of(
+        key: &JWK,
+        did: &str,
+    ) -> Value {
+        let config = signer_config(did, key);
+        let vc = LocalVcIssuer::new(config.clone(), Arc::new(LocalVcSigner::new(config)))
+            .issue(IssueVcPayload::AgentIdentity(AgentIdentity {
+                did: Cow::Borrowed(did),
+                identity_fields: Cow::Owned(HashMap::new()),
+                workload_binding: None,
+                display_name: None,
+            }))
+            .await
+            .unwrap();
+        present(key, did, vec![vc]).await
+    }
+
+    #[tokio::test]
+    async fn a_did_peer_signer_within_the_part_limit_is_accepted_whatever_its_length() {
+        let f = fixture().await;
+        let key = JWK::generate_ed25519().unwrap();
+        for (keys, services) in [(2, 0), (2, 1), (2, 3), (15, 2), (31, 0), (28, 3)] {
+            let did = peer_did_listing(&key, keys, services);
+            assert!(services == 0 || did.len() > 1_000, "the services make the DID long: {}", did.len());
+
+            let verified = verify(&f, &present_own_credential_of(&key, &did).await)
+                .await
+                .unwrap_or_else(|error| panic!("{keys} keys and {services} services: {error}"));
+
+            assert_eq!(verified.holder_did, did);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_did_peer_signer_over_the_part_limit_is_refused() {
+        let f = fixture().await;
+        let key = JWK::generate_ed25519().unwrap();
+        for (keys, services) in [(32, 0), (29, 3), (60, 0)] {
+            let did = peer_did_listing(&key, keys, services);
+
+            let refused = verify(&f, &present_own_credential_of(&key, &did).await).await;
+
+            assert!(refused.is_err(), "{keys} keys and {services} services must be refused");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_credential_whose_did_peer_issuer_is_over_the_part_limit_is_refused() {
+        let f = fixture().await;
+        let key = JWK::generate_ed25519().unwrap();
+        for (keys, accepted) in [(31, true), (32, false)] {
+            let config = signer_config(&peer_did_listing(&key, keys, 0), &key);
+            let vc = LocalVcIssuer::new(config.clone(), Arc::new(LocalVcSigner::new(config)))
+                .issue(IssueVcPayload::AgentIdentity(AgentIdentity {
+                    did: Cow::Borrowed(&f.holder_did),
+                    identity_fields: Cow::Owned(HashMap::new()),
+                    workload_binding: None,
+                    display_name: None,
+                }))
+                .await
+                .unwrap();
+
+            let verified = verify(&f, &present(&f.holder_key, &f.holder_did, vec![vc]).await).await;
+
+            assert_eq!(verified.is_ok(), accepted, "{keys} keys: {:?}", verified.err());
+        }
+    }
+
+    #[tokio::test]
+    async fn the_did_cache_that_resolves_jcs_signers_has_a_lower_part_limit() {
+        let _fixture = fixture().await;
+        let key = JWK::generate_ed25519().unwrap();
+        for (keys, accepted) in [(11, true), (12, false)] {
+            let resolved = crate::gateways::did_cache::shared_resolver()
+                .resolve(&peer_did_listing(&key, keys, 0))
+                .await;
+
+            assert_eq!(resolved.is_ok(), accepted, "{keys} keys");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_proof_key_named_with_a_query_is_refused() {
+        let f = fixture().await;
+        let name_with_query = |document: &mut Value| {
+            let key = &mut document["proof"]["verificationMethod"];
+            *key = json!(
+                key.as_str()
+                    .unwrap()
+                    .replacen('#', "?versionId=1#", 1)
+            );
+        };
+        let mut presentation = present(&f.holder_key, &f.holder_did, vec![issue_vc(&f, &f.holder_did).await]).await;
+        name_with_query(&mut presentation);
+        let mut credential = issue_vc(&f, &f.holder_did).await;
+        name_with_query(&mut credential);
+        let of_credential = present(&f.holder_key, &f.holder_did, vec![credential]).await;
+
+        for (what, vp) in [("VP", presentation), ("VC[0]", of_credential)] {
+            let refusal = verify(&f, &vp)
+                .await
+                .err()
+                .expect("a query is refused");
+
+            assert!(refusal.starts_with(what), "{refusal}");
+            assert!(refusal.contains("names its key with a query"), "{refusal}");
+        }
+    }
+
+    fn two_key_peer_did(key: &JWK) -> String {
+        peer_did_listing(key, 2, 0)
     }
 
     async fn mint_vp() -> (Value, String) {

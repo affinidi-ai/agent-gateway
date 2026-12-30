@@ -1,0 +1,20 @@
+branch: fix/signer-did-checks
+changes:
+  added: []
+  changed: []
+  fixed: []
+  removed: []
+  security:
+    - timestamp: '2026-12-30T06:11:00Z'
+      title: Refuse a proof that names its key with a query
+      description: >-
+        A proof's verificationMethod names a key by its signer's DID and a
+        fragment. The gateway now refuses a presentation, or a credential in
+        one, whose proof adds a query to that name, which no key needs.
+    - timestamp: '2026-12-30T06:13:00Z'
+      title: Limit the keys and services a did:peer signer may list
+      description: >-
+        The signer of a presentation, or of a credential in one, may be a
+        did:peer that lists at most 31 keys and services. The signer of a proof
+        in a JCS format keeps the lower limits of the gateway's DID cache.
+  breaking: []
