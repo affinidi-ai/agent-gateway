@@ -1472,10 +1472,11 @@ pub async fn identity_binding_from_verified(
     } = verified;
 
     // The gateway passes these credentials on in a presentation of its own, after its own
-    // credential, which must stay within what a verifier accepts.
+    // credential, which must stay within what a verifier accepts. The check is boxed because its
+    // future is large enough to overflow the stack of a 2 MiB thread that serves a request.
     refuse_credentials_the_gateway_cannot_pass_on(&inbound_credentials, channel_name)?;
     if let Err(refusal) =
-        crate::identity::ssi::verifier::check_credentials_to_pass_on_are_bounded(&inbound_credentials).await
+        Box::pin(crate::identity::ssi::verifier::check_credentials_to_pass_on_are_bounded(&inbound_credentials)).await
     {
         warn!(
             channel = channel_name,
