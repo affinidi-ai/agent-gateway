@@ -1,0 +1,19 @@
+branch: refactor/key-agreement-seam
+changes:
+  added:
+    - timestamp: '2026-12-29T18:00:00Z'
+      title: Add an ML-KEM-768 choice for the DIDComm key agreement of new identities
+      description: >-
+        `did.key_agreement_algorithm = "mlkem768"` gives every new `did:web` or `did:webvh`
+        connection point and trust registry identity an ML-KEM-768 key beside X25519, and has its
+        DIDComm service accept the hybrid post-quantum envelope. A sender that supports both parameter
+        sets encrypts to ML-KEM-1024 when it is published, so with `mlkem1024`, which publishes
+        ML-KEM-1024 and ML-KEM-768 together, such peers never use ML-KEM-768. A connection point
+        minted with `mlkem768` is reported as post-quantum, and the move to ML-KEM key agreement
+        leaves it unchanged. The default stays `x25519`, `mlkem1024` is unchanged, and
+        existing identities and `did:peer` keep their keys.
+  changed: []
+  fixed: []
+  removed: []
+  security: []
+  breaking: []

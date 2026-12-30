@@ -98,6 +98,7 @@ fn gateway_key_agreement_is(
         .surface_config
         .key_agreement_algorithm = Some(match algorithm.as_str() {
         "mlkem1024" => "mlkem1024",
+        "mlkem768" => "mlkem768",
         "x25519" => "x25519",
         other => panic!("no key agreement algorithm {other:?}"),
     });
@@ -115,6 +116,18 @@ async fn connection_point_lists_ml_kem_keys(world: &mut SurfaceWorld) {
         .count();
     assert!(classical > 0, "the keyAgreement keys of {document}");
     assert_eq!(sets[classical..], [Some("ML-KEM-1024"), Some("ML-KEM-768")], "the keyAgreement keys of {document}");
+}
+
+#[then("the Connection Point DID lists its classical keys, then only an ML-KEM-768 key under keyAgreement")]
+async fn connection_point_lists_only_ml_kem_768(world: &mut SurfaceWorld) {
+    let document = connection_point_did_document(world).await;
+    let sets = key_agreement_parameter_sets(&document);
+    let classical = sets
+        .iter()
+        .take_while(|set| set.is_none())
+        .count();
+    assert!(classical > 0, "the keyAgreement keys of {document}");
+    assert_eq!(sets[classical..], [Some("ML-KEM-768")], "the keyAgreement keys of {document}");
 }
 
 #[then("the Connection Point DID lists only classical keys under keyAgreement")]

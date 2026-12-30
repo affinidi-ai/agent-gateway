@@ -622,7 +622,7 @@ refreshed did:web form, a did:web a new `did.json`. The method is the one of the
 record stores, so a did:webvh stored as `web` still gets its log version; the connection point an
 acceptor creates stores the method of its DID. The secrets are stored encrypted beside the
 others, then the listener restarts to load them. A connection point already publishing
-ML-KEM-1024 is `unchanged`, and a
+an ML-KEM key, ML-KEM-768 alone (`mlkem768`) included, is `unchanged`, and a
 second request never adds keys twice. A failure leaves that document and its keys as they were and
 is reported in its `error`, a short fixed message (the details are in the gateway log); the others
 still move. A connection point that moved is `upgraded`; its DID is dropped from this gateway's DID
@@ -637,7 +637,7 @@ was appended but whose did:web form or DID log storage could not be updated is r
 `publish_error`: the outcome is still `upgraded`, and peers reading the did:web form or the log
 storage see classical keys until they are refreshed. Sending the update again (the same
 `POST /v1/gateways/{id}/didcomm/ml-kem`) republishes those
-copies from the log (the did:web form when it does not publish ML-KEM-1024, the log storage when it
+copies from the log (the did:web form when it publishes no ML-KEM key, the log storage when it
 holds fewer entries than the log) and answers `unchanged` with a `publish_error` while one still
 cannot be written. If the downgrade grace start could not be saved, `grace_error` says so: peers
 whose caches still hold the earlier document may be taken for downgrades. Classical keys stay, so
@@ -657,7 +657,7 @@ with other connection points they are listed in the result with the outcome `uns
 `GET /v1/gateways` and `GET /v1/gateways/{id}` carry `didcomm_key_agreement` on a remote
 gateway with connection points: `classical` while any of them can still move,
 `needs_webvh_domain` (ML-KEM not yet supported there) while any is on did:peer or did:key and none
-is classical, `post_quantum` once all are.
+is classical, `post_quantum` once all publish an ML-KEM key.
 
 Peers read the new keys from their DID resolver caches. A gateway with peer document refresh (see
 [DIDComm listener](#didcomm-listener)) re-resolves the document on the first post-quantum message

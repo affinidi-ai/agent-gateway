@@ -19,7 +19,7 @@ const LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 const LISTENER_RESTART_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
-/// Whether a DIDComm identity publishes an ML-KEM-1024 key agreement key.
+/// Whether a DIDComm identity publishes an ML-KEM key agreement key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KeyAgreementPosture {
@@ -45,7 +45,7 @@ pub fn gateway_posture(postures: impl IntoIterator<Item = KeyAgreementPosture>) 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Upgrade {
-    /// The document already published an ML-KEM-1024 key.
+    /// The document already published an ML-KEM key, ML-KEM-768 alone included.
     Unchanged,
     Upgraded,
     /// A `did:peer` or `did:key` connection point, for which ML-KEM is not yet supported.
@@ -83,14 +83,14 @@ pub async fn posture(
     )
     .await;
     match document {
-        Some(document) if publishes_ml_kem_1024(&document) => KeyAgreementPosture::PostQuantum,
+        Some(document) if publishes_ml_kem(&document) => KeyAgreementPosture::PostQuantum,
         _ => KeyAgreementPosture::Classical,
     }
 }
 
-/// Whether `document` lists an ML-KEM-1024 Multikey under `keyAgreement`.
-pub fn publishes_ml_kem_1024(document: &Value) -> bool {
-    use affinidi_tdk_common::secrets_resolver::multicodec::{ML_KEM_1024_PUB, MultiEncoded};
+/// Whether `document` lists an ML-KEM Multikey (ML-KEM-768 or ML-KEM-1024) under `keyAgreement`.
+pub fn publishes_ml_kem(document: &Value) -> bool {
+    use affinidi_tdk_common::secrets_resolver::multicodec::{ML_KEM_768_PUB, ML_KEM_1024_PUB, MultiEncoded};
 
     let methods = verification_methods(document);
     document
@@ -118,7 +118,9 @@ pub fn publishes_ml_kem_1024(document: &Value) -> bool {
                 .into_vec()
                 .ok()
         })
-        .any(|bytes| MultiEncoded::new(&bytes).is_ok_and(|encoded| encoded.codec() == ML_KEM_1024_PUB))
+        .any(|bytes| {
+            MultiEncoded::new(&bytes).is_ok_and(|encoded| matches!(encoded.codec(), ML_KEM_768_PUB | ML_KEM_1024_PUB))
+        })
 }
 
 fn verification_methods(document: &Value) -> &[Value] {
@@ -131,9 +133,11 @@ fn verification_methods(document: &Value) -> &[Value] {
 
 /// Publishes an ML-KEM-1024 and an ML-KEM-768 key agreement key in the DID document of
 /// `connection_point`, whose key folder is under `storage_path`, and stores their secrets after
-/// its other keys. When anything fails, the published document and the stored keys stay as they
-/// were. Once a did:webvh log version is appended, a failure to refresh its did:web form or the
-/// DID log storage no longer undoes it: the upgrade is returned with that failure.
+/// its other keys. A document that already publishes an ML-KEM key, such as one minted with
+/// `mlkem768`, is left as it is. When anything fails, the published document and the stored
+/// keys stay as they were. Once a did:webvh log version is appended, a failure to refresh its
+/// did:web form or the DID log storage no longer undoes it: the upgrade is returned with that
+/// failure.
 pub async fn add_ml_kem_keys(
     connection_point: &GatewayConnectionPoint,
     storage_path: &Path,
@@ -359,7 +363,7 @@ async fn upgrade_web(
         .await?
         .context("the connection point has no did.json")?;
     let mut document: Value = serde_json::from_str(&current).context("the connection point did.json is invalid")?;
-    if publishes_ml_kem_1024(&document) {
+    if publishes_ml_kem(&document) {
         return Ok(Upgrade::Unchanged);
     }
     let existing = stored_secrets_without_strays(dir, &document).await?;
@@ -397,7 +401,7 @@ async fn upgrade_webvh(
         .get("state")
         .cloned()
         .context("DID log entry has no state")?;
-    if publishes_ml_kem_1024(&document) {
+    if publishes_ml_kem(&document) {
         let publish_errors = refresh_copies(dir, did, &document, &entries, log_storage).await;
         return Ok((Upgrade::Unchanged, join_errors(publish_errors)));
     }
@@ -459,7 +463,7 @@ fn join_errors(errors: Vec<String>) -> Option<String> {
 }
 
 /// Brings the copies of a did:webvh log that peers read up to its latest version `state`: the
-/// did:web form (`did.json`) when it does not publish ML-KEM-1024, and the DID log storage when
+/// did:web form (`did.json`) when it publishes no ML-KEM key, and the DID log storage when
 /// it holds fewer entries than the log. Returns a fixed message per copy that could not be
 /// refreshed.
 #[cfg(feature = "didwebvh")]
@@ -478,7 +482,7 @@ async fn refresh_copies(
         .ok()
         .flatten()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .is_some_and(|form| publishes_ml_kem_1024(&form));
+        .is_some_and(|form| publishes_ml_kem(&form));
     if !web_form_current && let Some(scid) = did.split(':').nth(2) {
         let parallel = generate_parallel_did_web(state, did, scid);
         let written = match serde_json::to_string_pretty(&parallel) {
@@ -693,7 +697,7 @@ mod tests {
         assert_eq!(publish_error, None);
         let document = load_did_json(storage.path(), &point).await;
         assert_eq!(key_agreement_ids(&document), ["key-2", "key-3", "key-4"]);
-        assert!(publishes_ml_kem_1024(&document));
+        assert!(publishes_ml_kem(&document));
         assert!(
             document
                 .to_string()
@@ -709,6 +713,33 @@ mod tests {
             (Upgrade::Unchanged, None)
         );
         assert_eq!(load_did_json(storage.path(), &point).await, document);
+    }
+
+    #[tokio::test]
+    async fn a_connection_point_minted_with_ml_kem_768_alone_is_post_quantum_and_keeps_its_keys() {
+        let storage = tempfile::tempdir().unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let (did, _, _) = crate::gateways::connection_points::handlers::generate_connection_point_identity_web_with(
+            &id,
+            "example.com",
+            storage.path(),
+            "https://mediator.example.com",
+            KeyAgreementAlgorithm::Mlkem768,
+        )
+        .await
+        .unwrap();
+        let point = connection_point(&id, &did, ConnectionPointDidMethod::Web);
+        let document = load_did_json(storage.path(), &point).await;
+
+        assert_eq!(posture(&point, storage.path()).await, KeyAgreementPosture::PostQuantum);
+        assert_eq!(
+            add_ml_kem_keys(&point, storage.path(), None)
+                .await
+                .unwrap(),
+            (Upgrade::Unchanged, None)
+        );
+        assert_eq!(load_did_json(storage.path(), &point).await, document);
+        assert_eq!(key_agreement_ids(&document), ["key-2", "key-3"]);
     }
 
     #[tokio::test]
@@ -1023,10 +1054,10 @@ mod tests {
             .await
             .expect("the new log verifies");
         let state = latest_entry(&log).unwrap()["state"].clone();
-        assert!(publishes_ml_kem_1024(&state));
+        assert!(publishes_ml_kem(&state));
         assert_eq!(key_agreement_ids(&state), ["key-2", "key-3", "key-4", "key-5"]);
         assert_secrets_match(&point, storage.path(), &state).await;
-        assert!(publishes_ml_kem_1024(&load_did_json(storage.path(), &point).await));
+        assert!(publishes_ml_kem(&load_did_json(storage.path(), &point).await));
         assert_eq!(posture(&point, storage.path()).await, KeyAgreementPosture::PostQuantum);
         assert_eq!(
             add_ml_kem_keys(&point, storage.path(), None)
@@ -1143,7 +1174,7 @@ mod tests {
 
         assert_eq!(retry[0].outcome, Some(Upgrade::Unchanged));
         assert_eq!(retry[0].publish_error, None);
-        assert!(publishes_ml_kem_1024(&load_did_json(storage.path(), &point).await));
+        assert!(publishes_ml_kem(&load_did_json(storage.path(), &point).await));
     }
 
     #[cfg(feature = "didwebvh")]
@@ -1224,7 +1255,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(log_entries(&log).len(), 2);
-        assert!(publishes_ml_kem_1024(&latest_entry(&log).unwrap()["state"]));
+        assert!(publishes_ml_kem(&latest_entry(&log).unwrap()["state"]));
         assert_eq!(posture(&point, storage.path()).await, KeyAgreementPosture::PostQuantum);
     }
 
