@@ -121,9 +121,10 @@ Point, identifies callers by the same claim.
 ### Tenant check of STS tokens
 
 A JWT verification strategy can trust the tokens this gateway's [STS](STS.md) issues, under the
-gateway DID or the MCP issuer. Every access token and ID-JAG the STS issues names the managed
+gateway DID, the MCP issuer or, when a trust agent signs them, the
+[issuer DID of its key](TRUST_AGENT_SIGNING.md#issuer-dids). Every access token and ID-JAG the STS issues names the managed
 connection it was minted for by its record id in `connection_id`, which never changes, unlike the
-`client_id` an administrator can rename or reuse after a delete. After a token of either issuer
+`client_id` an administrator can rename or reuse after a delete. After a token of any of these issuers
 passes the strategy's signature, issuer, lifetime and audience checks, JWT bearer authentication
 looks that connection up and accepts the token only when:
 
@@ -140,8 +141,15 @@ surface. The gateway log records the token's `connection_id`, `client_id` and `j
 for a cross-tenant token the connection's tenant too. The check applies on every JWT Bearer
 method of an Access Point or Transit Point, on the surface and its variants, to direct and Fabric
 callers, whatever the method's audiences. While the managed connections cannot be read, including
-when their store failed to open at startup, a token of either issuer fails as an internal error.
+when their store failed to open at startup, a token of any of these issuers fails as an internal error.
 Tokens of any other issuer are not checked.
+
+A token whose issuer is the DID of a trust agent's key names the gateway DID in `gateway_did`, so the
+gateway knows its own tokens without asking the trust agent, also after Gateway signing changes or
+the trust agent's connection is revoked. A token of a `did:key` or `did:webvh` issuer without that
+claim, as releases before the claim issued them, is checked when its `connection_id` names a
+connection of this gateway, so tokens issued before an upgrade need no reissue. A token that names
+another gateway there is that gateway's.
 
 The MCP Resource Server ([`mcp_http.authorization`](MCP_METADATA.md)) runs the same check on the
 resource tokens it verifies, on a surface's Access Point and Transit Points, over Fabric, and on an

@@ -248,6 +248,33 @@ pub trait StsClientRegistry: Send + Sync {
 /// without touching this call site.
 pub struct VcIssuerSigner {
     pub authority: Arc<dyn crate::identity::authority::CredentialAuthority>,
+    /// Whose DID a token under another issuer DID names.
+    pub gateway: Arc<VCIssuer>,
+}
+
+impl VcIssuerSigner {
+    /// `claims`, naming the gateway DID when the issuer is another DID, as a
+    /// trust agent's key is (`crate::sts::token_origin`).
+    async fn naming_the_gateway<'a>(
+        &self,
+        claims: &'a Value,
+    ) -> Result<std::borrow::Cow<'a, Value>, StsError> {
+        let gateway_did = self
+            .gateway
+            .get_issuer_did()
+            .await
+            .map_err(|e| StsError::ServerError(format!("gateway DID lookup failed: {e}")))?;
+        let under_another_did = claims
+            .get("iss")
+            .and_then(Value::as_str)
+            .is_some_and(|issuer| issuer.starts_with("did:") && issuer != gateway_did);
+        if !under_another_did {
+            return Ok(std::borrow::Cow::Borrowed(claims));
+        }
+        let mut claims = claims.clone();
+        claims[crate::sts::token_origin::GATEWAY_DID_CLAIM] = json!(gateway_did);
+        Ok(std::borrow::Cow::Owned(claims))
+    }
 }
 
 #[async_trait::async_trait]
@@ -264,7 +291,11 @@ impl StsSigner for VcIssuerSigner {
         claims: &Value,
     ) -> Result<String, StsError> {
         self.authority
-            .sign_token(claims)
+            .sign_token(
+                self.naming_the_gateway(claims)
+                    .await?
+                    .as_ref(),
+            )
             .await
             .map_err(|e| StsError::ServerError(format!("token signing failed: {e}")))
     }
@@ -274,7 +305,12 @@ impl StsSigner for VcIssuerSigner {
         claims: &Value,
     ) -> Result<String, StsError> {
         self.authority
-            .sign_token_typ(claims, ID_JAG_JWT_TYP)
+            .sign_token_typ(
+                self.naming_the_gateway(claims)
+                    .await?
+                    .as_ref(),
+                ID_JAG_JWT_TYP,
+            )
             .await
             .map_err(|e| StsError::ServerError(format!("token signing failed: {e}")))
     }
@@ -1097,7 +1133,10 @@ pub fn build_sts_router(
     let replay = crate::storage::single_use::global().ok();
     let throttle = Arc::new(crate::sts::throttle::TokenEndpointThrottle::from_config(&config.throttle));
     let state = StsState {
-        signer: Arc::new(VcIssuerSigner { authority: signing_authority }),
+        signer: Arc::new(VcIssuerSigner {
+            authority: signing_authority,
+            gateway: vc_issuer,
+        }),
         verifier,
         vp_verifier,
         clients,
@@ -2169,8 +2208,10 @@ mod tests {
     /// empty set.
     #[tokio::test]
     async fn test_unreadable_signing_keys_answer_503_with_retry_after() {
+        let (gateway, _dir) = crate::identity::test_helpers::test_vc_issuer().await;
         let signer = VcIssuerSigner {
             authority: Arc::new(UnreadableKeys),
+            gateway: Arc::new(gateway),
         };
         let error = signer
             .public_jwks()
@@ -2189,6 +2230,74 @@ mod tests {
                     .as_str()
             )
         );
+    }
+
+    /// An authority whose signed token is its claims, as JSON.
+    struct EchoesClaims;
+
+    #[async_trait::async_trait]
+    impl crate::identity::authority::CredentialAuthority for EchoesClaims {
+        async fn issuer_did(&self) -> anyhow::Result<String> {
+            Ok("did:key:z6MkAgent".to_string())
+        }
+        async fn issuer_jwks(&self) -> anyhow::Result<Value> {
+            Ok(json!({ "keys": [] }))
+        }
+        async fn sign_token(
+            &self,
+            claims: &Value,
+        ) -> anyhow::Result<String> {
+            Ok(claims.to_string())
+        }
+        async fn sign_token_typ(
+            &self,
+            claims: &Value,
+            _typ: &str,
+        ) -> anyhow::Result<String> {
+            Ok(claims.to_string())
+        }
+    }
+
+    #[tokio::test]
+    async fn only_a_token_under_another_did_names_the_gateway() {
+        let (gateway, _dir) = crate::identity::test_helpers::test_vc_issuer().await;
+        let gateway_did = gateway
+            .get_issuer_did()
+            .await
+            .unwrap();
+        let signer = VcIssuerSigner {
+            authority: Arc::new(EchoesClaims),
+            gateway: Arc::new(gateway),
+        };
+        for (issuer, named) in [
+            ("did:key:z6MkAgent", Some(gateway_did.as_str())),
+            ("did:webvh:QmAgent:agent.example", Some(gateway_did.as_str())),
+            (gateway_did.as_str(), None),
+            ("https://gw.example/api/oauth2/mcp", None),
+        ] {
+            let claims = json!({ "iss": issuer, "sub": "user" });
+            for token in [
+                signer
+                    .sign(&claims)
+                    .await
+                    .unwrap(),
+                signer
+                    .sign_id_jag(&claims)
+                    .await
+                    .unwrap(),
+            ] {
+                let signed: Value = serde_json::from_str(&token).unwrap();
+                assert_eq!(
+                    signed
+                        .get("gateway_did")
+                        .and_then(Value::as_str),
+                    named,
+                    "{issuer}"
+                );
+                assert_eq!(signed["iss"], issuer);
+                assert_eq!(signed["sub"], "user");
+            }
+        }
     }
 
     /// Signer mock: `sign` returns the claim set serialized as JSON so a test can
