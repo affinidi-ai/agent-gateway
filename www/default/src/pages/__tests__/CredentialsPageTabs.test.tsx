@@ -99,6 +99,16 @@ describe('CredentialsPage tab permissions', () => {
     expect(screen.getByTestId('workload-issuers-tab')).toBeInTheDocument();
   });
 
+  it('opens on Workload Issuers for a user who may view only those', () => {
+    mockGranted = new Set(['workload_issuers.view']);
+    visit('/credentials');
+
+    expect(screen.getByTestId('credentials-workload-issuers-tab-trigger')).toHaveAttribute(
+      'aria-selected',
+      'true'
+    );
+  });
+
   it('hides the Workload Issuers tab while workload_authorization_grants is off, whatever the permissions', () => {
     mockGrantsOn = false;
     mockGranted = new Set(['settings.view', 'workload_issuers.view']);

@@ -9,7 +9,11 @@ import Sidebar from '../components/Sidebar';
 import ProtectedRoute from '../components/ProtectedRoute';
 import AgentPayRoute from '../components/AgentPayRoute';
 import WorkloadGrantsRoute from '../components/WorkloadGrantsRoute';
-import { connectionsPermissions, useAgentPayFlag } from '../utils/featureFlags';
+import {
+  connectionsPermissions,
+  credentialsPermissions,
+  useAgentPayFlag,
+} from '../utils/featureFlags';
 import ScrollToTop from '../components/ScrollToTop';
 import Header from '../components/Header';
 import Dashboard from './Dashboard';
@@ -649,13 +653,7 @@ const AppContent: React.FC<AuthenticatedAppProps> = ({ onLogout }) => {
                 <Route
                   path="/credentials"
                   element={
-                    <ProtectedRoute
-                      permission={[
-                        'settings.view',
-                        'credential_providers.view',
-                        'delegation_vault.view',
-                      ]}
-                    >
+                    <ProtectedRoute permission={credentialsPermissions(true)}>
                       <CredentialsPage />
                     </ProtectedRoute>
                   }

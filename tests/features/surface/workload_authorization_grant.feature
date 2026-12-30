@@ -47,7 +47,7 @@ Feature: Workload Authorization Grants at the MCP issuer
     And agent "triage" of workload issuer "platform" holds a workload authorization grant
     When agent "triage" presents its workload authorization grant for resource "https://gateway.bdd.example/other"
     Then the response status is 400
-    And the response is an "invalid_target" error
+    And the response is an "invalid_grant" error
     And no token is issued
 
   Scenario: A shared platform's grant is accepted only for the tenant claim the operator registered
@@ -98,6 +98,15 @@ Feature: Workload Authorization Grants at the MCP issuer
     Then the response status is 400
     And the response is an "invalid_grant" error
     And no token is issued
+
+  Scenario: A registration made before another tenant owned the MCP Access Point no longer blocks the owner
+    Given the operator registers workload issuer "platform" of tenant "tenant_a" for the MCP Access Point
+    And the operator has given the surface to tenant "tenant_b"
+    And the operator registers workload issuer "platform" of tenant "tenant_b" for the MCP Access Point
+    And agent "triage" of workload issuer "platform" holds a workload authorization grant
+    When agent "triage" presents its workload authorization grant for the MCP Access Point
+    Then the response status is 200
+    And the issued token is scoped to the MCP Access Point
 
   Scenario: A grant presented with a secret is refused
     Given the operator registers workload issuer "platform" for the MCP Access Point with scope "read"

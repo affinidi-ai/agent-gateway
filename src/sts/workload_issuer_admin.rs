@@ -160,15 +160,31 @@ async fn save(
             error!(error = %e, "Failed to list workload issuers before a save");
             internal()
         })?;
-    if others
+    for other in others
         .iter()
-        .any(|other| other.id != issuer.id && other.overlaps(&issuer))
+        .filter(|other| other.id != issuer.id && other.overlaps(&issuer))
     {
-        return Err(refusal(
-            StatusCode::CONFLICT,
-            "another workload issuer already accepts grants from this issuer for one of these resources; list different \
-             resources, or give each a required_claim with the same name and a different value",
-        ));
+        for resource in issuer
+            .allowed_resources
+            .iter()
+            .filter(|resource| {
+                other
+                    .allowed_resources
+                    .contains(resource)
+            })
+        {
+            if other
+                .reaches(owners, resource)
+                .await
+                .map_err(|_| internal())?
+            {
+                return Err(refusal(
+                    StatusCode::CONFLICT,
+                    "another workload issuer already accepts grants from this issuer for one of these resources; list \
+                     different resources, or give each a required_claim with the same name and a different value",
+                ));
+            }
+        }
     }
     let saved = match existing {
         None => store.create(issuer).await,
@@ -538,6 +554,35 @@ mod tests {
                 .0,
             StatusCode::CONFLICT
         );
+    }
+
+    #[tokio::test]
+    async fn a_registration_that_can_no_longer_reach_the_resource_does_not_block_its_owner() {
+        struct OwnedByTenantB;
+        #[async_trait::async_trait]
+        impl StsResourceOwners for OwnedByTenantB {
+            async fn declaring_tenants(
+                &self,
+                _resource: &str,
+            ) -> anyhow::Result<Vec<Option<String>>> {
+                Ok(vec![Some("tenant-b".into())])
+            }
+        }
+        let of = |tenant: &str| WorkloadIssuer {
+            id: format!("wi-{tenant}"),
+            tenant_id: Some(tenant.into()),
+            ..workload_issuer()
+        };
+        let fixture = fixture().await;
+        fixture
+            .store
+            .create(of("tenant-a"))
+            .await
+            .unwrap();
+
+        let saved = save(fixture.store.as_ref(), &OwnedByTenantB, of("tenant-b"), None).await;
+
+        assert!(saved.is_ok(), "{:?}", saved.map_err(|(status, _)| status));
     }
 
     #[tokio::test]

@@ -14,6 +14,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::sts::errors::StsError;
 use tracing::info;
 use uuid::Uuid;
 
@@ -176,6 +178,34 @@ impl WorkloadIssuer {
                 (&self.required_claim, &other.required_claim),
                 (Some(mine), Some(theirs)) if mine.name == theirs.name && mine.value != theirs.value
             )
+    }
+
+    /// Whether a grant with these claims, asking for `resource`, belongs to this
+    /// issuer.
+    pub fn serves(
+        &self,
+        claims: &Value,
+        resource: &str,
+    ) -> bool {
+        self.matches(claims)
+            && self
+                .allowed_resources
+                .iter()
+                .any(|allowed| allowed == resource)
+    }
+
+    /// Whether this issuer may still get tokens for `resource`: a tenant's
+    /// cannot once another tenant serves it.
+    pub async fn reaches(
+        &self,
+        owners: &dyn crate::sts::resource_owners::StsResourceOwners,
+        resource: &str,
+    ) -> Result<bool, StsError> {
+        match crate::sts::resource_owners::ensure_client_may_target(owners, self.tenant_id.as_deref(), resource).await {
+            Ok(()) => Ok(true),
+            Err(StsError::InvalidTarget(_)) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     /// Whether a grant with these claims belongs to this issuer: its `iss` is

@@ -2430,12 +2430,13 @@ strategy picker: on a new provider, appliance-wide ones only. The labels say "Lo
   reads **Back** while read-only) return to `/credentials?tab=credential-providers`. The tab
   shows **Add Provider** with `.edit` and the row delete button with `.delete`.
 - The Credentials page and its sidebar entry open for `settings.view`,
-  `credential_providers.view` or `delegation_vault.view` (`ProtectedRoute`'s `permission` takes
-  one permission or a list of which any one is enough). The JWT Verification tab needs
+  `credential_providers.view`, `delegation_vault.view` or `workload_issuers.view`
+  (`credentialsPermissions`; the sidebar counts the last only while
+  `workload_authorization_grants` is on). The JWT Verification tab needs
   `settings.view`, the Credential Providers tab `credential_providers.view`, and the Credential
   Tokens and Delegated Access tabs `delegation_vault.view`, the permission the vault API asks
-  for. The page opens on the first of JWT Verification, Credential Providers and Credential
-  Tokens the user may see.
+  for. The page opens on the first of JWT Verification, Credential Providers, Credential
+  Tokens and Workload Issuers the user may see.
 - The credential provider routes live in `src/pages/credentialProviderRoutes.tsx`. The retired
   OIDC Providers pages are gone; `/oidc-providers` and every path under it redirect to
   `/credentials?tab=credential-providers`.

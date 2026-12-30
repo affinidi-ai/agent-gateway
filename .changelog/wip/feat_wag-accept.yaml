@@ -104,6 +104,13 @@ changes:
   fixed: []
   removed: []
   security:
+    - timestamp: '2026-12-30T12:00:00Z'
+      title: Hide which platforms are registered from unverified workload grants
+      description: >-
+        Every refusal the registrations decide before a grant's signature is
+        verified now reads the same, and the reason is in the log. A tenant's
+        registration for a resource another tenant has come to serve no longer
+        takes grants or blocks the owner's registration.
     - timestamp: '2026-12-29T18:00:00Z'
       title: Redeem a workload grant once across every registration that accepts it
       description: >-

@@ -52,6 +52,16 @@ const MAX_JTI_LEN: usize = 1024;
 /// How much of each unverified claim a refusal logs.
 const MAX_LOGGED_CLAIM_LEN: usize = 256;
 
+/// The one refusal for a grant whose signature has not been verified, so it
+/// does not tell a caller which platforms are registered here. The log says why.
+fn not_accepted() -> StsError {
+    StsError::InvalidGrant(
+        "the grant was not accepted; an administrator of this authorization server must check that its issuer is \
+         registered for this resource, and the platform that signed it must sign it with a key registered here"
+            .into(),
+    )
+}
+
 /// Verifies a grant's signature, `iss`, `exp`, `nbf` and `aud` with a workload
 /// issuer's own keys and returns its claims.
 #[async_trait::async_trait]
@@ -114,11 +124,7 @@ impl WorkloadGrantVerifier for JwksWorkloadGrantVerifier {
             .await
             .map_err(|error| {
                 tracing::info!(workload_issuer = %issuer.id, %error, "Refused a workload authorization grant that did not verify");
-                StsError::InvalidGrant(
-                    "the grant could not be verified; the platform that signed it must sign it with a key registered for \
-                     it here"
-                        .into(),
-                )
+                not_accepted()
             })
     }
 }
@@ -223,42 +229,48 @@ pub fn matching_issuer<'a>(
     claims: &Value,
     resource: &str,
 ) -> Result<&'a WorkloadIssuer, StsError> {
-    let mut registered = issuers
+    let mut serving = issuers
         .iter()
-        .filter(|issuer| issuer.matches(claims))
-        .peekable();
-    if registered.peek().is_none() {
-        return Err(StsError::InvalidGrant(
-            "the grant's issuer is not registered here; an administrator of this authorization server must register it"
-                .into(),
-        ));
-    }
-    let mut serving = registered.filter(|issuer| {
-        issuer
-            .allowed_resources
-            .iter()
-            .any(|allowed| allowed == resource)
-    });
+        .filter(|issuer| issuer.serves(claims, resource));
     match (serving.next(), serving.next()) {
         (Some(issuer), None) => Ok(issuer),
-        (None, _) => Err(StsError::InvalidTarget(
-            "the resource is not available to this issuer's agents; an administrator of this authorization server \
-             decides which are"
-                .into(),
-        )),
+        (None, _) => {
+            tracing::info!("Refused a workload authorization grant that no workload issuer accepts for the resource");
+            Err(not_accepted())
+        }
         (Some(first), Some(second)) => {
             tracing::error!(
                 first = %first.id,
                 second = %second.id,
                 "Refused a workload authorization grant that more than one workload issuer accepts"
             );
-            Err(StsError::InvalidGrant(
-                "more than one registered issuer accepts the grant; an administrator of this authorization server \
-                 must correct them"
-                    .into(),
-            ))
+            Err(not_accepted())
         }
     }
+}
+
+/// The registrations that serve this grant and can still reach `resource`. One
+/// whose resource another tenant has come to serve is left out, so it does not
+/// stand in the owner's way.
+async fn reaching_issuers(
+    issuers: Vec<WorkloadIssuer>,
+    owners: &dyn crate::sts::resource_owners::StsResourceOwners,
+    claims: &Value,
+    resource: &str,
+) -> Result<Vec<WorkloadIssuer>, StsError> {
+    let mut reaching = Vec::new();
+    for issuer in issuers
+        .into_iter()
+        .filter(|issuer| issuer.serves(claims, resource))
+    {
+        if issuer
+            .reaches(owners, resource)
+            .await?
+        {
+            reaching.push(issuer);
+        }
+    }
+    Ok(reaching)
 }
 
 /// The agent a verified grant names, with the claims the token endpoint uses.
@@ -508,7 +520,13 @@ async fn redeem(
         StsError::InvalidGrant("the grant is not a compact JWT; the agent must present the grant as signed".into())
     })?;
     let resource = profile.requested_resource(form.resource.as_deref(), form.audience.as_deref(), false)?;
+    let issuers = reaching_issuers(issuers, state.resource_owners.as_ref(), &unverified, &resource).await?;
     let registration = matching_issuer(&issuers, &unverified, &resource)?;
+    let claims = state
+        .workload
+        .verifier
+        .verify(grant, registration, &profile.issuer)
+        .await?;
     let typing = grant_typing(grant);
     match typing {
         GrantTyping::Typed => {}
@@ -527,11 +545,6 @@ async fn redeem(
             ));
         }
     }
-    let claims = state
-        .workload
-        .verifier
-        .verify(grant, registration, &profile.issuer)
-        .await?;
     let now = crate::sts::handlers::now_secs();
     let max_lifetime_secs = state
         .config
@@ -539,14 +552,6 @@ async fn redeem(
     let untyped = typing == GrantTyping::Untyped;
     let agent = check_grant_claims(&claims, registration, &profile.issuer, now, max_lifetime_secs, untyped)?;
 
-    crate::sts::resource_owners::ensure_client_may_target(
-        state.resource_owners.as_ref(),
-        registration
-            .tenant_id
-            .as_deref(),
-        &resource,
-    )
-    .await?;
     let scopes = granted_scopes(form.scope.as_deref(), agent.scopes.as_deref(), &registration.allowed_scopes)?;
     let subject = bound_subject(registration, &agent)?;
 
@@ -984,7 +989,7 @@ mod tests {
             assert_eq!(audience, PROFILE_ISSUER, "a grant is verified for this authorization server");
             let mut parts = grant.split('.');
             let (_, Some(payload), Some("dmFsaWQ")) = (parts.next(), parts.next(), parts.next()) else {
-                return Err(StsError::InvalidGrant("the grant could not be verified".into()));
+                return Err(not_accepted());
             };
             let claims: Value = serde_json::from_slice(
                 &base64::engine::general_purpose::URL_SAFE_NO_PAD
@@ -1322,7 +1327,7 @@ mod tests {
         let grant = signed(&live_grant());
         assert!(matches!(
             exchange(&state, &HeaderMap::new(), &form(&grant, Some("https://gateway.example/mcp/beta"), None)).await,
-            Err(StsError::InvalidTarget(_))
+            Err(StsError::InvalidGrant(_))
         ));
         exchange(&state, &HeaderMap::new(), &form(&grant, Some(RESOURCE), None))
             .await
@@ -1374,7 +1379,7 @@ mod tests {
     #[tokio::test]
     async fn the_resource_is_required_and_must_be_the_issuers() {
         let (state, _dir) = state_with(vec![workload_issuer()], Arc::new(Recording(Default::default()))).await;
-        for resource in [None, Some("https://gateway.example/mcp/beta"), Some("http://gateway.example/mcp/alpha")] {
+        for resource in [None, Some("http://gateway.example/mcp/alpha")] {
             assert!(
                 matches!(
                     exchange(&state, &HeaderMap::new(), &form(&signed(&live_grant()), resource, None)).await,
@@ -1383,6 +1388,8 @@ mod tests {
                 "{resource:?}"
             );
         }
+        let unlisted = form(&signed(&live_grant()), Some("https://gateway.example/mcp/beta"), None);
+        assert!(matches!(exchange(&state, &HeaderMap::new(), &unlisted).await, Err(StsError::InvalidGrant(_))));
     }
 
     #[tokio::test]
@@ -1438,8 +1445,75 @@ mod tests {
         state.resource_owners = Arc::new(OtherTenant);
         assert!(matches!(
             exchange(&state, &HeaderMap::new(), &form(&signed(&live_grant()), Some(RESOURCE), None)).await,
-            Err(StsError::InvalidTarget(_))
+            Err(StsError::InvalidGrant(_))
         ));
+    }
+
+    /// Declares every resource for `tenant-b`.
+    struct OwnedByTenantB;
+
+    #[async_trait::async_trait]
+    impl crate::sts::resource_owners::StsResourceOwners for OwnedByTenantB {
+        async fn declaring_tenants(
+            &self,
+            _resource: &str,
+        ) -> anyhow::Result<Vec<Option<String>>> {
+            Ok(vec![Some("tenant-b".into())])
+        }
+    }
+
+    #[tokio::test]
+    async fn a_registration_that_cannot_reach_the_resource_does_not_stand_in_its_owners_way() {
+        let of = |id: &str, tenant: &str| WorkloadIssuer {
+            id: id.into(),
+            tenant_id: Some(tenant.into()),
+            ..workload_issuer()
+        };
+        let policy = Arc::new(Recording(Default::default()));
+        let (mut state, _dir) = state_with(vec![of("wi-a", "tenant-a"), of("wi-b", "tenant-b")], policy.clone()).await;
+        state.resource_owners = Arc::new(OwnedByTenantB);
+        exchange(&state, &HeaderMap::new(), &form(&signed(&live_grant()), Some(RESOURCE), None))
+            .await
+            .expect("the owner's registration takes the grant");
+        let input = policy
+            .0
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap();
+        assert_eq!(input["sts"]["workload"]["issuer_id"], "wi-b");
+    }
+
+    #[tokio::test]
+    async fn a_caller_without_a_verified_grant_cannot_tell_what_is_registered() {
+        let (state, _dir) = state_with(vec![requiring("org_1")], Arc::new(Recording(Default::default()))).await;
+        let mut grant = live_grant();
+        grant["iss"] = json!("https://identity.anthropic.com/agents");
+        grant["tenant"] = json!("org_1");
+        let mut unknown = grant.clone();
+        unknown["iss"] = json!("https://identity.example/other");
+        let mut wrong_claim = grant.clone();
+        wrong_claim["tenant"] = json!("org_2");
+        let unsigned = |typ, claims: &Value| compact(typ, claims);
+
+        let mut refusals = Vec::new();
+        for (presented, resource) in [
+            (unsigned(Some(WORKLOAD_GRANT_JWT_TYP), &unknown), RESOURCE),
+            (unsigned(Some(WORKLOAD_GRANT_JWT_TYP), &wrong_claim), RESOURCE),
+            (unsigned(Some(WORKLOAD_GRANT_JWT_TYP), &grant), "https://gateway.example/mcp/beta"),
+            (unsigned(Some(WORKLOAD_GRANT_JWT_TYP), &grant), RESOURCE),
+            (unsigned(None, &grant), RESOURCE),
+            (unsigned(Some("oauth-id-jag+jwt"), &grant), RESOURCE),
+        ] {
+            let refused = exchange(&state, &HeaderMap::new(), &form(&presented, Some(resource), None)).await;
+            refusals.push(format!("{:?}", refused.expect_err("the grant is refused")));
+        }
+        assert!(
+            refusals
+                .iter()
+                .all(|refusal| *refusal == refusals[0]),
+            "{refusals:#?}"
+        );
     }
 
     #[tokio::test]
@@ -1541,7 +1615,7 @@ mod tests {
 
         let neither = "https://gateway.example/third";
         let refused = exchange(&state, &HeaderMap::new(), &form(&signed(&live_grant()), Some(neither), None)).await;
-        assert!(matches!(refused, Err(StsError::InvalidTarget(_))), "{refused:?}");
+        assert!(matches!(refused, Err(StsError::InvalidGrant(_))), "{refused:?}");
     }
 
     #[test]

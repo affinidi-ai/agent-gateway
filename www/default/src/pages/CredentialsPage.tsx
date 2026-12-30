@@ -42,20 +42,24 @@ const CredentialsPage: React.FC = () => {
   const canViewProviders = !permissionsLoading && hasPermission('credential_providers.view');
   const canViewStrategies = !permissionsLoading && hasPermission('settings.view');
   const canViewVault = !permissionsLoading && hasPermission('delegation_vault.view');
-  const defaultTab: TabKey = canViewStrategies
-    ? 'jwt-verification'
-    : canViewProviders || !canViewVault
-      ? 'credential-providers'
-      : 'credential-tokens';
-  const initialTab: TabKey =
-    tabFromUrl && VALID_TABS.includes(tabFromUrl) ? tabFromUrl : defaultTab;
-  const [activeTab, setActiveTab] = useState<TabKey>(initialTab);
   const [searchTerm, setSearchTerm] = useState('');
   const canViewAudit = !permissionsLoading && hasPermission('audit.view');
   const canViewSts = !permissionsLoading && hasPermission('sts_clients.view');
   const workloadGrants = useWorkloadGrantsFlag();
   const canViewWorkloadIssuers =
     !permissionsLoading && workloadGrants.enabled && hasPermission('workload_issuers.view');
+  const defaultTab: TabKey = canViewStrategies
+    ? 'jwt-verification'
+    : canViewProviders
+      ? 'credential-providers'
+      : canViewVault
+        ? 'credential-tokens'
+        : canViewWorkloadIssuers
+          ? 'workload-issuers'
+          : 'credential-providers';
+  const initialTab: TabKey =
+    tabFromUrl && VALID_TABS.includes(tabFromUrl) ? tabFromUrl : defaultTab;
+  const [activeTab, setActiveTab] = useState<TabKey>(initialTab);
   const vault = useDelegationVault();
 
   useEffect(() => {

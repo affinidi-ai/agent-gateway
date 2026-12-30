@@ -238,6 +238,34 @@ async fn operator_registers_shared_workload_issuer_accepting_untyped_grants(
     register_workload_issuer(world, &platform, Some((&claim, &value)), &["read"], true).await;
 }
 
+#[given(expr = "the operator registers workload issuer {string} of tenant {string} for the MCP Access Point")]
+async fn operator_registers_workload_issuer_of_tenant(
+    world: &mut SurfaceWorld,
+    platform: String,
+    tenant: String,
+) {
+    let mut body = workload_issuer_body(world, &platform, None, &["read"], false);
+    body["name"] = json!(format!("BDD platform {platform} of {tenant}"));
+    body["tenant_id"] = json!(tenant);
+    let response = send_as_administrator(world, reqwest::Method::POST, WORKLOAD_ISSUERS, Some(&body)).await;
+    assert_eq!(response.status, 201, "registration of {tenant}: {}", response.body);
+}
+
+#[given(expr = "the operator has given the surface to tenant {string}")]
+async fn operator_has_given_surface_to_tenant(
+    world: &mut SurfaceWorld,
+    tenant: String,
+) {
+    let surface = crate::steps::credential_save::stored_surface(world).await;
+    let surface_id = surface["surface_id"]
+        .as_str()
+        .expect("the stored surface has an id");
+    let path = format!("/v1/tenant-ownership/surfaces/{surface_id}");
+    let response =
+        send_as_administrator(world, reqwest::Method::PUT, &path, Some(&json!({ "tenant_id": tenant }))).await;
+    assert_eq!(response.status, 200, "giving the surface to {tenant}: {}", response.body);
+}
+
 #[given(expr = "agent {string} of workload issuer {string} holds a workload authorization grant")]
 fn agent_holds_grant(
     world: &mut SurfaceWorld,
