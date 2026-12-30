@@ -1844,8 +1844,8 @@ other than an `@context` at the top of a presentation's proof.
 
 A presentation may take at most 256 KiB written as JSON, and carry at most 16 credentials, each
 with at most 4 proofs and 8 `credentialStatus` entries. One that is larger or carries more is
-refused before any of its credentials is resolved or verified, like a bad signature. The gateway's
-own presentations take 1 to 13 KB.
+refused before any of its credentials is resolved or verified, like a bad signature. A presentation
+of one ordinary credential takes 1 to 13 KB, depending on the signature format.
 
 The gateway verifies at most two of the presentations sent with one request, its identity credential
 and its identity binding, and refuses a further one unread, so the limits in this section also bound
@@ -1913,16 +1913,15 @@ which is not expanded itself, the credentials signed in an RDF-canonicalised for
 and the one on contexts. A presentation of one credential holds
 about 30, and one of 16 credentials under 1,000.
 
-The gateway passes on the credentials of a verified identity binding after its own credential, in the
-presentation it signs for the peer gateway it forwards to or for the answer. It signs in
-`eddsa-rdfc-2022`, so it canonicalises every credential it passes on, including ones signed in a JCS
-format that it did not canonicalise to verify them. Before signing, it checks that presentation
-against every limit above, whatever format each credential is signed in. When it is over one, holds a
-context the gateway does not carry, or cannot be signed, the gateway logs why and signs a
-presentation of its own credential alone. The binding still counts here: policy sees it, and its
-presentation is used. The next gateway sees only this gateway's credential, which is the same with or
-without the others. Each gateway a request passes through adds its own credential, so a binding of 15
-credentials is passed on by the first gateway and not by the next.
+The gateway may add the credentials of a verified identity binding after its own credential, in the
+presentation it signs for the peer gateway it forwards to or for the answer. When it signs with a key
+it holds, it signs in `eddsa-rdfc-2022` and so canonicalises every credential it adds, including ones
+signed in a JCS format that it did not canonicalise to verify them. Whoever holds the key, it first
+checks that presentation against the limits above on size, contents and work, whatever format each
+credential is signed in. When it is over one, holds a context the gateway does not carry, or cannot be
+signed, the gateway logs why and signs a presentation of its own credential alone. The binding still
+counts here: policy sees it, and its presentation is used. The gateway's own credential is the same
+with or without the others.
 
 The receiver check has no exception for an issuer. A presentation from the peer's own issuer and
 one from an issuer the operator trusts for the connection (`trusted_issuer_dids`, see

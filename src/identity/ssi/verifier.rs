@@ -1034,9 +1034,9 @@ async fn refusing_panics<T>(work: impl Future<Output = Result<T>>) -> Result<T> 
         .unwrap_or_else(|_| anyhow::bail!("the presentation cannot be read by the libraries that verify it"))
 }
 
-/// Refuses `credentials` when a verifier would refuse the presentation `holder` signs over them for
-/// `domain`: it runs the verifier's own limits on that presentation, whatever suites signed the
-/// credentials, since the gateway canonicalises them all when it signs.
+/// Refuses `credentials` when the presentation `holder` signs over them for `domain` is over one of
+/// the verifier's limits on size, contents and work, whatever suites signed the credentials, since a
+/// local signer canonicalises them all.
 pub(crate) async fn check_presentable(
     holder: &str,
     domain: Option<&str>,

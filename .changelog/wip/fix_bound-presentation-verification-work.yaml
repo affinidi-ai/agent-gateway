@@ -22,8 +22,8 @@ changes:
         Limits also apply to its nesting, its values, the JSON-LD contexts it
         names and the length of its keys and signatures. The gateway verifies
         at most two presentations sent with one request, and refuses one that
-        a library verifying it fails on. Presentations the gateway signs are
-        far below every limit.
+        a library verifying it fails on. A presentation of one ordinary
+        credential is far below every limit.
     - timestamp: '2026-12-30T11:00:00Z'
       title: ⭐ Accept only known JSON-LD contexts and proof formats
       description: >-
