@@ -75,6 +75,33 @@ Feature: Gateway-level policies control fabric callers
     And the response says "Agent trust policy denied the request: listing tools is not allowed"
     And MCP server "bravo" did not receive a forwarded MCP request
 
+  Scenario: An MCP caller refused over fabric because the trust registry did not answer is told so
+    Given a fabric with 2 gateways
+    And gateway 2 has an MCP surface "alpha" targeting MCP server "bravo"
+    And gateway 1 has an MCP surface "charlie" forwarding over fabric to gateway 2 surface "alpha"
+    And surface "alpha" has a caller-leg Trust Check against a trust registry that is not connected
+    And surface "alpha" has a request policy that denies all requests
+    When the caller asks gateway 1 MCP surface "charlie" for available tools
+    Then the response status is 403
+    And the MCP response is a JSON-RPC error with code -32001
+    And the MCP response id matches the request id
+    And the response says "Agent trust policy denied the request: trust registry could not be reached (TRUST_REGISTRY_UNREACHABLE)"
+    And MCP server "bravo" did not receive a forwarded MCP request
+
+  Scenario: An MCP caller refused by the sending gateway is not told about the target's trust registry
+    Given a fabric with 2 gateways
+    And gateway 2 has an MCP surface "alpha" targeting MCP server "bravo"
+    And gateway 1 has an MCP surface "charlie" forwarding over fabric to gateway 2 surface "alpha"
+    And surface "charlie" has a target-leg Trust Check against a trust registry that is not connected
+    And surface "charlie" has a request policy that denies all requests
+    When the caller asks gateway 1 MCP surface "charlie" for available tools
+    Then the response status is 403
+    And the MCP response is a JSON-RPC error with code -32001
+    And the MCP response id matches the request id
+    And the response says "Agent trust policy denied the request"
+    And the response does not say "trust registry could not be reached"
+    And MCP server "bravo" did not receive a forwarded MCP request
+
   Scenario: An MCP caller refused by the sending gateway's own surface policy gets an MCP error with the reason
     Given a fabric with 2 gateways
     And gateway 2 has an MCP surface "alpha" targeting MCP server "bravo"

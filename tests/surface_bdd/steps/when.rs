@@ -442,6 +442,13 @@ async fn start_gateway_if_needed(world: &mut SurfaceWorld) {
         );
     }
 
+    crate::steps::remote_gateway_seed::seed_remote_gateways(
+        &temp_dir
+            .path()
+            .join("_storage"),
+        &world.seeded_remote_gateways,
+    );
+
     if world.affinidi_cache_seeded {
         let cache_dir = temp_dir
             .path()
@@ -770,20 +777,7 @@ pub(crate) async fn build_new_surface_payload(
     if public {
         access_point.insert("public".to_string(), serde_json::json!(true));
     }
-    if let Some(auth) = &world
-        .surface_config
-        .source_auth
-    {
-        let methods: Vec<serde_json::Value> = std::iter::once(auth)
-            .chain(
-                &world
-                    .surface_config
-                    .additional_source_auth,
-            )
-            .map(config::source_auth::caller_authentication_method_json)
-            .collect();
-        access_point.insert("caller_authentication".to_string(), serde_json::json!({ "methods": methods }));
-    }
+    insert_caller_authentication(world, access_point);
     if let Some(header) = &world
         .surface_config
         .identity_binding_header
@@ -815,7 +809,28 @@ pub(crate) async fn build_new_surface_payload(
     payload
 }
 
-fn record_caller_response(
+/// Puts the scenario's caller authentication methods, if any, on `access_point`.
+pub(crate) fn insert_caller_authentication(
+    world: &SurfaceWorld,
+    access_point: &mut serde_json::Map<String, serde_json::Value>,
+) {
+    if let Some(auth) = &world
+        .surface_config
+        .source_auth
+    {
+        let methods: Vec<serde_json::Value> = std::iter::once(auth)
+            .chain(
+                &world
+                    .surface_config
+                    .additional_source_auth,
+            )
+            .map(config::source_auth::caller_authentication_method_json)
+            .collect();
+        access_point.insert("caller_authentication".to_string(), serde_json::json!({ "methods": methods }));
+    }
+}
+
+pub(crate) fn record_caller_response(
     world: &mut SurfaceWorld,
     response: RecordedHttpResponse,
 ) {
@@ -940,7 +955,7 @@ pub(crate) fn build_request_body(protocol: &str) -> serde_json::Value {
     }
 }
 
-async fn send_json_request_to_path_and_record(
+pub(crate) async fn send_json_request_to_path_and_record(
     world: &mut SurfaceWorld,
     path_and_query: &str,
     body: serde_json::Value,
@@ -1011,7 +1026,7 @@ async fn send_raw_string_request_with_headers_and_record(
     record_replacement_mock_observation(world).await;
 }
 
-async fn send_request_to_path_and_record(
+pub(crate) async fn send_request_to_path_and_record(
     world: &mut SurfaceWorld,
     path_and_query: &str,
     headers: Vec<(String, String)>,
@@ -1029,7 +1044,7 @@ pub(crate) async fn send_json_request_and_record(
     send_json_request_to_path_and_record(world, &path, body, headers).await;
 }
 
-fn build_a2a_message_send_body_with_parts(parts: Vec<serde_json::Value>) -> serde_json::Value {
+pub(crate) fn build_a2a_message_send_body_with_parts(parts: Vec<serde_json::Value>) -> serde_json::Value {
     serde_json::json!({
         "jsonrpc": "2.0",
         "id": "bdd-a2a-proxy-request",
@@ -2918,7 +2933,7 @@ fn api_key_source_auth(world: &SurfaceWorld) -> (String, String) {
             SurfaceSourceAuthConfig::ApiKeyProvider(config) => {
                 Some((config.header_name.clone(), config.valid_key.clone()))
             }
-            SurfaceSourceAuthConfig::JwtBearer(_) => None,
+            SurfaceSourceAuthConfig::JwtBearer(_) | SurfaceSourceAuthConfig::DidAuth(_) => None,
         })
         .expect("api key source_auth must be configured")
 }
@@ -2946,10 +2961,24 @@ async fn request_with_invalid_api_key(world: &mut SurfaceWorld) {
     send_request_and_record(world, vec![header]).await;
 }
 
+#[given("the caller has sent a request to the surface with a valid API key")]
+async fn caller_has_sent_request_with_valid_api_key(world: &mut SurfaceWorld) {
+    request_with_valid_api_key(world).await;
+}
+
 #[when("the caller sends a request to the surface with a valid API key")]
 async fn request_with_valid_api_key(world: &mut SurfaceWorld) {
     let header = build_valid_api_key_source_auth_header(world);
     send_request_and_record(world, vec![header]).await;
+}
+
+#[when(expr = "the caller sends a request to the surface with a valid API key in the {string} scheme")]
+async fn request_with_valid_api_key_in_scheme(
+    world: &mut SurfaceWorld,
+    scheme: String,
+) {
+    let (header, key) = build_valid_api_key_source_auth_header(world);
+    send_request_and_record(world, vec![(header, format!("{scheme} {key}"))]).await;
 }
 
 const AGENT_IDENTITY_BINDING_URI: &str = "https://fabric.affinidi.io/extensions/agent-identity-binding/v1";
@@ -4598,6 +4627,174 @@ async fn caller_connects_to_legacy_sse_endpoint(world: &mut SurfaceWorld) {
 async fn caller_sends_two_mcp_tool_calls_over_legacy_sse(world: &mut SurfaceWorld) {
     let body = build_mcp_tool_call_body("get_weather", serde_json::json!({ "city": "Paris" }));
     send_over_legacy_sse_session_and_record(world, vec![body.clone(), body]).await;
+}
+
+/// Opens a Legacy SSE session as caller `caller`, with a valid token of its
+/// own, and keeps it open for later steps.
+pub(crate) async fn open_legacy_sse_session_as(
+    world: &mut SurfaceWorld,
+    caller: &str,
+    route: &str,
+) {
+    ensure_gateway_running(world).await;
+    let token = create_valid_jwt_for_subject_with_world_claims(
+        world,
+        caller,
+        serde_json::json!({ "aud": caller_token_audience(world) }),
+    );
+    open_legacy_sse_session_with_token(world, token, route, caller).await;
+}
+
+/// Opens a Legacy SSE session with a token that names no principal, a token
+/// without `sub`, and keeps it open with that token for later steps.
+pub(crate) async fn open_legacy_sse_session_naming_no_principal(
+    world: &mut SurfaceWorld,
+    route: &str,
+) {
+    ensure_gateway_running(world).await;
+    let token = create_valid_jwt_naming_no_principal(world);
+    open_legacy_sse_session_with_token(world, token, route, "a caller naming no principal").await;
+}
+
+/// A valid token for the scenario's issuer without `sub`, with a `jti` of its
+/// own so that each one minted is a new token.
+fn create_valid_jwt_naming_no_principal(world: &SurfaceWorld) -> String {
+    let now = jwt::now_secs();
+    jwt::sign_jwt(serde_json::json!({
+        "iss": get_jwt_source_auth_issuer(world),
+        "aud": caller_token_audience(world),
+        "iat": now,
+        "exp": now + 3600,
+        "jti": uuid::Uuid::new_v4().to_string()
+    }))
+}
+
+async fn open_legacy_sse_session_with_token(
+    world: &mut SurfaceWorld,
+    token: String,
+    route: &str,
+    caller: &str,
+) {
+    let gateway_base = format!(
+        "http://127.0.0.1:{}",
+        world
+            .infra
+            .as_ref()
+            .expect("scenario infrastructure")
+            .gateway_port
+    );
+    let session = crate::bdd_support::sse_client::open_legacy_sse_session(
+        &gateway_base,
+        route,
+        &[("authorization".to_string(), format!("Bearer {token}"))],
+    )
+    .await
+    .unwrap_or_else(|error| panic!("setup failed: caller '{caller}' could not open a Legacy SSE session: {error:#}"));
+    world.legacy_sse_session = Some(session);
+    world.legacy_sse_token = Some(token);
+}
+
+#[when(expr = "caller {string} sends an MCP tool call on that Legacy SSE session")]
+async fn caller_sends_mcp_tool_call_on_that_legacy_sse_session(
+    world: &mut SurfaceWorld,
+    caller: String,
+) {
+    let endpoint_path = legacy_sse_endpoint_path(world);
+    send_mcp_tool_call_on_legacy_sse_session(world, &caller, &endpoint_path).await;
+}
+
+#[when(expr = "caller {string} sends an MCP tool call on that Legacy SSE session through route {string}")]
+async fn caller_sends_mcp_tool_call_on_that_legacy_sse_session_through_route(
+    world: &mut SurfaceWorld,
+    caller: String,
+    route: String,
+) {
+    let endpoint_path = legacy_sse_endpoint_path(world);
+    let messages = endpoint_path
+        .find("/mcp/messages")
+        .map(|index| &endpoint_path[index..])
+        .expect("the session message URL ends in its message path");
+    send_mcp_tool_call_on_legacy_sse_session(world, &caller, &format!("{route}{messages}")).await;
+}
+
+#[when("that caller sends an MCP tool call on that Legacy SSE session with the token it opened it with")]
+async fn caller_sends_mcp_tool_call_with_the_opening_token(world: &mut SurfaceWorld) {
+    let token = world
+        .legacy_sse_token
+        .clone()
+        .expect("a Legacy SSE session was opened with a token");
+    let endpoint_path = legacy_sse_endpoint_path(world);
+    send_mcp_tool_call_with_token(world, &token, &endpoint_path).await;
+}
+
+#[when("that caller sends an MCP tool call on that Legacy SSE session with a refreshed token")]
+async fn caller_sends_mcp_tool_call_with_a_refreshed_token(world: &mut SurfaceWorld) {
+    let token = create_valid_jwt_naming_no_principal(world);
+    assert_ne!(
+        Some(&token),
+        world
+            .legacy_sse_token
+            .as_ref(),
+        "a refreshed token is a new token"
+    );
+    let endpoint_path = legacy_sse_endpoint_path(world);
+    send_mcp_tool_call_with_token(world, &token, &endpoint_path).await;
+}
+
+fn legacy_sse_endpoint_path(world: &SurfaceWorld) -> String {
+    world
+        .legacy_sse_session
+        .as_ref()
+        .expect("a Legacy SSE session is open")
+        .endpoint_path
+        .clone()
+}
+
+async fn send_mcp_tool_call_on_legacy_sse_session(
+    world: &mut SurfaceWorld,
+    caller: &str,
+    endpoint_path: &str,
+) {
+    let token = create_valid_jwt_for_subject_with_world_claims(
+        world,
+        caller,
+        serde_json::json!({ "aud": caller_token_audience(world) }),
+    );
+    send_mcp_tool_call_with_token(world, &token, endpoint_path).await;
+}
+
+async fn send_mcp_tool_call_with_token(
+    world: &mut SurfaceWorld,
+    token: &str,
+    endpoint_path: &str,
+) {
+    let url = format!(
+        "http://127.0.0.1:{}{endpoint_path}",
+        world
+            .infra
+            .as_ref()
+            .expect("scenario infrastructure")
+            .gateway_port
+    );
+    let body = build_mcp_tool_call_body("get_weather", serde_json::json!({ "city": "Paris" }));
+    world.sent_body = Some(body.clone());
+
+    let response = reqwest::Client::new()
+        .post(&url)
+        .header("authorization", format!("Bearer {token}"))
+        .json(&body)
+        .send()
+        .await
+        .expect("send the Legacy SSE session message");
+    let status = response.status().as_u16();
+    let headers = collect_headers(response.headers());
+    let body = response
+        .json()
+        .await
+        .unwrap_or(serde_json::Value::Null);
+    world.caller_response = Some(RecordedResponse { status, headers, body });
+
+    record_mock_observation(world).await;
 }
 
 #[when("the caller sends an MCP initialize request over Streamable HTTP")]

@@ -112,7 +112,8 @@ impl ApplianceVcIssuer {
                     error = %e.log_detail(),
                     "the gateway-wide trust agent is unusable; the agent-identity credential is not issued",
                 );
-                anyhow::anyhow!("the trust agent Gateway signing names cannot be used: {e}")
+                let context = format!("the trust agent Gateway signing names cannot be used: {e}");
+                anyhow::Error::new(e).context(context)
             })?;
         self.ensure_can_issue(&client, connection_id, context_id)
             .await;
@@ -185,7 +186,10 @@ impl crate::vta::vp_issuer::VtaClients for ApplianceVtaClients {
         self.registry
             .client(&id)
             .await
-            .map_err(|e| anyhow::anyhow!("trust agent `{id}` is unavailable: {}", e.log_detail()))
+            .map_err(|e| {
+                let context = format!("trust agent `{id}` is unavailable: {}", e.log_detail());
+                anyhow::Error::new(e).context(context)
+            })
     }
 }
 
@@ -272,7 +276,10 @@ impl crate::vta::agent_contexts::AgentKeyProvisioner for ApplianceAgentProvision
             .registry
             .client(&connection_id)
             .await
-            .map_err(|e| anyhow::anyhow!("trust agent `{connection_id}` is unavailable: {}", e.log_detail()))?;
+            .map_err(|e| {
+                let context = format!("trust agent `{connection_id}` is unavailable: {}", e.log_detail());
+                anyhow::Error::new(e).context(context)
+            })?;
 
         crate::vta::agent_contexts::VtaAgentProvisioner::new(
             crate::vta::context_creator::GatewayContextCreator::new(client, context_id),

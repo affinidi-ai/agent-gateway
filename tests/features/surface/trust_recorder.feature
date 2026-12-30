@@ -19,6 +19,14 @@ Feature: Trust Recorder on the Access Point response edge
     And the response body matches managed agent "bravo" response
     And trust registry "alpha-registry" received a recognition record for the managed agent as an owned agent of issuer "did:web:example.com:issuer"
 
+  @wip
+  Scenario: Trust Recorder does not send a record the trust registry already holds
+    Given the surface has a Trust Recorder for trust registry "alpha-registry" with issuer "did:web:example.com:issuer"
+    And the caller has sent a request to the surface
+    And trust registry "alpha-registry" received a recognition record for the managed agent as an owned agent of issuer "did:web:example.com:issuer"
+    When the caller sends 10 more requests to the surface
+    Then trust registry "alpha-registry" received no further records
+
   # ── Custom actions ─────────────────────────────────────────────────
 
   @wip

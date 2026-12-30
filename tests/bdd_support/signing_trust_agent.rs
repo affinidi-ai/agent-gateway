@@ -38,6 +38,13 @@ struct Agent {
     signing: SigningKey,
     public_multibase: String,
     older_release: AtomicBool,
+    /// Refuse every signing request with `403 permissionDenied`, as a trust
+    /// agent does once the grant no longer carries the signing capabilities.
+    grant_withdrawn: AtomicBool,
+    /// Refuse `keys/sign-document` with `403 permissionDenied` while still
+    /// signing tokens, as a trust agent whose grant keeps `sign-jws` but not
+    /// `sign-document` does.
+    document_signing_withdrawn: AtomicBool,
     /// Serve `keys/list/0.2` and `keys/show/0.1` only, as a released trust
     /// agent does.
     released: AtomicBool,
@@ -410,6 +417,21 @@ async fn trust_tasks(
             .expect("the sign-jws log")
             .push(task.to_string());
     }
+    let refused = (task.contains("keys/sign-jws") || task.contains("keys/sign-document"))
+        && agent
+            .grant_withdrawn
+            .load(Ordering::SeqCst)
+        || task.contains("keys/sign-document")
+            && agent
+                .document_signing_withdrawn
+                .load(Ordering::SeqCst);
+    if refused {
+        let refusal = json!({
+            "type": "https://trusttasks.org/spec/trust-task-error/0.5",
+            "payload": { "code": "permissionDenied", "message": "permissionDenied" },
+        });
+        return (StatusCode::FORBIDDEN, Json(refusal)).into_response();
+    }
     if task.contains("auth/challenge") {
         return Json(json!({ "challenge": "c", "sessionId": "s" })).into_response();
     }
@@ -570,6 +592,8 @@ impl SigningTrustAgent {
             public_multibase: multibase::encode(multibase::Base::Base58Btc, &multicodec),
             signing,
             older_release: AtomicBool::new(false),
+            grant_withdrawn: AtomicBool::new(false),
+            document_signing_withdrawn: AtomicBool::new(false),
             released: AtomicBool::new(false),
             ml_dsa_token_key,
             sign_jws_tasks: std::sync::Mutex::new(Vec::new()),
@@ -603,6 +627,22 @@ impl SigningTrustAgent {
     pub fn become_older_release(&self) {
         self.agent
             .older_release
+            .store(true, Ordering::SeqCst);
+    }
+
+    /// Refuse every signing request from now on, as a trust agent does once
+    /// the gateway's grant no longer carries `sign-jws` and `sign-document`.
+    pub fn withdraw_grant(&self) {
+        self.agent
+            .grant_withdrawn
+            .store(true, Ordering::SeqCst);
+    }
+
+    /// Refuse every document signing request from now on while still signing
+    /// tokens, as a trust agent whose grant no longer carries `sign-document`.
+    pub fn withdraw_document_signing(&self) {
+        self.agent
+            .document_signing_withdrawn
             .store(true, Ordering::SeqCst);
     }
 

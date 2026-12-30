@@ -345,8 +345,8 @@ const CallerAuthMethodFields: React.FC<CallerAuthMethodFieldsProps> = ({
         <>
           <p className="text-muted mb-3">
             {method === 'api_key'
-              ? 'Callers send a pre-shared key that must match one stored in your Secrets.'
-              : "Like API Key (secret store), but valid keys come from this surface's own API Keys list instead of a Secret."}
+              ? "Callers send a key that matches one listed in a secret on the Secrets tab. Use this when you don't need to tell callers apart."
+              : 'Callers send a key made for this surface on the API Keys tab. Use this to identify each caller and revoke their key on its own.'}
           </p>
           <div className="mb-4">
             <label className="form-label fw-bold">API Key Location</label>

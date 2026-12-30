@@ -14,6 +14,7 @@ import { DeleteButton } from '../components/shared/DeleteButton';
 import { EmptyState } from '../components/shared/EmptyState';
 import FieldHelp from '../components/shared/FieldHelp';
 import GatewayStatusCell from '../components/gateways/GatewayStatusCell';
+import { DidcommPqcPrompt } from '../components/gateways/DidcommPqcPrompt';
 import UseAsPaymentGatewayButton from '../components/gateways/UseAsPaymentGatewayButton';
 import SearchInput from '../components/shared/SearchInput';
 import { DOCS_URL } from '../config/docs';
@@ -474,6 +475,11 @@ const GatewaysPage: React.FC<GatewaysPageProps> = ({ externalSearchTerm, onCount
                                 ISSUER NOT ESTABLISHED
                               </span>
                             )}
+                          <DidcommPqcPrompt
+                            gateway={gateway}
+                            canEdit={hasPermission('gateways.edit')}
+                            onUpgraded={fetchGateways}
+                          />
                         </td>
                         <td className="align-middle">
                           <div className="d-flex flex-nowrap gap-2 align-items-center">

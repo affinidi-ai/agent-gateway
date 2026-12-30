@@ -169,7 +169,8 @@ pub struct TransitTokenClaims {
     /// Expiry timestamp (Unix seconds).
     pub exp: u64,
 
-    /// Unique token ID (for replay protection in reference mode).
+    /// Unique token ID, logged so a token can be traced to its requests. The gateway does not
+    /// record it: a token is reusable until `exp`.
     pub jti: String,
 
     /// Caller identity source (e.g., "gateway_computed", "verified_presentation").

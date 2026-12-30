@@ -1,0 +1,17 @@
+branch: pqc/mlkem-acceptor-did-method
+changes:
+  added: []
+  changed:
+    - timestamp: '2026-12-17T00:00:00Z'
+      title: Store the DID method of a Connection Point created by accepting an invitation
+      description: >-
+        The connection point created when a gateway accepts an invitation now records the DID
+        method of its DID (did:web, did:webvh or did:peer) instead of always did:web, so
+        did_method in its integration payload is right. The ML-KEM update and the gateway list
+        also read the method from the DID itself, so a did:webvh connection point stored with
+        another method is updated through its log and is post_quantum only once the log
+        publishes ML-KEM keys.
+  fixed: []
+  removed: []
+  security: []
+  breaking: []

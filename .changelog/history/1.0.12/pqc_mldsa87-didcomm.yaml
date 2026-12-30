@@ -1,0 +1,57 @@
+branch: pqc/mldsa87-didcomm
+changes:
+  added:
+    - timestamp: '2026-12-13T16:00:00Z'
+      title: ⭐ Sign DIDComm messages and mediator login with ML-DSA-87
+      description: >-
+        On a gateway whose identity signs with ML-DSA-87 (did.signing_key_algorithm =
+        "mldsa87" when it was created), each new did:web or did:webvh connection point publishes
+        an ML-DSA-87 key {did}#key-ml-dsa-87 after its Ed25519 #key-1 under authentication and
+        assertionMethod. The DIDComm messages sent from it, Fabric stream frames included, are
+        signed with ML-DSA-87 (JWS alg ML-DSA-87) before they are encrypted, and its mediator
+        login is signed with the same key. Only ML-DSA-87 identities sign anything: Ed25519
+        gateways, did:peer connection points, connection points created earlier and trust
+        registry identities send and log in unsigned, exactly as before. Key agreement is
+        unchanged and existing connections are not migrated. A peer gateway before this release
+        cannot verify these messages, and the mediator must be 0.62.0 or later to admit an
+        ML-DSA-87 connection point. Messages from peers that do not sign are still accepted.
+        Receivers do not use the inner signature, since authcrypt already authenticates the
+        sender, so it adds non-repudiation only.
+    - timestamp: '2026-12-17T09:30:00Z'
+      title: List connection point ML-DSA-87 signing keys in the key inventory
+      description: >-
+        GET /v1/key-management/inventory now lists the ML-DSA-87 signing keys of connection
+        points as staying on the gateway, since the messaging library signs with the keys it holds,
+        even when Gateway signing is a trust agent.
+  changed:
+    - timestamp: '2026-12-13T16:00:00Z'
+      title: Use affinidi-messaging-sdk 0.56, didwebvh-rs 0.11 and the matching crates
+      description: >-
+        The gateway moves to affinidi-messaging-sdk 0.56.0, affinidi-tdk-common 0.11.0,
+        affinidi-did-resolver-cache-sdk 0.11.3, affinidi-did-common 0.6.6,
+        affinidi-secrets-resolver 0.7.5, affinidi-data-integrity 0.11.1, affinidi-crypto 0.5.6,
+        affinidi-encoding 0.2.4, did-scid 0.9.0 and didwebvh-rs 0.11.0, so the gateway writes
+        did:webvh logs with the version its resolver reads them with; affinidi-did-authentication
+        0.7.0 is a test dependency. The SDK signs a message or a mediator login only when asked
+        to; the gateway asks only for an ML-DSA-87 identity, so what an Ed25519 gateway sends is
+        unchanged.
+    - timestamp: '2026-12-17T09:00:00Z'
+      title: Require the spec form of ML-DSA did:key issuers in mldsa87-jcs-2024
+      description: >-
+        affinidi-encoding 0.2.4, taken with the data-integrity bump, refuses a base58btc
+        did:key:z... ML-DSA issuer when verifying an mldsa87-jcs-2024 proof. ML-DSA did:key
+        issuers must use the spec form did:key:u...#vm.
+    - timestamp: '2026-12-17T09:15:00Z'
+      title: Size the stream envelope limit of an ML-DSA-87 gateway at 100000 bytes or more
+      description: >-
+        An ML-DSA-87 gateway signs a message inside the encrypted envelope, which base64url-encodes
+        it, so an envelope grows by about a third plus the signature: the largest 48 KiB Fabric
+        stream frame is 66,823 bytes unsigned and 97,522 bytes signed (99,726 with the hybrid
+        ML-KEM envelope), against the 131072-byte default limit. A frame that large already
+        exceeds the 65536-byte minimum of a2a.fabric_stream_max_envelope_bytes unsigned, and an
+        ML-DSA-87 gateway needs a limit of at least 100000 bytes, which also needs
+        a2a.sdk_inbound_cache_bytes of at least that. Ed25519 gateways are unaffected.
+  fixed: []
+  removed: []
+  security: []
+  breaking: []

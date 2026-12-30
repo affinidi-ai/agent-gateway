@@ -1384,4 +1384,73 @@ mod tests {
     async fn migrate_didcomm_secret_to_disk_keeps_a_later_key_it_cannot_read() {
         assert_migration_keeps_encrypted_only_key("key_1.json").await;
     }
+
+    #[tokio::test]
+    async fn an_ml_kem_trust_registry_document_publishes_its_ml_kem_keys_and_its_secrets_reload() {
+        use crate::identity::key_agreement::{KeyAgreementAlgorithm, PQ_HYBRID_PROFILE, add_ml_kem_keys, is_ml_kem};
+
+        let did = "did:web:example.com:trust-registries:tr-ml-kem";
+        let storage = TempDir::new().unwrap();
+        let v_key = Secret::generate_ed25519(Some(&format!("{did}#key-1")), None);
+        let e_key = Secret::generate_x25519(Some(&format!("{did}#key-2")), None).unwrap();
+        let mut document =
+            build_did_web_document(did, &[v_key.clone(), e_key.clone()], "did:web:mediator.example.com").unwrap();
+        let ml_kem = add_ml_kem_keys(&mut document, did, 3, KeyAgreementAlgorithm::Mlkem1024).unwrap();
+        let mut secrets = vec![v_key, e_key];
+        secrets.extend(ml_kem);
+
+        assert_eq!(
+            document["keyAgreement"],
+            json!([format!("{did}#key-2"), format!("{did}#key-3"), format!("{did}#key-4")])
+        );
+        assert_eq!(document["service"][0]["serviceEndpoint"][0]["accept"][0], PQ_HYBRID_PROFILE);
+        let rebuilt = build_did_web_document(did, &secrets, "did:web:mediator.example.com").unwrap();
+        assert_eq!(
+            rebuilt["keyAgreement"], document["keyAgreement"],
+            "a document rebuilt from the secrets lists the same keys"
+        );
+        assert_eq!(rebuilt["service"], document["service"]);
+
+        let keys = storage
+            .path()
+            .join("tr-ml-kem");
+        tokio::fs::create_dir_all(&keys)
+            .await
+            .unwrap();
+        for (i, secret) in secrets.iter().enumerate() {
+            crate::encryption::secret_file::write_secret_file(
+                &keys.join(format!("key_{i}.json")),
+                &serde_json::to_string_pretty(secret).unwrap(),
+            )
+            .await
+            .unwrap();
+        }
+        let loaded = load_trust_registry_secrets("tr-ml-kem", storage.path())
+            .await
+            .unwrap();
+        assert_eq!(loaded.len(), 4);
+        assert_eq!(
+            loaded
+                .iter()
+                .filter(|secret| is_ml_kem(secret))
+                .count(),
+            2
+        );
+        for (stored, reloaded) in secrets.iter().zip(&loaded) {
+            assert_eq!(stored.id, reloaded.id);
+            assert_eq!(stored.get_public_bytes(), reloaded.get_public_bytes());
+        }
+    }
+
+    #[test]
+    fn a_classical_trust_registry_document_publishes_no_ml_kem_keys() {
+        let did = "did:web:example.com:trust-registries:tr-classical";
+        let v_key = Secret::generate_ed25519(Some(&format!("{did}#key-1")), None);
+        let e_key = Secret::generate_x25519(Some(&format!("{did}#key-2")), None).unwrap();
+
+        let document = build_did_web_document(did, &[v_key, e_key], "did:web:mediator.example.com").unwrap();
+
+        assert_eq!(document["keyAgreement"], json!([format!("{did}#key-2")]));
+        assert_eq!(document["service"][0]["serviceEndpoint"][0]["accept"], json!(["didcomm/v2"]));
+    }
 }

@@ -29,9 +29,10 @@ pub struct StartedSignIn {
 
 pub use crate::bdd_support::config::single_surface_fixture::{
     ApiKeyProviderSourceAuthConfig, ApiKeySourceAuthConfig, CallerKeyFixture, CredentialProviderKind,
-    DelegatedCredentialInjection, JwtSourceAuthConfig, RequestPolicyFixture, SurfaceConfigBuilder,
-    SurfaceCredentialDelegationConfig, SurfaceCustomMetadataConfig, SurfaceSourceAuthConfig, SurfaceTargetAuthConfig,
-    SurfaceTransitPointConfig, TransitPointHeaderMetadataMappingRow, TransitPointManagedIdentityConfig,
+    DelegatedCredentialInjection, DidAuthSourceAuthConfig, JwtSourceAuthConfig, RequestPolicyFixture,
+    SurfaceConfigBuilder, SurfaceCredentialDelegationConfig, SurfaceCustomMetadataConfig, SurfaceSourceAuthConfig,
+    SurfaceTargetAuthConfig, SurfaceTransitPointConfig, TransitPointHeaderMetadataMappingRow,
+    TransitPointManagedIdentityConfig,
 };
 
 use tempfile::TempDir;
@@ -130,6 +131,11 @@ pub struct SurfaceWorld {
     pub trust_registry_id: Option<String>,
     /// Mediator ids the gateway assigned, by the name a scenario gave them.
     pub mediators: HashMap<String, String>,
+    /// Remote gateways stored by name, with the id the gateway assigned each.
+    pub remote_gateways: HashMap<String, String>,
+    /// Remote gateways, each with one Connection Point, written to storage before the gateway
+    /// starts.
+    pub seeded_remote_gateways: Vec<crate::steps::remote_gateway_seed::SeededRemoteGateway>,
     /// The self gateway's id, once the operator has found it in the gateway list.
     pub self_gateway_id: Option<String>,
     /// Another gateway's OOB invitation, served from this machine; its origin joins
@@ -169,11 +175,17 @@ pub struct SurfaceWorld {
     pub affinidi_well_available: bool,
     pub affinidi_terms_manifest: serde_json::Value,
     pub caller_did: Option<String>,
+    /// The caller of a DID Auth surface: its key, challenge and session.
+    pub did_auth_caller: Option<crate::steps::did_auth::DidAuthCaller>,
     pub external_agent_card_did: Option<String>,
     pub derived_identity_schema: Option<serde_json::Value>,
     pub captured_mcp_identity_schema: Option<serde_json::Value>,
     pub sse_endpoint_path: Option<String>,
     pub sse_responses: Vec<serde_json::Value>,
+    /// A Legacy SSE session a caller opened and later steps read from.
+    pub legacy_sse_session: Option<crate::bdd_support::sse_client::OpenLegacySseSession>,
+    /// The bearer token the Legacy SSE session was opened with.
+    pub legacy_sse_token: Option<String>,
     /// The JSON-RPC response to an MCP tool call sent without the Target credential, kept for
     /// comparison with the same call sent with it.
     pub mcp_tool_response_without_target_credential: Option<serde_json::Value>,
@@ -291,6 +303,8 @@ impl SurfaceWorld {
             issuers: HashMap::new(),
             trust_registry_id: None,
             mediators: HashMap::new(),
+            remote_gateways: HashMap::new(),
+            seeded_remote_gateways: Vec::new(),
             self_gateway_id: None,
             served_invitation: None,
             trust_agent: None,
@@ -331,11 +345,14 @@ impl SurfaceWorld {
                 "published_at": "2026-08-31T13:24:23Z"
             }),
             caller_did: None,
+            did_auth_caller: None,
             external_agent_card_did: None,
             derived_identity_schema: None,
             captured_mcp_identity_schema: None,
             sse_endpoint_path: None,
             sse_responses: Vec::new(),
+            legacy_sse_session: None,
+            legacy_sse_token: None,
             mcp_tool_response_without_target_credential: None,
             plain_http_collaborators: Vec::new(),
             mcp_stream: None,

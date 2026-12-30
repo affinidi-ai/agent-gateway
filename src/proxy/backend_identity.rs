@@ -939,7 +939,18 @@ pub async fn resolve_agent_identity_for_slot(
         fields
     };
 
-    let hash = compute_canonical_identity_hash(&identity_fields);
+    let hash = selector
+        .scoped_hash(
+            compute_canonical_identity_hash(&identity_fields),
+            match slot {
+                IdentitySlot::Protected => crate::identity::IdentityOrigin::Managed,
+                IdentitySlot::External => crate::identity::IdentityOrigin::ExternalCaller,
+            },
+            surface.tenant_id.as_deref(),
+            Some(surface.surface_id.as_str()),
+        )
+        .await
+        .map_err(|e| IdentityResolutionError::IdentityBackendUnavailable(e.to_string()))?;
 
     debug!(
         channel = channel_name,

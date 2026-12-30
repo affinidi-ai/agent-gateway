@@ -59,6 +59,8 @@ pub struct SurfaceConfigBuilder {
     /// The path the Target endpoint, or the MCP proxy base URL, adds to the target's address.
     pub target_base_path: Option<String>,
     pub mcp_proxy_target: Option<McpProxyTargetFixture>,
+    /// Aliases of surface variants that take every setting from the base surface.
+    pub inheriting_variant_aliases: Vec<String>,
     pub a2a_proxy_target: Option<A2aProxyTargetFixture>,
     /// The gateway runs without `AG_ALLOW_LOCAL_A2A_PROXY`, so the A2A proxy's loopback Target
     /// service is a host outside the Direct Line service, as a proxy stored before the host rule
@@ -103,6 +105,9 @@ pub struct SurfaceConfigBuilder {
     pub transit_token_lifetime_secs: Option<u64>,
     /// The appliance's `transit_token_max_lifetime_secs` in `gateway.json`.
     pub transit_token_max_lifetime_secs: Option<u64>,
+    /// `gateway.json` limits each client address to this many DID Auth challenge requests, and as
+    /// many answers, a minute, and trusts a loopback proxy to report the client's address.
+    pub didauth_requests_per_minute: Option<u32>,
     /// `sts.id_jag_max_lifetime_secs` in `gateway.json`: the longest remaining lifetime an
     /// ID-JAG presented for redemption may have.
     pub sts_id_jag_max_lifetime_secs: Option<u64>,
@@ -365,6 +370,7 @@ impl Default for SurfaceConfigBuilder {
             override_target_url: None,
             target_base_path: None,
             mcp_proxy_target: None,
+            inheriting_variant_aliases: Vec::new(),
             a2a_proxy_target: None,
             a2a_proxy_without_local_dial: false,
             protected_resource: None,
@@ -397,6 +403,7 @@ impl Default for SurfaceConfigBuilder {
             transit_source_auth: false,
             transit_token_lifetime_secs: None,
             transit_token_max_lifetime_secs: None,
+            didauth_requests_per_minute: None,
             sts_id_jag_max_lifetime_secs: None,
             didwebvh_identity: None,
             caller_trust_check_list: Vec::new(),
@@ -685,6 +692,12 @@ pub enum SurfaceSourceAuthConfig {
     JwtBearer(JwtSourceAuthConfig),
     ApiKey(ApiKeySourceAuthConfig),
     ApiKeyProvider(ApiKeyProviderSourceAuthConfig),
+    DidAuth(DidAuthSourceAuthConfig),
+}
+
+#[derive(Debug, Clone)]
+pub struct DidAuthSourceAuthConfig {
+    pub header_name: String,
 }
 
 #[derive(Debug, Clone)]
@@ -1060,7 +1073,9 @@ mod tests {
                 assert_eq!(config.jwks_url, "https://issuer.example/.well-known/jwks.json");
                 assert_eq!(config.issuer, "https://issuer.example");
             }
-            super::SurfaceSourceAuthConfig::ApiKey(_) | super::SurfaceSourceAuthConfig::ApiKeyProvider(_) => {
+            super::SurfaceSourceAuthConfig::ApiKey(_)
+            | super::SurfaceSourceAuthConfig::ApiKeyProvider(_)
+            | super::SurfaceSourceAuthConfig::DidAuth(_) => {
                 panic!("expected JWT Bearer config");
             }
         }
@@ -1070,7 +1085,9 @@ mod tests {
                 assert_eq!(config.secret_id, "secret");
                 assert_eq!(config.valid_key, "valid");
             }
-            super::SurfaceSourceAuthConfig::JwtBearer(_) | super::SurfaceSourceAuthConfig::ApiKeyProvider(_) => {
+            super::SurfaceSourceAuthConfig::JwtBearer(_)
+            | super::SurfaceSourceAuthConfig::ApiKeyProvider(_)
+            | super::SurfaceSourceAuthConfig::DidAuth(_) => {
                 panic!("expected API Key config");
             }
         }
@@ -1082,7 +1099,9 @@ mod tests {
                 assert_eq!(config.client_id, "client");
                 assert_eq!(config.valid_key, "valid");
             }
-            super::SurfaceSourceAuthConfig::JwtBearer(_) | super::SurfaceSourceAuthConfig::ApiKey(_) => {
+            super::SurfaceSourceAuthConfig::JwtBearer(_)
+            | super::SurfaceSourceAuthConfig::ApiKey(_)
+            | super::SurfaceSourceAuthConfig::DidAuth(_) => {
                 panic!("expected API Key Provider config")
             }
         }

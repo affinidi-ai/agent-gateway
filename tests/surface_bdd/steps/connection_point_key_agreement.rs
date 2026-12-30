@@ -1,6 +1,3 @@
-use std::ffi::OsStr;
-use std::path::{Path, PathBuf};
-
 use cucumber::{given, then};
 use reqwest::Method;
 use serde_json::Value;
@@ -14,27 +11,7 @@ const ML_KEM_1024_MULTICODEC: [u8; 2] = [0x8d, 0x24];
 const ML_KEM_768_MULTICODEC: [u8; 2] = [0x8c, 0x24];
 const PQ_HYBRID_PROFILE: &str = "didcomm/v2;env=pq-hybrid";
 
-/// The `did.jsonl` under `dir` whose folder is named `id`.
-fn find_did_log(
-    dir: &Path,
-    id: &str,
-) -> Option<PathBuf> {
-    std::fs::read_dir(dir)
-        .ok()?
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.is_dir())
-        .find_map(|path| {
-            let log = path.join("did.jsonl");
-            if path.file_name() == Some(OsStr::new(id)) && log.is_file() {
-                Some(log)
-            } else {
-                find_did_log(&path, id)
-            }
-        })
-}
-
-/// The latest document of the one stored Connection Point's DID log.
+/// The latest document of the one stored Connection Point's DID log, as the gateway serves it.
 async fn connection_point_did_document(world: &mut SurfaceWorld) -> Value {
     let listed = send(world, Method::GET, "/v1/connection-points", None).await;
     assert_eq!(listed.status, 200, "listing connection points: {}", listed.body);
@@ -46,14 +23,22 @@ async fn connection_point_did_document(world: &mut SurfaceWorld) -> Value {
     let id = points[0]["id"]
         .as_str()
         .expect("the Connection Point has an id");
-    let storage = world
+    let port = world
         .infra
         .as_ref()
         .expect("the gateway is running")
-        ._temp_dir
-        .path();
-    let path = find_did_log(storage, id).unwrap_or_else(|| panic!("Connection Point {id} has a DID log"));
-    let log = std::fs::read_to_string(&path).expect("read the Connection Point DID log");
+        .gateway_port;
+    let response = reqwest::Client::new()
+        .get(format!("http://127.0.0.1:{port}/api/connection-points/{id}/did.jsonl"))
+        .send()
+        .await
+        .expect("fetch the Connection Point DID log");
+    let status = response.status();
+    let log = response
+        .text()
+        .await
+        .expect("read the Connection Point DID log");
+    assert_eq!(status, 200, "the Connection Point DID log must be served: {log}");
     let latest: Value = serde_json::from_str(
         log.lines()
             .rfind(|line| !line.trim().is_empty())

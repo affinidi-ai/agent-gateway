@@ -4,4 +4,5 @@
 //!
 //! Consumers import them directly from `bdd_support`.
 
+pub mod classical_peer;
 pub mod multi_gateway;

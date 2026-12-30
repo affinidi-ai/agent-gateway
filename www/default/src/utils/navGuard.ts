@@ -9,7 +9,13 @@
  * skip `navigate(...)` when it returns false.
  */
 
-export type NavGuard = () => boolean;
+/** Where a guarded link goes, and the control that was clicked, for a question anchored to it. */
+export interface NavRequest {
+  to: string;
+  anchor: HTMLElement;
+}
+
+export type NavGuard = (request: NavRequest) => boolean;
 
 let activeGuard: NavGuard | null = null;
 
@@ -18,10 +24,10 @@ export function setNavGuard(guard: NavGuard | null): void {
 }
 
 /** Returns true when navigation may proceed, false to cancel. */
-export function runNavGuard(): boolean {
+export function runNavGuard(request: NavRequest): boolean {
   if (!activeGuard) return true;
   try {
-    return activeGuard();
+    return activeGuard(request);
   } catch {
     return true;
   }

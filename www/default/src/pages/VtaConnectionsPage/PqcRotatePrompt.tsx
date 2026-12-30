@@ -4,13 +4,15 @@ import { AppButton } from '../../components/shared/AppButton';
 interface PqcRotatePromptProps {
   onRotate: () => void;
   disabled?: boolean;
+  label?: string;
   'data-testid': string;
 }
 
-/** A warning line asking to rotate a classical control key, which opens the rotate confirmation. */
+/** A warning line asking to move a classical key to a post-quantum one, which opens a confirmation. */
 export const PqcRotatePrompt: React.FC<PqcRotatePromptProps> = ({
   onRotate,
   disabled = false,
+  label = 'Rotate key to be PQC safe',
   'data-testid': testId,
 }) => (
   <div className="small mt-1">
@@ -26,7 +28,7 @@ export const PqcRotatePrompt: React.FC<PqcRotatePromptProps> = ({
       data-testid={testId}
     >
       <i className="fas fa-triangle-exclamation me-1" aria-hidden="true" />
-      Rotate key to be PQC safe
+      {label}
     </AppButton>
   </div>
 );

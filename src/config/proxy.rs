@@ -62,6 +62,16 @@ impl BootstrapConfig {
         Ok(patterns)
     }
 
+    /// Reads `didauth_throttle` from `gateway.json` when the gateway starts and
+    /// pins it: the DID Auth session store is built once, so every later
+    /// [`Self::load_network_config`], such as a reload's, takes the pinned value
+    /// instead of the file's. A change takes a restart.
+    pub fn pin_didauth_throttle(&mut self) -> anyhow::Result<crate::config::types::LoginThrottleConfig> {
+        let throttle = NetworkConfig::load_from_file(&self.config_files.gateway)?.didauth_throttle;
+        self.pinned_didauth_throttle = Some(throttle.clone());
+        Ok(throttle)
+    }
+
     /// Load network configuration from the configured path, with the
     /// `transit_token_max_lifetime_secs`, `external_consent_resource_origins`,
     /// `external_consent_issuers` and `external_consent_issuer_patterns` pinned
@@ -95,6 +105,15 @@ impl BootstrapConfig {
                  keeps until it restarts"
             );
             network_config.external_consent_issuers = issuers.clone();
+        }
+        if let Some(throttle) = &self.pinned_didauth_throttle
+            && serde_json::to_value(&network_config.didauth_throttle).ok() != serde_json::to_value(throttle).ok()
+        {
+            warn!(
+                "{network_path}: didauth_throttle differs from the value the gateway started with, which it keeps \
+                 until it restarts"
+            );
+            network_config.didauth_throttle = throttle.clone();
         }
         if let Some(patterns) = &self.pinned_external_consent_issuer_patterns
             && network_config.external_consent_issuer_patterns != *patterns
@@ -2292,6 +2311,48 @@ mod tests {
             None,
             "a list added after startup takes a restart"
         );
+    }
+
+    /// The DID Auth session store builds its throttles once, so a reload keeps
+    /// the `didauth_throttle` the gateway started with.
+    #[test]
+    fn the_didauth_throttle_is_pinned_when_the_gateway_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let gateway_json = dir
+            .path()
+            .join("gateway.json");
+        let write = |requests: u32| {
+            let config = serde_json::json!({
+                "did": { "domain": "test.local" },
+                "webauthn": { "rp_id": "localhost", "external_origin": "https://localhost" },
+                "integration": { "types": [], "categories": [] },
+                "listeners": [],
+                "routes": {},
+                "didauth_throttle": { "enabled": true, "per_ip": { "requests": requests, "window_secs": 60 } }
+            });
+            std::fs::write(&gateway_json, config.to_string()).unwrap();
+        };
+        let mut bootstrap: BootstrapConfig =
+            toml::from_str(&crate::render_default_bootstrap_toml("", "").unwrap()).unwrap();
+        bootstrap.config_files.gateway = gateway_json
+            .to_string_lossy()
+            .into_owned();
+        write(5);
+        assert_eq!(
+            bootstrap
+                .pin_didauth_throttle()
+                .unwrap()
+                .per_ip
+                .requests,
+            5
+        );
+        write(1);
+        let reloaded = bootstrap
+            .load_network_config()
+            .unwrap()
+            .didauth_throttle;
+        assert!(reloaded.enabled);
+        assert_eq!(reloaded.per_ip.requests, 5, "a change takes a restart");
     }
 
     /// Provider create and surface save read `external_consent_resource_origins`

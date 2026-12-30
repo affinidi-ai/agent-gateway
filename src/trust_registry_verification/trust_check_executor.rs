@@ -15,7 +15,6 @@ use async_trait::async_trait;
 use futures::future::join_all;
 use serde_json::Value;
 use thiserror::Error;
-use tokio::time::timeout;
 
 use crate::observability::trust_check_audit::{TrustCheckAuditEvent, TrustCheckOrigin, record_trust_check};
 use crate::trust_registry_verification::template::{self, TemplateError};
@@ -183,9 +182,21 @@ pub enum TrqpClientError {
     /// problem-report code; `message` is the registry-supplied description.
     #[error("trqp problem report [{code}]: {message}")]
     ProblemReport { code: String, message: String },
+    /// The registry's mediator refused the query, so the registry never answered it.
+    #[error("mediator refusal [{code}]: {message}")]
+    MediatorRefusal { code: String, message: String },
     /// Registry response was delivered but could not be parsed.
     #[error("trqp parse error: {0}")]
     ParseError(String),
+    /// No registry was queried: the one named is unknown to the surface's
+    /// tenant or was deleted. Reported as [`TRUST_REGISTRY_UNREACHABLE`].
+    #[error("trust registry unknown: {0}")]
+    UnknownRegistry(String),
+    /// No registry was queried: the one named cannot be queried this way, as a
+    /// registry reached by admin DID addressed by its DID. Reported as
+    /// [`QUERY_FAILED`].
+    #[error("trqp query unsupported: {0}")]
+    UnsupportedQuery(String),
 }
 
 /// Pluggable TRQP transport. The executor owns this trait (Dependency
@@ -267,6 +278,7 @@ async fn execute_one<C: TrqpClient + ?Sized>(
                 error_code: Some(TEMPLATE_RESOLUTION_FAILED),
                 error_detail: Some(&detail),
                 latency_ms: 0,
+                refused_by_mediator: false,
             });
             return result;
         }
@@ -275,8 +287,15 @@ async fn execute_one<C: TrqpClient + ?Sized>(
     let started = Instant::now();
     let outcome = match elem.timeout_secs {
         Some(secs) => {
-            let budget = Duration::from_secs(secs as u64);
-            timeout(budget, client.query(&elem.trust_registry_id, elem.query_type, &resolved))
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(secs as u64);
+            crate::trust_registries::communication::TRUST_CHECK_DEADLINE
+                .scope(
+                    deadline,
+                    tokio::time::timeout_at(
+                        deadline,
+                        client.query(&elem.trust_registry_id, elem.query_type, &resolved),
+                    ),
+                )
                 .await
                 .map_err(|_| secs)
         }
@@ -289,6 +308,7 @@ async fn execute_one<C: TrqpClient + ?Sized>(
         .as_millis()
         .min(u128::from(u64::MAX)) as u64;
 
+    let refused_by_mediator = matches!(outcome, Ok(Err(TrqpClientError::MediatorRefusal { .. })));
     let (result, error_code): (TrustCheckResult, Option<&'static str>) = match outcome {
         Ok(Ok(TrqpOutcome::Allowed)) => (
             TrustCheckResult {
@@ -319,8 +339,24 @@ async fn execute_one<C: TrqpClient + ?Sized>(
         Ok(Err(TrqpClientError::QueryFailed(detail))) => {
             (resolved_failure(elem, &resolved, QUERY_FAILED, detail), Some(QUERY_FAILED))
         }
+        Ok(Err(TrqpClientError::UnknownRegistry(detail))) => (
+            not_queried(resolved_failure(elem, &resolved, TRUST_REGISTRY_UNREACHABLE, detail)),
+            Some(TRUST_REGISTRY_UNREACHABLE),
+        ),
+        Ok(Err(TrqpClientError::UnsupportedQuery(detail))) => {
+            (not_queried(resolved_failure(elem, &resolved, QUERY_FAILED, detail)), Some(QUERY_FAILED))
+        }
         Ok(Err(TrqpClientError::ProblemReport { code, message })) => (
             resolved_failure(elem, &resolved, TRUST_REGISTRY_PROBLEM_REPORT, format!("[{}] {}", code, message)),
+            Some(TRUST_REGISTRY_PROBLEM_REPORT),
+        ),
+        Ok(Err(TrqpClientError::MediatorRefusal { code, message })) => (
+            mediator_refused(resolved_failure(
+                elem,
+                &resolved,
+                TRUST_REGISTRY_PROBLEM_REPORT,
+                format!("mediator refused [{}] {}", code, message),
+            )),
             Some(TRUST_REGISTRY_PROBLEM_REPORT),
         ),
         Ok(Err(TrqpClientError::ParseError(detail))) => {
@@ -350,6 +386,7 @@ async fn execute_one<C: TrqpClient + ?Sized>(
         error_code,
         error_detail,
         latency_ms,
+        refused_by_mediator,
     });
     result
 }
@@ -385,6 +422,22 @@ fn stage_failure(
     synthesize_failure(elem, code, message)
 }
 
+/// `result` was refused by its trust registry's mediator.
+fn mediator_refused(mut result: TrustCheckResult) -> TrustCheckResult {
+    if let Some(error) = result.error.as_mut() {
+        error.refused_by_mediator = true;
+    }
+    result
+}
+
+/// `result` failed before its trust registry was queried.
+fn not_queried(mut result: TrustCheckResult) -> TrustCheckResult {
+    if let Some(error) = result.error.as_mut() {
+        error.registry_not_queried = true;
+    }
+    result
+}
+
 /// Build a stage-failure result for one element using the **resolved**
 /// query values. Used by the executor's post-dispatch error arms so the
 /// evaluated `authority_id`/`entity_id`/`action`/`resource` still reach
@@ -401,6 +454,8 @@ fn resolved_failure(
         query_type: elem.query_type,
         ok: false,
         error: Some(TrustCheckError {
+            registry_not_queried: false,
+            refused_by_mediator: false,
             code: code.to_string(),
             message,
         }),
@@ -476,6 +531,7 @@ pub fn synthesize_unavailable<'o>(
                 error_code: Some(code),
                 error_detail: Some(detail),
                 latency_ms: 0,
+                refused_by_mediator: false,
             });
             synthesize_failure(elem, code, detail.to_string())
         })
@@ -494,6 +550,8 @@ pub fn synthesize_failure(
         query_type: elem.query_type,
         ok: false,
         error: Some(TrustCheckError {
+            registry_not_queried: false,
+            refused_by_mediator: false,
             code: code.to_string(),
             message,
         }),
@@ -786,6 +844,107 @@ mod tests {
         assert!(
             err.message
                 .contains("decryption failed")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_registry_never_queried_keeps_its_code_and_is_marked_as_not_queried() {
+        let elements = vec![elem("e-unknown", "tr-gone", Some(5)), elem("e-by-did", "tr-admin", Some(5))];
+        let client = MockClient::new(vec![
+            Programmed::Error(TrqpClientError::UnknownRegistry("trust registry 'tr-gone' not found".to_string())),
+            Programmed::Error(TrqpClientError::UnsupportedQuery("reached by admin DID".to_string())),
+        ]);
+        let input = ctx();
+        let results =
+            execute_list("surf", TrustCheckLeg::Caller, &elements, &ExecutionContext { input: &input }, &client).await;
+
+        let unknown = results[0]
+            .error
+            .as_ref()
+            .expect("error expected");
+        let unsupported = results[1]
+            .error
+            .as_ref()
+            .expect("error expected");
+        assert_eq!(unknown.code, TRUST_REGISTRY_UNREACHABLE, "the policy input keeps its code");
+        assert_eq!(unsupported.code, QUERY_FAILED);
+        assert!(unknown.registry_not_queried);
+        assert!(unsupported.registry_not_queried);
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_registry_is_not_marked_as_never_queried() {
+        let elements = vec![elem("e-down", "tr-a", Some(5))];
+        let client =
+            MockClient::new(vec![Programmed::Error(TrqpClientError::Unreachable("websocket closed".to_string()))]);
+        let input = ctx();
+        let results =
+            execute_list("surf", TrustCheckLeg::Caller, &elements, &ExecutionContext { input: &input }, &client).await;
+
+        let error = results[0]
+            .error
+            .as_ref()
+            .expect("error expected");
+        assert_eq!(error.code, TRUST_REGISTRY_UNREACHABLE);
+        assert!(!error.registry_not_queried);
+        assert!(!error.refused_by_mediator);
+    }
+
+    #[tokio::test]
+    async fn a_refusal_from_the_registry_itself_is_not_marked_as_the_mediators() {
+        let elements = vec![elem("e-refused", "tr-a", Some(5))];
+        let client = MockClient::new(vec![Programmed::Error(TrqpClientError::ProblemReport {
+            code: "e.p.trust.denied".to_string(),
+            message: "no".to_string(),
+        })]);
+        let input = ctx();
+        let results =
+            execute_list("surf", TrustCheckLeg::Caller, &elements, &ExecutionContext { input: &input }, &client).await;
+
+        let error = results[0]
+            .error
+            .as_ref()
+            .expect("error expected");
+        assert_eq!(error.code, TRUST_REGISTRY_PROBLEM_REPORT);
+        assert!(!error.refused_by_mediator);
+    }
+
+    #[tokio::test]
+    async fn a_mediator_refusal_keeps_the_problem_report_code_and_is_logged_as_the_mediators() {
+        let (_guard, events) = crate::observability::trust_check_audit::test_support::capture_until_dropped();
+        let elements = vec![elem("e-mediator", "tr-a", Some(5))];
+        let client = MockClient::new(vec![Programmed::Error(TrqpClientError::MediatorRefusal {
+            code: "w.m.me.res.storage.busy".to_string(),
+            message: "try again later".to_string(),
+        })]);
+        let input = ctx();
+        let results =
+            execute_list("surf", TrustCheckLeg::Caller, &elements, &ExecutionContext { input: &input }, &client).await;
+
+        let err = results[0]
+            .error
+            .as_ref()
+            .expect("error expected");
+        assert_eq!(err.code, TRUST_REGISTRY_PROBLEM_REPORT, "the policy input keeps the problem report code");
+        assert!(err.refused_by_mediator);
+        assert!(
+            err.message
+                .contains("w.m.me.res.storage.busy"),
+            "{}",
+            err.message
+        );
+        let events = events
+            .lock()
+            .expect("events lock");
+        let event = events
+            .iter()
+            .find(|e| {
+                crate::observability::trust_check_audit::test_support::field(e, "element_id") == Some("e-mediator")
+            })
+            .expect("the trust check is logged");
+        assert_eq!(
+            crate::observability::trust_check_audit::test_support::field(event, "failure_layer"),
+            Some("mediator")
         );
     }
 

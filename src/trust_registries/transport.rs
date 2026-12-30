@@ -43,6 +43,7 @@ const MAX_DID_CHARS: usize = 2048;
 
 mod tr_admin {
     pub const CREATE_RECORD: &str = "https://affinidi.com/didcomm/protocols/tr-admin/1.0/create-record";
+    pub const UPDATE_RECORD: &str = "https://affinidi.com/didcomm/protocols/tr-admin/1.0/update-record";
     pub const DELETE_RECORD: &str = "https://affinidi.com/didcomm/protocols/tr-admin/1.0/delete-record";
     pub const LIST_RECORDS: &str = "https://affinidi.com/didcomm/protocols/tr-admin/1.0/list-records";
     pub const CREATE_REFERENCE_FIELD: &str =
@@ -158,6 +159,7 @@ pub(crate) enum RegistryOperation<'a> {
     QueryAuthorization(&'a TrqpQueryRequest),
     QueryRecognition(&'a TrqpQueryRequest),
     CreateRecord(&'a TrAdminRecordRequest),
+    UpdateRecord(&'a TrAdminRecordRequest),
     DeleteRecord(&'a TrAdminRecordRequest),
     /// The records the gateway may read: every record over a connection point,
     /// one page of the records under the gateway's own DID over an admin DID.
@@ -309,6 +311,7 @@ fn trqp_request(operation: &RegistryOperation<'_>) -> Result<Option<(&'static st
 fn tr_admin_request(operation: &RegistryOperation<'_>) -> Result<(&'static str, Value), TrustRegistryError> {
     Ok(match operation {
         RegistryOperation::CreateRecord(record) => (tr_admin::CREATE_RECORD, to_body(record)?),
+        RegistryOperation::UpdateRecord(record) => (tr_admin::UPDATE_RECORD, to_body(record)?),
         RegistryOperation::DeleteRecord(record) => (tr_admin::DELETE_RECORD, to_body(record)?),
         RegistryOperation::ListRecords(_) => (tr_admin::LIST_RECORDS, json!({})),
         RegistryOperation::CreateReferenceField(request) => (tr_admin::CREATE_REFERENCE_FIELD, to_body(request)?),
@@ -406,7 +409,7 @@ impl<'a> RecordKey<'a> {
 /// The Trust Task type of a write or admin read.
 fn trust_task_type(operation: &RegistryOperation<'_>) -> Result<&'static str, TrustRegistryError> {
     match operation {
-        RegistryOperation::CreateRecord(_) => Ok(RECORD_PUT),
+        RegistryOperation::CreateRecord(_) | RegistryOperation::UpdateRecord(_) => Ok(RECORD_PUT),
         RegistryOperation::DeleteRecord(_) => Ok(RECORD_DELETE),
         RegistryOperation::ListRecords(_) => Ok(RECORD_QUERY),
         other => Err(not_a_trust_task(other)),
@@ -430,8 +433,8 @@ fn trust_task_request(
 ) -> Result<(&'static str, Value), TrustRegistryError> {
     let type_uri = trust_task_type(operation)?;
     let payload = match operation {
-        RegistryOperation::CreateRecord(record) => to_body(&RecordPut {
-            expected_existing: false,
+        RegistryOperation::CreateRecord(record) | RegistryOperation::UpdateRecord(record) => to_body(&RecordPut {
+            expected_existing: matches!(operation, RegistryOperation::UpdateRecord(_)),
             record: TaskRecord::from_request(record)?,
         })?,
         RegistryOperation::DeleteRecord(record) => to_body(&RecordKey::from_request(record))?,
@@ -545,7 +548,9 @@ fn read_trust_task_reply(
         .ok_or_else(|| TrustRegistryError::ParseError("the registry's response has no payload".to_string()))?;
     let parse = |e: serde_json::Error| TrustRegistryError::ParseError(format!("Failed to parse response: {e}"));
     match operation {
-        RegistryOperation::CreateRecord(record) | RegistryOperation::DeleteRecord(record) => {
+        RegistryOperation::CreateRecord(record)
+        | RegistryOperation::UpdateRecord(record)
+        | RegistryOperation::DeleteRecord(record) => {
             let reply: WriteReply = serde_json::from_value(payload).map_err(parse)?;
             if !reply.ok {
                 return Err(TrustRegistryError::ProblemReport(
@@ -811,6 +816,21 @@ mod tests {
             serde_json::to_string(&payload).unwrap(),
             r#"{"expectedExisting":false,"record":{"action":"issue","authorityId":"did:example:authority","authorized":false,"entityId":"did:example:entity","recognized":true,"recordType":"authorization","resource":"vc"}}"#
         );
+    }
+
+    #[test]
+    fn test_an_update_is_a_put_of_a_record_the_registry_holds() {
+        let record = record();
+        let (create_type, create) = trust_task_request(&RegistryOperation::CreateRecord(&record), GATEWAY).unwrap();
+        let (update_type, update) = trust_task_request(&RegistryOperation::UpdateRecord(&record), GATEWAY).unwrap();
+        assert_eq!((create_type, update_type), (RECORD_PUT, RECORD_PUT));
+        assert_eq!(create["expectedExisting"], json!(false));
+        assert_eq!(update["expectedExisting"], json!(true));
+        assert_eq!(update["record"], create["record"]);
+
+        let (update_type, update) = tr_admin_request(&RegistryOperation::UpdateRecord(&record)).unwrap();
+        assert_eq!(update_type, tr_admin::UPDATE_RECORD);
+        assert_eq!(update, to_body(&record).unwrap());
     }
 
     #[test]

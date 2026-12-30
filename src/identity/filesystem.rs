@@ -255,6 +255,11 @@ pub struct AgentIdentityRecord {
     /// Number of rotations in the identity's rotation history
     #[serde(default, skip_serializing_if = "is_zero")]
     pub rotation_count: usize,
+    /// Tenant whose surface kept this record under the bare payload hash, set once. An appliance
+    /// surface never takes a record a tenant owns, whether or not that tenant's surface still
+    /// exists; `None` for a record no tenant surface has kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_id: Option<String>,
 }
 
 fn default_is_local() -> bool {
@@ -877,6 +882,7 @@ impl IdentityStore for FilesystemIdentityStore {
             credential_updated_at: None,
             rotations: Vec::new(),
             rotation_count: 0,
+            tenant_id: None,
         };
 
         self.save_record(record, true)
@@ -906,6 +912,31 @@ impl IdentityStore for FilesystemIdentityStore {
         self.persist(&mut record)
             .await?;
         Ok(Some(origin))
+    }
+
+    async fn set_tenant_owner(
+        &self,
+        identity_hash: &str,
+        tenant_id: &str,
+    ) -> Result<Option<String>> {
+        let _guard = self
+            .record_lock(identity_hash)
+            .lock()
+            .await;
+        let Some(mut record) = self
+            .storage
+            .get(identity_hash)
+            .await?
+        else {
+            anyhow::bail!("identity record not found: {}", identity_hash);
+        };
+        if let Some(existing) = &record.tenant_id {
+            return Ok(Some(existing.clone()));
+        }
+        record.tenant_id = Some(tenant_id.to_string());
+        self.persist(&mut record)
+            .await?;
+        Ok(Some(tenant_id.to_string()))
     }
 
     async fn apply_managed_source(
@@ -997,6 +1028,7 @@ mod tests {
             credential_updated_at: None,
             rotations: Vec::new(),
             rotation_count: 0,
+            tenant_id: None,
         }
     }
 
@@ -1044,6 +1076,7 @@ mod tests {
             credential_updated_at: None,
             rotations: Vec::new(),
             rotation_count: 0,
+            tenant_id: None,
         };
 
         store
@@ -1132,6 +1165,7 @@ mod tests {
             credential_updated_at: None,
             rotations: Vec::new(),
             rotation_count: 0,
+            tenant_id: None,
         }
     }
 
@@ -1501,6 +1535,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_first_tenant_owner_of_a_record_is_kept_and_persisted() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let store = FilesystemIdentityStore::new(temp_dir.path())
+            .await
+            .unwrap();
+        store
+            .create(local_record("h1"))
+            .await
+            .unwrap();
+
+        let first = store
+            .set_tenant_owner("h1", "tenant-a")
+            .await
+            .unwrap();
+        let second = store
+            .set_tenant_owner("h1", "tenant-b")
+            .await
+            .unwrap();
+
+        assert_eq!(first.as_deref(), Some("tenant-a"));
+        assert_eq!(second.as_deref(), Some("tenant-a"));
+        let reopened = FilesystemIdentityStore::new(temp_dir.path())
+            .await
+            .unwrap();
+        let record = reopened
+            .find_by_hash("h1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.tenant_id.as_deref(), Some("tenant-a"));
+        assert!(
+            store
+                .set_tenant_owner("missing", "tenant-a")
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
     async fn test_set_origin_unknown_hash_errors() {
         let temp_dir = tempfile::tempdir().unwrap();
         let store = FilesystemIdentityStore::new(temp_dir.path())
@@ -1571,6 +1644,7 @@ mod tests {
             credential_updated_at: None,
             rotations: Vec::new(),
             rotation_count: 0,
+            tenant_id: None,
         };
 
         let written = serde_json::to_value(&record).expect("serialise");

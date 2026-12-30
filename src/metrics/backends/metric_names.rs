@@ -48,6 +48,9 @@ pub mod prom {
     pub const TRUST_CHECK_TOTAL: &str = "agent_gateway_trust_check_total";
     pub const TRUST_CHECK_DURATION_SECONDS: &str = "agent_gateway_trust_check_duration_seconds";
 
+    // A mediator limiting a trust registry connection (full queue, rate limit, dropped forward)
+    pub const TRUST_REGISTRY_MEDIATOR_LIMITED_TOTAL: &str = "agent_gateway_trust_registry_mediator_limited_total";
+
     // STS token exchange (RFC 8693 / ID-JAG) issuance outcomes
     pub const STS_TOKEN_EXCHANGE_TOTAL: &str = "agent_gateway_sts_token_exchange_total";
     pub const STS_TOKEN_EXCHANGE_DURATION_SECONDS: &str = "agent_gateway_sts_token_exchange_duration_seconds";

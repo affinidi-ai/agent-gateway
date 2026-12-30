@@ -25,6 +25,7 @@ import type { ApiKeyStatuses } from './elements/identity/apiKeyStatus';
 import type { SurfacePolicyDefinitionLoadState } from './elements/policy/status';
 import type { AccessPointNotice } from './elements/access-point/readiness';
 import { hasPolicyDefinitionReference, policyDefinitionsWarning } from './elements/policy/status';
+import { applyConfigText } from './configText';
 
 export type SurfaceFormMode = 'create' | 'edit';
 export type SurfaceFormView =
@@ -140,6 +141,11 @@ export interface SurfaceFormShellProps {
    */
   topBanner?: React.ReactNode;
   /**
+   * Bar above `topBanner` with the surface name, its state and the save actions
+   * (`SurfaceEditorHeader`). It stays when the sidebar is collapsed and in fullscreen.
+   */
+  editorHeader?: React.ReactNode;
+  /**
    * Load state of the surface (`agent_surface`) policy-definition id set,
    * owned by the page via `useSurfacePolicyDefinitions`. Drives the canvas
    * "policy no longer configured" rings and the non-blocking load-error
@@ -177,6 +183,8 @@ export interface SurfaceFormShellProps {
   apiKeyStatuses?: ApiKeyStatuses;
   /** DIDs of the Authorities register; `null` while it loads or when it could not be loaded. */
   authorityDids?: ReadonlySet<string> | null;
+  /** Ids of the elements on the canvas that differ from the saved surface. */
+  changedNodeIds?: readonly string[];
   /** Aliases of the variants whose own http(s) Target has no Response authentication. */
   variantsWithoutResponseAuth?: readonly string[];
   /** Gives those variants the base's Response authentication, without saving. */
@@ -332,6 +340,7 @@ const SurfaceFormShell: React.FC<SurfaceFormShellProps> = ({
   otherVariantSnapshots,
   onAddVariant,
   topBanner,
+  editorHeader,
   surfacePolicyLoadState,
   hasAttemptedSave,
   saveError,
@@ -344,6 +353,7 @@ const SurfaceFormShell: React.FC<SurfaceFormShellProps> = ({
   accessPointChecksCallers,
   apiKeyStatuses,
   authorityDids,
+  changedNodeIds,
   variantsWithoutResponseAuth,
   onCopyResponseAuthToVariants,
 }) => {
@@ -589,27 +599,15 @@ const SurfaceFormShell: React.FC<SurfaceFormShellProps> = ({
                 onChange={e => {
                   const v = e.target.value;
                   setJsonOverride(v);
-                  let parsed: any;
-                  try {
-                    parsed = JSON.parse(v);
-                  } catch (err: any) {
-                    setJsonError(err?.message || 'Invalid JSON');
-                    return;
-                  }
-                  // Hand off to the page so the canvas can re-hydrate
-                  // from the parsed payload. A semantic-error string
-                  // from the page (e.g. missing access_point) surfaces
-                  // the same way as a parse error.
-                  const semanticErr = onApplyJsonPayload ? onApplyJsonPayload(parsed) : null;
-                  if (semanticErr) {
-                    setJsonError(semanticErr);
-                    return;
-                  }
-                  setJsonError(null);
+                  // The page re-hydrates the canvas from the parsed payload. A
+                  // semantic-error string from the page (e.g. missing access_point)
+                  // surfaces the same way as a parse error.
+                  const error = applyConfigText(v, onApplyJsonPayload);
+                  setJsonError(error);
                   // Drop the buffered text on a successful apply so the
                   // textarea re-syncs to the canonical pretty-printed
                   // payload built from the now-updated canvas.
-                  setJsonOverride(null);
+                  if (error === null) setJsonOverride(null);
                 }}
                 disabled={!canEdit}
               />
@@ -875,6 +873,7 @@ const SurfaceFormShell: React.FC<SurfaceFormShellProps> = ({
         accessPointChecksCallers,
         apiKeyStatuses,
         authorityDids,
+        changedNodeIds,
         variantsWithoutResponseAuth,
         onCopyResponseAuthToVariants,
         onConfigureAuthentication: handleConfigureAuthentication,
@@ -1053,6 +1052,7 @@ const SurfaceFormShell: React.FC<SurfaceFormShellProps> = ({
               )}
             </aside>
             <div className="surface-form-main">
+              {editorHeader}
               {topBanner}
               {surfacePolicyWarning && (
                 <div className="alert alert-warning py-2 px-3 mb-2 d-flex align-items-start">

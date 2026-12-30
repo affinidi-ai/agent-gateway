@@ -1,0 +1,43 @@
+branch: fix/identity-vp-fail-closed
+changes:
+  added: []
+  changed:
+    - timestamp: '2026-12-17T09:00:00Z'
+      title: Answer caller identity and presentation refusals with fixed bodies
+      description: >-
+        A refusal because the caller's DID could not be issued answered the issuer's error text, which
+        could name the trust agent's context; the JWT claim and credential identity refusals now answer
+        "Caller identity could not be resolved", as the API key one does, and the cause is logged. An MCP
+        request whose presentation cannot be put in its body is answered a problem+json
+        identity_did_failed body instead of the plain "MCP identity binding injection failed".
+  fixed:
+    - timestamp: '2026-12-17T09:00:00Z'
+      title: Answer 503 when a trust agent cannot be used for a caller's identity
+      description: >-
+        A caller whose identity the trust agent could not sign was answered 422 on the inbound identity
+        check, or 502 for a JWT claim identity, because the trust agent's error was lost on the way.
+        Both are now 503, which says the failure is worth retrying, as the trust agent signing
+        documentation already promised; another issuer failure is still 502, and a payload the identity
+        schema refuses is still 422.
+  removed: []
+  security:
+    - timestamp: '2026-12-17T09:00:00Z'
+      title: ⭐ Never send a request without its identity presentation when signing fails
+      description: >-
+        When the trust agent a surface signs through could not be used (unreachable, a grant without
+        the signing capabilities, a context with no DID, a revoked or missing connection, or a used-up
+        quota), the gateway logged a warning and sent the request to the Target or the peer gateway
+        without the caller's identity presentation, and wrote no refusal. A caller whose DID comes
+        from its API key or client certificate was sent with no identity at all. On an Access Point
+        and on Fabric send such requests are now refused before they are sent: 503 with "Caller
+        identity could not be resolved" (502 for another issuer failure) when the caller's DID cannot
+        be issued, recorded as request_rejected with reason caller_identity_unresolved; and 503
+        identity_did_failed when the trust agent cannot sign the presentation, or 500 when it cannot be
+        signed for another reason or put in the request body (on every protocol, not only MCP),
+        recorded with reason identity_presentation_unavailable, before any payment is taken. A forged
+        proof from the trust agent now refuses the request instead of sending it without one. Only a
+        caller DID the gateway holds no key for, such as a static one, is still sent without a
+        presentation, and an A2A request with no place for one (tasks/get) is sent as it is and no
+        longer recorded as carrying one. The from_jwt_claim refusals that wrote no record now record
+        caller_identity_unresolved.
+  breaking: []

@@ -169,7 +169,9 @@ fn access_point_forwards_verified_jwt_bearer_token(
         )
         .find_map(|auth| match auth {
             SurfaceSourceAuthConfig::JwtBearer(config) => Some(config),
-            SurfaceSourceAuthConfig::ApiKey(_) | SurfaceSourceAuthConfig::ApiKeyProvider(_) => None,
+            SurfaceSourceAuthConfig::ApiKey(_)
+            | SurfaceSourceAuthConfig::ApiKeyProvider(_)
+            | SurfaceSourceAuthConfig::DidAuth(_) => None,
         })
         .expect("the surface must accept JWT Bearer source authentication first");
     jwt_bearer.forward_header = true;

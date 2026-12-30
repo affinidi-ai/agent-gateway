@@ -137,3 +137,115 @@ Feature: What the gateway signs through a trust agent verifies against the trust
     And the response is an "invalid_grant" error
     And no token is issued
     And the gateway no longer publishes the trust agent's key
+
+  Scenario: A request to a managed agent on a surface that signs through a trust agent carries a presentation its context issued
+    Given an A2A surface targeting managed agent "bravo"
+    And the surface requires "API Key" source authentication
+    And the surface derives the inbound identity from the API key the caller presents
+    And the operator has created the surface for route "/example"
+    And the surface presents the caller's identity to its Target
+    And the operator has connected a trust agent that signs as its context "orders" with key "orders-key"
+    And the surface signs through that trust agent
+    When the caller sends a request to the surface with a valid API key
+    Then the response status is 200
+    And managed agent "bravo" received a presentation whose credential the trust agent context issued
+
+  Scenario: A caller's request is not sent while its trust agent cannot be reached
+    Given an A2A surface targeting managed agent "bravo"
+    And the surface requires "API Key" source authentication
+    And the surface derives the inbound identity from the API key the caller presents
+    And the operator has created the surface for route "/example"
+    And the surface presents the caller's identity to its Target
+    And the operator has connected a trust agent that signs as its context "orders" with key "orders-key"
+    And the surface signs through that trust agent
+    And the trust agent can no longer be reached
+    When the caller sends a request to the surface with a valid API key
+    Then the response status is 503
+    And managed agent "bravo" was not called
+    And the response body does not contain "orders"
+
+  Scenario: A caller's request is not sent while the trust agent refuses to sign for the gateway
+    Given an A2A surface targeting managed agent "bravo"
+    And the surface requires "API Key" source authentication
+    And the surface derives the inbound identity from the API key the caller presents
+    And the operator has created the surface for route "/example"
+    And the surface presents the caller's identity to its Target
+    And the operator has connected a trust agent that signs as its context "orders" with key "orders-key"
+    And the surface signs through that trust agent
+    And the trust agent no longer grants the gateway signing
+    When the caller sends a request to the surface with a valid API key
+    Then the response status is 503
+    And managed agent "bravo" was not called
+
+  Scenario: A request refused because its trust agent cannot issue the caller's DID is recorded as refused
+    Given an A2A surface targeting managed agent "bravo"
+    And the VP Audit Log keeps every audit event
+    And the surface requires "API Key" source authentication
+    And the surface derives the inbound identity from the API key the caller presents
+    And the operator has created the surface for route "/example"
+    And the surface presents the caller's identity to its Target
+    And the operator has connected a trust agent that signs as its context "orders" with key "orders-key"
+    And the surface signs through that trust agent
+    And the trust agent can no longer be reached
+    When the caller sends a request to the surface with a valid API key
+    Then the VP Audit Log records a request refusal for "a caller whose identity could not be resolved"
+
+  Scenario: A known caller's request is not sent once its trust agent cannot be reached
+    Given an A2A surface targeting managed agent "bravo"
+    And the VP Audit Log keeps every audit event
+    And the surface requires "API Key" source authentication
+    And the surface derives the inbound identity from the API key the caller presents
+    And the operator has created the surface for route "/example"
+    And the surface presents the caller's identity to its Target
+    And the operator has connected a trust agent that signs as its context "orders" with key "orders-key"
+    And the surface signs through that trust agent
+    And the caller has sent a request to the surface with a valid API key
+    And the trust agent can no longer be reached
+    When the caller sends a request to the surface with a valid API key
+    Then the response status is 503
+    And managed agent "bravo" received exactly 1 request
+    And the VP Audit Log records a request refusal for "a caller whose identity could not be resolved"
+
+  Scenario: A known caller's request is not sent once the trust agent refuses to sign for the gateway
+    Given an A2A surface targeting managed agent "bravo"
+    And the VP Audit Log keeps every audit event
+    And the surface requires "API Key" source authentication
+    And the surface derives the inbound identity from the API key the caller presents
+    And the operator has created the surface for route "/example"
+    And the surface presents the caller's identity to its Target
+    And the operator has connected a trust agent that signs as its context "orders" with key "orders-key"
+    And the surface signs through that trust agent
+    And the caller has sent a request to the surface with a valid API key
+    And the trust agent no longer grants the gateway signing
+    When the caller sends a request to the surface with a valid API key
+    Then the response status is 503
+    And managed agent "bravo" received exactly 1 request
+    And the VP Audit Log records a request refusal for "a caller whose identity could not be resolved"
+
+  Scenario: An MCP caller's request is not sent while its trust agent cannot be reached
+    Given MCP surface "alpha" targets MCP server "bravo"
+    And the surface requires "JWT Bearer" source authentication
+    And the surface derives the inbound identity from a JWT claim
+    And the operator has connected a trust agent that signs as its context "orders" with key "orders-key"
+    And the surface signs through that trust agent
+    And the trust agent can no longer be reached
+    When the caller asks the MCP surface for available tools with a valid token
+    Then the response status is 503
+    And MCP server "bravo" was not called
+    And the response body does not contain "orders"
+    And the response body does not contain "not available"
+
+  Scenario: A request whose presentation the trust agent refuses to sign is not sent
+    Given an A2A surface targeting managed agent "bravo"
+    And the VP Audit Log keeps every audit event
+    And the surface requires "API Key" source authentication
+    And the surface derives the inbound identity from the API key the caller presents
+    And the operator has created the surface for route "/example"
+    And the surface presents the caller's identity to its Target
+    And the operator has connected a trust agent that signs as its context "orders" with key "orders-key"
+    And the surface signs through that trust agent
+    And the trust agent no longer grants the gateway document signing
+    When the caller sends a request to the surface with a valid API key
+    Then the response status is 503
+    And managed agent "bravo" was not called
+    And the VP Audit Log records a request refusal for "a request whose identity presentation could not be signed"

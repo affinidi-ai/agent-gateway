@@ -223,8 +223,10 @@ pub(crate) enum OutboundPipelineError {
     #[error("Request blocked by gateway policy")]
     GatewayPolicyError(crate::observability::PolicyEvaluationError),
 
+    /// The surface's outbound policy denied the request; the caller is told
+    /// only that a trust registry could not be reached, when that is why.
     #[error("Request blocked by surface policy")]
-    SurfacePolicyDenied,
+    SurfacePolicyDenied { reason: Option<String> },
 
     /// The Transit Point's own policy denied the request; the caller is told
     /// the policy's `deny_reason` when it set one.
@@ -429,7 +431,7 @@ impl OutboundPipelineError {
 
             Self::GatewayPolicyDenied
             | Self::GatewayPolicyError(_)
-            | Self::SurfacePolicyDenied
+            | Self::SurfacePolicyDenied { .. }
             | Self::TransitPointPolicyDenied { .. }
             | Self::SurfacePolicyError(_)
             | Self::TransitPointResponsePolicyDenied
@@ -582,7 +584,8 @@ impl IntoResponse for OutboundPipelineError {
         ) {
             return crate::protocols::no_transit_point_response();
         }
-        if let Self::TransitPointPolicyDenied { reason: Some(reason) } = &self
+        if let Self::TransitPointPolicyDenied { reason: Some(reason) }
+        | Self::SurfacePolicyDenied { reason: Some(reason) } = &self
             && !reason.is_empty()
         {
             return create_error_response(self.status_code(), &format!("{self}: {reason}"));
@@ -2393,6 +2396,23 @@ async fn step_resolve_agent_identity(
                 ))
             })?;
 
+        let hash = selector
+            .scoped_hash(
+                hash,
+                crate::identity::IdentityOrigin::Managed,
+                ctx.surface
+                    .tenant_id
+                    .as_deref(),
+                ctx.surface.config_id(),
+            )
+            .await
+            .map_err(|e| {
+                OutboundPipelineError::IdentityResolutionFailed(IdentityResolutionFailure::ServiceUnavailable(format!(
+                    "DID creation/lookup failed: {}",
+                    e
+                )))
+            })?;
+
         let identity_fields = selector.extract_identity_fields(&raw_payload);
 
         let vc_issuer = selector.get_vc_issuer();
@@ -2448,13 +2468,28 @@ async fn step_resolve_agent_identity(
         )));
     }
 
-    let hash = crate::identity::compute_canonical_identity_hash(&identity_fields);
-
     let Some(ref vc_issuer) = state.vc_issuer else {
         return Err(OutboundPipelineError::IdentityResolutionFailed(IdentityResolutionFailure::ServiceUnavailable(
             "Identity management is enabled but VCIssuer is not configured".to_string(),
         )));
     };
+
+    let hash = vc_issuer
+        .scoped_payload_hash(
+            crate::identity::compute_canonical_identity_hash(&identity_fields),
+            crate::identity::IdentityOrigin::Managed,
+            ctx.surface
+                .tenant_id
+                .as_deref(),
+            ctx.surface.config_id(),
+        )
+        .await
+        .map_err(|e| {
+            OutboundPipelineError::IdentityResolutionFailed(IdentityResolutionFailure::ServiceUnavailable(format!(
+                "DID creation/lookup failed: {}",
+                e
+            )))
+        })?;
 
     let response = vc_issuer
         .issue_or_get_managed_credential(
@@ -4604,7 +4639,13 @@ async fn step_surface_opa_policy(
         Ok(decision) => {
             audit.record(false, decision.reason.as_deref());
             warn!(request_id = %ctx.trace_id, "Outbound channel OPA policy denied");
-            return Err(OutboundPipelineError::SurfacePolicyDenied);
+            return Err(OutboundPipelineError::SurfacePolicyDenied {
+                reason: crate::trust_registry_verification::trust_check_element::unreachable_registry_reason(
+                    decision.reason.as_deref(),
+                    ctx.trust_check_results
+                        .as_ref(),
+                ),
+            });
         }
         Err(e) => {
             let error = crate::observability::PolicyEvaluationError::EvaluationError;
@@ -4752,10 +4793,17 @@ async fn step_transit_point_opa_policy(
                 alias = %ctx.virtual_channel.alias,
                 "Per-transit-point OPA policy denied"
             );
+            let unreachable = crate::trust_registry_verification::trust_check_element::unreachable_registry_reason(
+                decision.reason.as_deref(),
+                ctx.trust_check_results
+                    .as_ref(),
+            );
             return Err(OutboundPipelineError::TransitPointPolicyDenied {
-                reason: decision
-                    .reason
-                    .filter(|reason| reason != crate::policies::opa::DEFAULT_DENY_REASON),
+                reason: unreachable.or_else(|| {
+                    decision
+                        .reason
+                        .filter(|reason| reason != crate::policies::opa::DEFAULT_DENY_REASON)
+                }),
             });
         }
         Err(e) => {
@@ -15036,6 +15084,69 @@ mod tests {
                 );
             }
             ProtectedAgentIdentity::Anonymous => panic!("expected Managed identity, got Anonymous"),
+        }
+    }
+
+    async fn mapped_header_identity_did(
+        vc_issuer: &Arc<crate::identity::VCIssuer>,
+        tenant_id: Option<&str>,
+        with_selector: bool,
+    ) -> String {
+        let mut state = test_outbound_state();
+        state.vc_issuer = Some(vc_issuer.clone());
+        let schema = crate::config::header_metadata_mapping::copilot_header_metadata_identity_schema();
+        let selector = crate::identity::IdentitySelector::new(&schema, vc_issuer.clone()).unwrap();
+        let mut ctx = test_pipeline_context();
+        let mut surface = (*ctx.surface).clone();
+        if let Some(tenant_id) = tenant_id {
+            surface.surface_id = format!("surface-of-{tenant_id}");
+        }
+        surface.tenant_id = tenant_id.map(str::to_string);
+        ctx.surface = surface.into();
+        ctx.protocol = Some(ChannelProtocol::A2a);
+        ctx.virtual_channel
+            .header_metadata_mapping = Some(test_header_metadata_mapping(true));
+        ctx.virtual_channel
+            .managed_identity = Some(crate::source_auth::ManagedIdentityConfig::PayloadExtraction(
+            crate::source_auth::models::PayloadExtractionConfig {
+                extension_uri: Some(
+                    crate::config::header_metadata_mapping::DEFAULT_HEADER_METADATA_EXTENSION_URI.to_string(),
+                ),
+                meta_field: "agentIdentity".to_string(),
+                fields: Vec::new(),
+                json_schema: Some(schema),
+                extension_rules: None,
+                strip_raw_meta: false,
+            },
+        ));
+        ctx.identity_selector = with_selector.then(|| Arc::new(selector));
+        ctx.body_bytes = Some(a2a_message_body(json!({})));
+        ctx.original_headers
+            .insert("x-ms-entra-agent-id", HeaderValue::from_static("agent-123"));
+        ctx.original_headers
+            .insert("x-ms-client-tenant-id", HeaderValue::from_static("tenant-456"));
+        step_map_transit_point_header_metadata(&state, &mut ctx)
+            .await
+            .unwrap();
+        step_resolve_agent_identity(&state, &mut ctx)
+            .await
+            .unwrap();
+        match ctx.resolved_identity {
+            ProtectedAgentIdentity::Managed { did, .. } => did,
+            ProtectedAgentIdentity::Anonymous => panic!("expected Managed identity, got Anonymous"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tenant_transit_point_does_not_take_the_did_of_an_appliance_agent_with_the_same_fields() {
+        for with_selector in [true, false] {
+            let (vc_issuer, _temp_dir) = crate::identity::test_helpers::test_vc_issuer().await;
+            let vc_issuer = Arc::new(vc_issuer);
+            let appliance = mapped_header_identity_did(&vc_issuer, None, with_selector).await;
+            let tenant = mapped_header_identity_did(&vc_issuer, Some("tenant-a"), with_selector).await;
+            assert_ne!(tenant, appliance, "selector: {with_selector}");
+            assert_eq!(mapped_header_identity_did(&vc_issuer, Some("tenant-a"), with_selector).await, tenant);
+            assert_eq!(mapped_header_identity_did(&vc_issuer, None, with_selector).await, appliance);
         }
     }
 
@@ -25798,6 +25909,30 @@ mod tests {
         );
         assert_eq!(detail(None).await, "Request blocked by surface policy");
         assert_eq!(detail(Some("")).await, "Request blocked by surface policy");
+    }
+
+    #[tokio::test]
+    async fn a_surface_policy_deny_tells_the_caller_a_trust_registry_could_not_be_reached() {
+        async fn detail(reason: Option<&str>) -> serde_json::Value {
+            let response = OutboundPipelineError::SurfacePolicyDenied {
+                reason: reason.map(str::to_string),
+            }
+            .into_response();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            let body: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            body["detail"].clone()
+        }
+
+        assert_eq!(
+            detail(Some("trust registry could not be reached (QUERY_TIMEOUT)")).await,
+            "Request blocked by surface policy: trust registry could not be reached (QUERY_TIMEOUT)"
+        );
+        assert_eq!(detail(None).await, "Request blocked by surface policy");
     }
 
     /// A Transit Point records the call it refuses at the hop limit as a

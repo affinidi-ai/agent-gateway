@@ -18,7 +18,9 @@ export const DOCS_URL = {
   // Direct doc-site links (no catalog redirect exists yet for these pages).
   proxies:
     'https://docs.affinidi.com/products/affinidi-trust-fabric/agent-gateway/reference/proxies/',
-  // Policy pages linked with a #section, which the catalog redirect may not keep.
+  // Pages linked with a #section, which the catalog redirect may not keep.
+  callerContextApiKeyProvider:
+    'https://docs.affinidi.com/products/affinidi-trust-fabric/agent-gateway/reference/surfaces/caller-context/#method-api-key-provider',
   opaPoliciesConceptPage:
     'https://docs.affinidi.com/products/affinidi-trust-fabric/agent-gateway/concepts/opa-policies/',
   opaPoliciesReferencePage:

@@ -41,7 +41,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, bail};
 use async_trait::async_trait;
 use serde_json::Value;
 use tokio::sync::RwLock;
@@ -209,7 +209,10 @@ impl VtaVpIssuer {
                 presentation.domain.as_deref(),
             )
             .await
-            .map_err(|e| anyhow!("attaching a holder proof through the VTA: {e}"))
+            .map_err(|e| {
+                let context = format!("attaching a holder proof through the VTA: {e}");
+                e.context(context)
+            })
     }
 }
 

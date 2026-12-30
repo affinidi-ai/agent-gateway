@@ -80,6 +80,7 @@ pub(crate) const ROUTE_SCOPES: &[RouteScope] = &[
 
     // Identity
     ("POST", "/v1/identity/issue", &[IdentityIssue]),
+    ("POST", "/agents-api/v1/onboard", &[IdentityIssue]),
     ("POST", "/v1/identities", &[IdentityIssue]),
     ("GET", "/v1/identities", &[IdentityIssue]),
     ("GET", "/v1/identities/{id}", &[IdentityIssue]),
@@ -148,6 +149,7 @@ pub(crate) const ROUTE_SCOPES: &[RouteScope] = &[
     ("GET", "/v1/gateways/{id}/policy", &[GatewaysView]),
     ("PUT", "/v1/gateways/{id}/policy", &[GatewaysEdit]),
     ("POST", "/v1/gateways/{id}/ping", &[GatewaysEdit]),
+    ("POST", "/v1/gateways/{id}/didcomm/ml-kem", &[GatewaysEdit]),
     ("POST", "/v1/gateways/{id}/issuer", &[GatewaysEdit]),
     ("DELETE", "/v1/gateways/{id}/issuer", &[GatewaysEdit]),
     ("POST", "/v1/gateways/{id}/trusted-issuers", &[GatewaysEdit]),

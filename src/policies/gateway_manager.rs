@@ -234,6 +234,8 @@ impl GatewayPolicyManager {
         if def_ids.is_empty() {
             let rego = policy_config.policy.clone();
             let hash = content_hash(&PolicyType::Gateway, &rego);
+            super::policy_definitions::check_rego_complexity(&rego)
+                .map_err(|e| format!("Inline gateway policy is refused: {}", e))?;
             let mut engine = regorus::Engine::new();
             engine
                 .add_policy(format!("gateway_{}", gateway_id), rego)
@@ -268,6 +270,8 @@ impl GatewayPolicyManager {
                 .content_hash
                 .clone()
                 .unwrap_or_else(|| content_hash(&PolicyType::Gateway, &def.policy));
+            super::policy_definitions::check_rego_complexity(&def.policy)
+                .map_err(|e| format!("Gateway policy {} is refused: {}", def_id, e))?;
             let mut engine = regorus::Engine::new();
             engine
                 .add_policy(format!("gateway_{}_{}", gateway_id, def_id), def.policy)
