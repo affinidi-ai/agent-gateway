@@ -1815,7 +1815,9 @@ own presentations take 1 to 13 KB. The gateway passes on the credentials of an i
 presentation after its own credential, in the presentation it signs for the request it forwards or
 the answer, so an identity binding presentation of more than 15 credentials, or whose credentials
 take more than 224 KiB written as JSON, gives no binding. That leaves room for the gateway's own
-credential and proofs, and is checked before the binding presentation is verified. Each gateway a
+credential and proofs. On an A2A or AP2 request it is checked before the binding presentation is
+verified. On an MCP request it is checked after, because a presentation that fails verification
+refuses an MCP request, while one the gateway only cannot pass on does not. Each gateway a
 request passes through adds its own credential, so a binding of 15 credentials is passed on by the
 first gateway and gives no binding at the next.
 
@@ -1896,6 +1898,11 @@ defines a JSON-LD context of its own, names one the gateway does not carry, or t
 take or name more. That holds for a credential signed in a JCS format too, although verifying it needs no
 context.
 
+A request whose valid binding presentation cannot be passed on, for any of these reasons, goes on
+without a binding on every protocol, MCP included, and the audit log records the binding as
+`invalid` with the reason. On an MCP request that is so for an identity credential presentation too,
+since the gateway reads a binding from either.
+
 The receiver check has no exception for an issuer. A presentation from the peer's own issuer and
 one from an issuer the operator trusts for the connection (`trusted_issuer_dids`, see
 [`FABRIC.md`](FABRIC.md#peer-issuer-dids)) must both name the receiving Connection Point DID, and
@@ -1973,7 +1980,8 @@ already used, a caller over its limit, a record that cannot take it and a proof 
 be keyed (below). A presentation that fails verification for another reason (signature, issuer,
 lifetime) leaves an A2A or AP2 request without a caller identity; an MCP Access Point refuses any
 failed verification of the presentation in its metadata with `422` ("Invalid MCP identity
-presentation") and a `request_rejected` record. Origins are
+presentation") and a `request_rejected` record. A valid presentation whose credentials the gateway
+cannot pass on refuses no request (see above). Origins are
 compared after normalisation (lowercase scheme and host, no default port, one trailing dot dropped
 from the host; the `domain` the gateway signs for an http(s) destination is normalised the same
 way), so a gateway behind a proxy whose `external_urls` name another host or port than

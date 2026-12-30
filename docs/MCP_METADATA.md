@@ -395,7 +395,9 @@ already used, or in a proof format that cannot be keyed, is refused with `422` (
 [Identity presentation receiver and single use](SOURCE_AUTH.md#identity-presentation-receiver-and-single-use)). The extraction audit is emitted at that admission boundary,
 not again when a later stage consumes the verified context. An outer `did` must agree with the verified holder. Missing
 or invalid proof is rejected with the existing HTTP `422` identity-problem
-response, never forwarded as gateway-issued identity. On Fabric receive, the
+response, never forwarded as gateway-issued identity. A valid VP whose credentials the gateway
+cannot pass on leaves the request without a verified identity instead (see
+[Who an identity presentation is for](SOURCE_AUTH.md#who-an-identity-presentation-is-for)). On Fabric receive, the
 issuer must be one of the sending connection's issuers: the paired gateway's
 attested issuer DID or an issuer DID the operator trusts for that connection
 (see "Peer issuer DIDs" in `AGENTS.md`); a caller-supplied HTTP header is not a

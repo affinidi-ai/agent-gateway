@@ -48,11 +48,28 @@ pub struct BindingVpError {
     /// Set when the presentation refuses the request rather than leaving it
     /// without a binding.
     pub refusal: Option<crate::identity::ssi::vp_replay::PresentationRefusal>,
+    /// Set when the presentation is valid but carries credentials the gateway cannot pass on, which
+    /// leaves the request without a binding on every protocol.
+    pub cannot_pass_on: bool,
+}
+
+impl BindingVpError {
+    fn cannot_pass_on(detail: String) -> Self {
+        Self {
+            detail,
+            refusal: None,
+            cannot_pass_on: true,
+        }
+    }
 }
 
 impl From<String> for BindingVpError {
     fn from(detail: String) -> Self {
-        Self { detail, refusal: None }
+        Self {
+            detail,
+            refusal: None,
+            cannot_pass_on: false,
+        }
     }
 }
 
@@ -1249,6 +1266,7 @@ pub async fn extract_identity_binding_vp(
             return Ok(None);
         };
         let mut primary = None;
+        let mut cannot_pass_on = None;
         for key in [crate::config::MCP_AGENT_IDENTITY_BINDING_KEY, crate::config::MCP_AGENT_IDENTITY_CREDENTIAL_KEY] {
             let Some(extension) = metadata.get(key) else { continue };
             let vp_jwt = extension
@@ -1273,7 +1291,14 @@ pub async fn extract_identity_binding_vp(
                 receivers,
                 flow,
             )
-            .await?;
+            .await;
+            let verified = match verified {
+                Err(error) if error.cannot_pass_on => {
+                    cannot_pass_on.get_or_insert(error);
+                    continue;
+                }
+                verified => verified?,
+            };
             match (&mut primary, verified) {
                 (None, verified) => primary = verified,
                 (Some(primary), Some(verified)) => primary
@@ -1282,11 +1307,25 @@ pub async fn extract_identity_binding_vp(
                 (Some(_), None) => {}
             }
         }
-        return Ok(primary);
+        return cannot_pass_on.map_or(Ok(primary), Err);
     }
     let Some(vp_jwt) = extract_identity_binding_vp_jwt(body_bytes, protocol) else {
         return Ok(None);
     };
+    // A presentation addressed elsewhere is left to verification, which refuses it as misaddressed.
+    if let Ok(presentation) = serde_json::from_str::<JsonValue>(&vp_jwt)
+        && !addressed_elsewhere(&presentation, receivers)
+    {
+        match presentation.get("verifiableCredential") {
+            Some(JsonValue::Array(credentials)) => {
+                refuse_credentials_the_gateway_cannot_pass_on(credentials, channel_name)?
+            }
+            Some(credential) => {
+                refuse_credentials_the_gateway_cannot_pass_on(std::slice::from_ref(credential), channel_name)?
+            }
+            None => {}
+        }
+    }
     verify_identity_binding_presentation(&vp_jwt, None, identity_selector, channel_name, issuer_anchor, receivers, flow)
         .await
 }
@@ -1294,7 +1333,9 @@ pub async fn extract_identity_binding_vp(
 /// Verifies the identity binding VP in an MCP request's metadata and records
 /// the outcome against `facts`, which names the surface. `receivers` are the
 /// Connection Point DID a fabric request was received on, or the Access
-/// Point's origins on a direct request; refusals are counted on `flow`.
+/// Point's origins on a direct request; refusals are counted on `flow`. A valid
+/// VP whose credentials the gateway cannot pass on is recorded as refused and
+/// leaves the request without a binding.
 pub async fn verify_mcp_metadata_identity(
     body: &[u8],
     issuer: Option<&Arc<crate::identity::VCIssuer>>,
@@ -1322,7 +1363,10 @@ pub async fn verify_mcp_metadata_identity(
         issuer_anchor.and_then(|anchor| anchor.attested.as_deref()),
         &result,
     );
-    result
+    match result {
+        Err(error) if error.cannot_pass_on => Ok(None),
+        result => result,
+    }
 }
 
 /// Verifies one identity binding presentation. A presentation that names none
@@ -1350,21 +1394,6 @@ async fn verify_identity_binding_presentation(
                 .into());
         }
     };
-
-    // A presentation addressed elsewhere is left to verification, which refuses it as misaddressed.
-    if let Ok(presentation) = serde_json::from_str::<serde_json::Value>(vp_jwt)
-        && !addressed_elsewhere(&presentation, receivers)
-    {
-        match presentation.get("verifiableCredential") {
-            Some(serde_json::Value::Array(credentials)) => {
-                refuse_credentials_the_gateway_cannot_pass_on(credentials, channel_name)?
-            }
-            Some(credential) => {
-                refuse_credentials_the_gateway_cannot_pass_on(std::slice::from_ref(credential), channel_name)?
-            }
-            None => {}
-        }
-    }
 
     let vc_issuer = selector.get_vc_issuer();
     match vc_issuer
@@ -1398,6 +1427,7 @@ async fn verify_identity_binding_presentation(
                     .downcast_ref::<crate::identity::VpDomainRefusal>()
                     .copied()
                     .map(Into::into),
+                cannot_pass_on: false,
             })
         }
     }
@@ -1430,14 +1460,16 @@ fn refuse_credentials_the_gateway_cannot_pass_on(
             error = %refusal,
             "Identity binding VP carries credentials the gateway cannot pass on"
         );
-        BindingVpError::from(format!("Identity binding VP {refusal}"))
+        BindingVpError::cannot_pass_on(format!("Identity binding VP {refusal}"))
     })
 }
 
 /// The identity binding of a presentation whose signatures `vc_issuer` has
 /// verified as `verified`: every check [`extract_identity_binding_vp`] makes
 /// after signature verification (receiver, claimed DID, holder and subject,
-/// issuer trust), with refusals counted on `flow` as there.
+/// issuer trust), with refusals counted on `flow` as there. Whether the gateway
+/// can pass the credentials on is checked last, so only a presentation valid in
+/// every other way is reported as one it cannot.
 pub async fn identity_binding_from_verified(
     verified: crate::identity::vc_issuer::VerifiedAgentPresentation,
     claimed_did: Option<&str>,
@@ -1459,6 +1491,7 @@ pub async fn identity_binding_from_verified(
         return Err(BindingVpError {
             detail: format!("Identity binding VP verification failed: {refusal}"),
             refusal: Some(refusal.into()),
+            cannot_pass_on: false,
         });
     }
     let crate::identity::vc_issuer::VerifiedAgentPresentation {
@@ -1470,21 +1503,6 @@ pub async fn identity_binding_from_verified(
         presented,
         ..
     } = verified;
-
-    // The gateway passes these credentials on in a presentation of its own, after its own
-    // credential, which must stay within what a verifier accepts. The check is boxed because its
-    // future is large enough to overflow the stack of a 2 MiB thread that serves a request.
-    refuse_credentials_the_gateway_cannot_pass_on(&inbound_credentials, channel_name)?;
-    if let Err(refusal) =
-        Box::pin(crate::identity::ssi::verifier::check_credentials_to_pass_on_are_bounded(&inbound_credentials)).await
-    {
-        warn!(
-            channel = channel_name,
-            error = %refusal,
-            "Identity binding VP carries credentials the gateway cannot pass on"
-        );
-        return Err(format!("Identity binding VP carries credentials the gateway cannot pass on: {refusal:#}").into());
-    }
 
     if claimed_did.is_some_and(|did| did != agent_did) {
         return Err("MCP identity extension DID does not match the verified presentation holder"
@@ -1539,6 +1557,23 @@ pub async fn identity_binding_from_verified(
             return Err(format!("identity binding VP issuer '{}' is not a trusted gateway", issuer).into());
         }
     };
+
+    // The gateway passes these credentials on in a presentation of its own, after its own
+    // credential, which must stay within what a verifier accepts. The check is boxed because its
+    // future is large enough to overflow the stack of a 2 MiB thread that serves a request.
+    refuse_credentials_the_gateway_cannot_pass_on(&inbound_credentials, channel_name)?;
+    if let Err(refusal) =
+        Box::pin(crate::identity::ssi::verifier::check_credentials_to_pass_on_are_bounded(&inbound_credentials)).await
+    {
+        warn!(
+            channel = channel_name,
+            error = %refusal,
+            "Identity binding VP carries credentials the gateway cannot pass on"
+        );
+        return Err(BindingVpError::cannot_pass_on(format!(
+            "Identity binding VP carries credentials the gateway cannot pass on: {refusal:#}"
+        )));
+    }
 
     // The gateway DID exposed to OPA/audit is the real VC issuer. Fall
     // back to the local issuer only for a degenerate VP with no VC.
@@ -2824,17 +2859,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_binding_presentation_of_more_credentials_than_the_gateway_can_pass_on_is_refused_before_it_is_verified()
-    {
+    async fn an_a2a_binding_of_more_credentials_than_the_gateway_can_pass_on_is_refused_before_it_is_verified() {
         let (issuer, _files) = crate::identity::test_helpers::test_vc_issuer().await;
         let issuer = Arc::new(issuer.with_verifier(Arc::new(crate::identity::test_helpers::NeverVerifies)));
         let selector = Some(Arc::new(crate::identity::IdentitySelector::new(&json!({}), issuer).unwrap()));
         let presentation =
             json!({ "holder": "did:example:alpha", "verifiableCredential": vec![json!({}); 16] }).to_string();
+        let body = json!({ "params": { "message": { "metadata": {
+            crate::config::AFFINIDI_AGENT_IDENTITY_BINDING_EXTENSION: { "verifiablePresentation": presentation }
+        } } } });
 
-        let Err(error) = verify_identity_binding_presentation(
-            &presentation,
-            None,
+        let Err(error) = extract_identity_binding_vp(
+            body.to_string().as_bytes(),
+            &crate::config::ChannelProtocol::A2a,
             &selector,
             "test",
             None,
@@ -2853,6 +2890,191 @@ mod tests {
             "{}",
             error.detail
         );
+    }
+
+    /// Accepts every presentation, as one of `alpha` carrying the credentials it holds.
+    struct AcceptsEverything;
+
+    #[async_trait::async_trait]
+    impl crate::identity::ssi::verifier::Verifier for AcceptsEverything {
+        async fn verify_vp(
+            &self,
+            presentation: &serde_json::Value,
+        ) -> anyhow::Result<crate::identity::ssi::verifier::VpVerificationResult> {
+            let raw_credentials = presentation["verifiableCredential"]
+                .as_array()
+                .unwrap()
+                .clone();
+            Ok(crate::identity::ssi::verifier::VpVerificationResult {
+                holder_did: "did:example:alpha".to_string(),
+                credentials: vec![crate::identity::ssi::verifier::VcVerificationResult {
+                    issuer_did: "did:example:issuer".to_string(),
+                    subject_did: "did:example:alpha".to_string(),
+                    identity_fields: std::collections::HashMap::new(),
+                }],
+                raw_credentials,
+                domains: Vec::new(),
+                challenge: None,
+                replay_keys: Vec::new(),
+            })
+        }
+    }
+
+    /// Refuses every presentation.
+    struct RefusesEverything;
+
+    #[async_trait::async_trait]
+    impl crate::identity::ssi::verifier::Verifier for RefusesEverything {
+        async fn verify_vp(
+            &self,
+            _: &serde_json::Value,
+        ) -> anyhow::Result<crate::identity::ssi::verifier::VpVerificationResult> {
+            anyhow::bail!("refused")
+        }
+    }
+
+    /// What an MCP request gets whose metadata carries `presentations`, each a key and how many
+    /// credentials it carries, each a [`verified_binding_with_credentials`] one changed by `edit`.
+    async fn mcp_binding_of(
+        verifier: Arc<dyn crate::identity::ssi::verifier::Verifier>,
+        presentations: &[(&str, usize)],
+        claimed_did: &str,
+        edit: impl Fn(&mut serde_json::Value),
+        issuers: Option<&crate::gateways::types::PeerIssuers>,
+    ) -> Result<Option<crate::surface_context::IdentityBindingContext>, BindingVpError> {
+        let (issuer, _files) = crate::identity::test_helpers::test_vc_issuer().await;
+        let metadata = presentations
+            .iter()
+            .map(|(key, count)| {
+                let mut credentials = verified_binding_with_credentials(*count).raw_credentials;
+                credentials
+                    .iter_mut()
+                    .for_each(&edit);
+                let presentation = json!({ "holder": "did:example:alpha", "verifiableCredential": credentials });
+                (key.to_string(), json!({ "verifiablePresentation": presentation.to_string(), "did": claimed_did }))
+            })
+            .collect::<serde_json::Map<_, _>>();
+        let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "_meta": metadata }});
+        super::verify_mcp_metadata_identity(
+            body.to_string().as_bytes(),
+            Some(&Arc::new(issuer.with_verifier(verifier))),
+            &test_facts(),
+            issuers,
+            &ExpectedReceivers::Unchecked,
+            FLOW_ACCESS_POINT,
+        )
+        .await
+    }
+
+    const BINDING_KEY: &str = crate::config::MCP_AGENT_IDENTITY_BINDING_KEY;
+    const CREDENTIAL_KEY: &str = crate::config::MCP_AGENT_IDENTITY_CREDENTIAL_KEY;
+
+    #[tokio::test]
+    async fn an_mcp_request_goes_on_without_a_binding_the_gateway_cannot_pass_on() {
+        type Edit = fn(&mut serde_json::Value);
+        let cases: [(&str, usize, Edit); 5] = [
+            ("more than 15 credentials", 16, |_| {}),
+            ("over 224 KiB", 1, |credential| credential["padding"] = json!("x".repeat(225 * 1024))),
+            ("a context the gateway does not carry", 1, |credential| {
+                credential["@context"] = json!(["https://issuer.example/contexts/employee/v1"]);
+            }),
+            ("a context of its own", 1, |credential| {
+                credential["@context"] = json!([{ "name": "https://vocab.example/name" }]);
+            }),
+            ("a number the gateway cannot sign", 1, |credential| {
+                credential["credentialSubject"]["https://vocab.example/n"] = serde_json::from_str("1e-7").unwrap();
+            }),
+        ];
+        for (what, count, edit) in cases {
+            for key in [BINDING_KEY, CREDENTIAL_KEY] {
+                let binding =
+                    mcp_binding_of(Arc::new(AcceptsEverything), &[(key, count)], "did:example:alpha", edit, None).await;
+
+                assert!(matches!(binding, Ok(None)), "{what}: {:?}", binding.err());
+            }
+        }
+
+        let binding =
+            mcp_binding_of(Arc::new(AcceptsEverything), &[(BINDING_KEY, 15)], "did:example:alpha", |_| {}, None).await;
+        assert!(matches!(binding, Ok(Some(_))), "15 credentials are passed on: {:?}", binding.err());
+    }
+
+    #[tokio::test]
+    async fn an_mcp_request_with_one_presentation_the_gateway_cannot_pass_on_has_no_binding() {
+        for presentations in [[(BINDING_KEY, 16), (CREDENTIAL_KEY, 1)], [(BINDING_KEY, 1), (CREDENTIAL_KEY, 16)]] {
+            let binding =
+                mcp_binding_of(Arc::new(AcceptsEverything), &presentations, "did:example:alpha", |_| {}, None).await;
+
+            assert!(matches!(binding, Ok(None)), "{presentations:?}: {:?}", binding.err());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_invalid_mcp_presentation_the_gateway_could_not_pass_on_is_still_refused() {
+        let accepts = || Arc::new(AcceptsEverything);
+        let sixteen = [(BINDING_KEY, 16)];
+        let unverified = mcp_binding_of(Arc::new(RefusesEverything), &sixteen, "did:example:alpha", |_| {}, None).await;
+        let another_did = mcp_binding_of(accepts(), &sixteen, "did:example:bravo", |_| {}, None).await;
+        let another_subject = mcp_binding_of(
+            accepts(),
+            &sixteen,
+            "did:example:alpha",
+            |credential| credential["credentialSubject"]["id"] = json!("did:example:bravo"),
+            None,
+        )
+        .await;
+        let untrusted_issuer = mcp_binding_of(
+            accepts(),
+            &sixteen,
+            "did:example:alpha",
+            |_| {},
+            Some(&peer_issuers("did:example:another-issuer")),
+        )
+        .await;
+
+        for (what, binding) in [
+            ("a presentation that fails verification", unverified),
+            ("one of another DID than the request claims", another_did),
+            ("one of another subject's credential", another_subject),
+            ("one from an issuer the connection does not trust", untrusted_issuer),
+        ] {
+            assert!(binding.is_err(), "{what} must refuse the request");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_mcp_presentation_is_verified_after_one_the_gateway_cannot_pass_on() {
+        /// Accepts presentations of 16 credentials only.
+        struct AcceptsSixteen;
+
+        #[async_trait::async_trait]
+        impl crate::identity::ssi::verifier::Verifier for AcceptsSixteen {
+            async fn verify_vp(
+                &self,
+                presentation: &serde_json::Value,
+            ) -> anyhow::Result<crate::identity::ssi::verifier::VpVerificationResult> {
+                anyhow::ensure!(
+                    presentation["verifiableCredential"]
+                        .as_array()
+                        .is_some_and(|credentials| credentials.len() == 16),
+                    "refused"
+                );
+                AcceptsEverything
+                    .verify_vp(presentation)
+                    .await
+            }
+        }
+
+        let binding = mcp_binding_of(
+            Arc::new(AcceptsSixteen),
+            &[(BINDING_KEY, 16), (CREDENTIAL_KEY, 1)],
+            "did:example:alpha",
+            |_| {},
+            None,
+        )
+        .await;
+
+        assert!(binding.is_err(), "an invalid second presentation must refuse the request");
     }
 
     #[tokio::test]

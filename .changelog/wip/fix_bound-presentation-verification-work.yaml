@@ -190,8 +190,7 @@ changes:
         a presentation of 17, which a verifier refuses. An identity binding
         presentation of more than 15 credentials, or whose credentials take more
         than 224 KiB written as JSON, now gives no binding, so the presentation
-        the gateway signs stays within the 256 KiB a verifier accepts. Both are
-        checked before the binding presentation is verified.
+        the gateway signs stays within the 256 KiB a verifier accepts.
     - timestamp: '2026-12-17T16:00:00Z'
       title: Bound the work of signing the credentials an identity binding passes on
       description: >-
@@ -204,4 +203,13 @@ changes:
         for its own credential, and gives no binding when a credential defines
         a JSON-LD context of its own or canonicalising them would take more
         work than a verifier allows.
+    - timestamp: '2026-12-30T07:00:00Z'
+      title: Serve MCP requests whose identity binding cannot be passed on
+      description: >-
+        An MCP request with a valid identity presentation is no longer refused
+        with 422 when the gateway cannot pass the presentation's credentials
+        on, because they are too many or too large or name a JSON-LD context
+        the gateway does not carry. It goes on without a binding, as an A2A
+        request does, and the audit log records why. A presentation that fails
+        verification still refuses the request.
   breaking: []

@@ -1913,7 +1913,7 @@ async fn verify_fabric_binding(
     let flow = crate::identity::ssi::vp_replay::FLOW_FABRIC_REQUEST;
     match earlier {
         Some(EarlierPresentation::Refused { vp_jwt: refused, detail }) if refused == vp_jwt => {
-            return Err(crate::protocols::extensions::BindingVpError { detail, refusal: None });
+            return Err(crate::protocols::extensions::BindingVpError::from(detail));
         }
         Some(EarlierPresentation::Verified(earlier)) if earlier.vp_jwt == vp_jwt => {
             if let Some(vc_issuer) = GLOBAL_VC_ISSUER.get() {

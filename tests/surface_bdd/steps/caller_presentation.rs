@@ -1028,6 +1028,50 @@ async fn caller_sends_binding_presentation_of_credential_with_indistinguishable_
     world.presentation_answer_time = Some(sent.elapsed());
 }
 
+#[when(expr = "the caller sends an MCP tool call with a presentation of {int} credentials it issued itself")]
+async fn caller_sends_mcp_presentation_of_own_credentials(
+    world: &mut SurfaceWorld,
+    count: usize,
+) {
+    let receiver = access_point_origin(world).await;
+    let presentation = presentation_signer(world)
+        .present_own_credentials_addressed_to(count, &receiver)
+        .await;
+    send_mcp_tool_call_with_presentation(world, presentation).await;
+}
+
+#[when(
+    expr = "the caller sends an MCP tool call with a presentation of {int} credentials it issued itself, changed after it was signed"
+)]
+async fn caller_sends_changed_mcp_presentation_of_own_credentials(
+    world: &mut SurfaceWorld,
+    count: usize,
+) {
+    let receiver = access_point_origin(world).await;
+    let mut presentation = presentation_signer(world)
+        .present_own_credentials_addressed_to(count, &receiver)
+        .await;
+    presentation["id"] = json!(format!("urn:uuid:{}", uuid::Uuid::new_v4()));
+    send_mcp_tool_call_with_presentation(world, presentation).await;
+}
+
+#[when(
+    expr = "the caller sends an MCP tool call with a presentation signed in eddsa-jcs-2022 of a credential it issued itself that names the context {string}"
+)]
+async fn caller_sends_mcp_presentation_of_credential_naming_a_context(
+    world: &mut SurfaceWorld,
+    context: String,
+) {
+    let receiver = access_point_origin(world).await;
+    let presentation = presentation_signer(world)
+        .present_own_credential_in_jcs_whose_subject_carries_addressed_to(
+            &receiver,
+            ("https://vocab.example/node", json!({ "@context": context })),
+        )
+        .await;
+    send_mcp_tool_call_with_presentation(world, presentation).await;
+}
+
 /// Sends an A2A message carrying `presentation` as the caller's identity binding presentation.
 async fn send_binding_presentation(
     world: &mut SurfaceWorld,
