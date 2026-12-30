@@ -141,15 +141,21 @@ surface. The gateway log records the token's `connection_id`, `client_id` and `j
 for a cross-tenant token the connection's tenant too. The check applies on every JWT Bearer
 method of an Access Point or Transit Point, on the surface and its variants, to direct and Fabric
 callers, whatever the method's audiences. While the managed connections cannot be read, including
-when their store failed to open at startup, a token of any of these issuers fails as an internal error.
-Tokens of any other issuer are not checked.
+when their store failed to open at startup, a token of any of these issuers fails as an internal error,
+unless the gateway already holds its connection in memory.
 
 A token whose issuer is the DID of a trust agent's key names the gateway DID in `gateway_did`, so the
 gateway knows its own tokens without asking the trust agent, also after Gateway signing changes or
-the trust agent's connection is revoked. A token of a `did:key` or `did:webvh` issuer without that
-claim, as releases before the claim issued them, is checked when its `connection_id` names a
-connection of this gateway, so tokens issued before an upgrade need no reissue. A token that names
-another gateway there is that gateway's.
+the trust agent's connection is revoked. A token that names
+another gateway there is that gateway's, and is not checked.
+
+A token of any other `did:key` or `did:webvh` issuer without that claim may come from another gateway,
+which leaves the claim out when it signs with its own key, or from this gateway before it added the
+claim. When its `connection_id` names a managed connection of this gateway, that connection's tenant
+decides as above, so tokens issued before an upgrade need no reissue. Otherwise it is treated as
+another issuer's. The gateway looks up only the connection the token names, and a token whose
+connection it does not hold in memory fails as an internal error while the managed connections cannot
+be read. Tokens of all other issuers are not checked.
 
 The MCP Resource Server ([`mcp_http.authorization`](MCP_METADATA.md)) runs the same check on the
 resource tokens it verifies, on a surface's Access Point and Transit Points, over Fabric, and on an

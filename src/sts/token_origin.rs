@@ -119,7 +119,8 @@ impl TokenReach<'_> {
 /// The origins of tokens this STS issues: under the gateway DID or the MCP
 /// issuer, or naming the gateway DID in [`GATEWAY_DID_CLAIM`]. Without a managed
 /// connection store, which happens only when it failed to open at startup, the
-/// origin of every such token is an error, so the check fails closed.
+/// origin of every such token, and of one that may be such a token, is an error,
+/// so the check fails closed.
 pub struct GatewayStsTokenOrigins {
     vc_issuer: Arc<crate::identity::VCIssuer>,
     mcp_issuer: Option<String>,
@@ -137,7 +138,8 @@ impl GatewayStsTokenOrigins {
 
     /// The origin of a token that says nothing of being this gateway's. One of
     /// a DID issuer that names no gateway may be a token minted before tokens
-    /// did, so a connection it names decides.
+    /// did, so a connection it names decides, and it has no origin while the
+    /// connections cannot be read.
     async fn origin_of_unnamed_gateway(
         &self,
         issuer: &str,
@@ -146,15 +148,38 @@ impl GatewayStsTokenOrigins {
         let may_be_ours = (issuer.starts_with("did:key:") || issuer.starts_with("did:webvh:"))
             && claims
                 .get(GATEWAY_DID_CLAIM)
-                .is_none();
-        if may_be_ours && let Some(clients) = &self.clients {
-            let origin = connection_origin(clients.as_ref(), claims).await?;
-            if origin != TokenOrigin::UnknownConnection {
-                return Ok(origin);
-            }
+                .is_none()
+            && named_connection(claims).is_some();
+        if !may_be_ours {
+            return Ok(TokenOrigin::Elsewhere);
         }
-        Ok(TokenOrigin::Elsewhere)
+        Ok(
+            match self
+                .connection_origin(claims)
+                .await?
+            {
+                TokenOrigin::UnknownConnection => TokenOrigin::Elsewhere,
+                origin => origin,
+            },
+        )
     }
+
+    async fn connection_origin(
+        &self,
+        claims: &Value,
+    ) -> anyhow::Result<TokenOrigin> {
+        let Some(clients) = &self.clients else {
+            anyhow::bail!("the STS managed connection store is unavailable");
+        };
+        connection_origin(clients.as_ref(), claims).await
+    }
+}
+
+fn named_connection(claims: &Value) -> Option<&str> {
+    claims
+        .get(CONNECTION_ID_CLAIM)
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
 }
 
 #[async_trait]
@@ -184,10 +209,8 @@ impl StsTokenOrigins for GatewayStsTokenOrigins {
                 .origin_of_unnamed_gateway(issuer, claims)
                 .await;
         }
-        let Some(clients) = &self.clients else {
-            anyhow::bail!("the STS managed connection store is unavailable");
-        };
-        connection_origin(clients.as_ref(), claims).await
+        self.connection_origin(claims)
+            .await
     }
 }
 
@@ -195,16 +218,12 @@ async fn connection_origin(
     clients: &dyn crate::sts::store::StsClientStorage,
     claims: &Value,
 ) -> anyhow::Result<TokenOrigin> {
-    let Some(connection_id) = claims
-        .get(CONNECTION_ID_CLAIM)
-        .and_then(Value::as_str)
-        .filter(|id| !id.is_empty())
-    else {
+    let Some(connection_id) = named_connection(claims) else {
         return Ok(TokenOrigin::UnknownConnection);
     };
     Ok(
         match clients
-            .get(connection_id)
+            .get_if_stored(connection_id)
             .await?
         {
             Some(client) => TokenOrigin::Connection { tenant_id: client.tenant_id },
@@ -504,6 +523,12 @@ mod tests {
         ) -> anyhow::Result<Option<crate::sts::store::StsClient>> {
             panic!("looked up {id}")
         }
+        async fn get_if_stored(
+            &self,
+            id: &str,
+        ) -> anyhow::Result<Option<crate::sts::store::StsClient>> {
+            panic!("looked up {id}")
+        }
         async fn get_by_client_id(
             &self,
             _client_id: &str,
@@ -545,18 +570,178 @@ mod tests {
         }
     }
 
+    /// Two nodes' stores over one directory, and that directory.
+    async fn two_nodes() -> (
+        Arc<dyn crate::sts::store::StsClientStorage>,
+        Arc<dyn crate::sts::store::StsClientStorage>,
+        std::path::PathBuf,
+        tempfile::TempDir,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("sts");
+        let node = || async {
+            Arc::new(
+                crate::sts::store::FileSystemStsClientStore::new(dir.clone())
+                    .await
+                    .unwrap(),
+            )
+        };
+        let (here, other) = (node().await, node().await);
+        (here, other, dir, temp)
+    }
+
+    const PEER_DID: &str = "did:webvh:QmPeer:peer.example";
+    const PEER_CONNECTION: &str = "11111111-1111-4111-8111-111111111111";
+
+    /// A scan brings every record another node wrote into this node's cache, so a
+    /// record written just before a token shows whether that token caused one.
     #[tokio::test]
-    async fn an_older_gateways_token_is_from_elsewhere() {
-        let (clients, _) = store_with(&[("alpha", Some("tenant-a"))]).await;
-        for clients in [Some(clients), None] {
-            let (origins, _, _dir) = origins_with(clients).await;
+    async fn another_gateways_tokens_never_scan_the_connections() {
+        let (here, other, _dir, _temp) = two_nodes().await;
+        let (origins, _, _issuer) = origins_with(Some(here.clone())).await;
+        let mut scans = 0;
+        for n in 0..20 {
+            other
+                .create(client(&format!("client-{n}"), Some("tenant-a")))
+                .await
+                .unwrap();
+            let known = here
+                .list()
+                .await
+                .unwrap()
+                .len();
             assert_eq!(
                 origins
-                    .origin(&json!({"iss": "did:webvh:QmPeer:peer.example", CONNECTION_ID_CLAIM: "theirs"}))
+                    .origin(&json!({"iss": PEER_DID, CONNECTION_ID_CLAIM: PEER_CONNECTION}))
                     .await
                     .unwrap(),
                 TokenOrigin::Elsewhere
             );
+            scans += usize::from(
+                here.list()
+                    .await
+                    .unwrap()
+                    .len()
+                    != known,
+            );
         }
+        assert_eq!(scans, 0);
+    }
+
+    #[tokio::test]
+    async fn a_connection_another_node_just_created_is_found_after_another_gateways_token() {
+        let (here, other, _dir, _temp) = two_nodes().await;
+        let (origins, gateway_did, _issuer) = origins_with(Some(here)).await;
+        for named in [false, true] {
+            origins
+                .origin(&json!({"iss": PEER_DID, CONNECTION_ID_CLAIM: PEER_CONNECTION}))
+                .await
+                .unwrap();
+            let created = other
+                .create(client(&format!("alpha-{named}"), Some("tenant-a")))
+                .await
+                .unwrap();
+            let mut claims = json!({"iss": AGENT_DID, CONNECTION_ID_CLAIM: created.id});
+            if named {
+                claims[GATEWAY_DID_CLAIM] = json!(gateway_did);
+            }
+            assert_eq!(
+                origins
+                    .origin(&claims)
+                    .await
+                    .unwrap(),
+                connection(Some("tenant-a")),
+                "{claims}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn while_the_connections_cannot_be_read_only_a_token_that_may_be_ours_has_no_origin() {
+        for replaced_by_a_file in [false, true] {
+            let (here, _other, dir, _temp) = two_nodes().await;
+            let known = here
+                .create(client("alpha", Some("tenant-a")))
+                .await
+                .unwrap();
+            let (origins, _, _issuer) = origins_with(Some(here)).await;
+            std::fs::remove_dir_all(&dir).unwrap();
+            if replaced_by_a_file {
+                std::fs::write(&dir, b"").unwrap();
+            }
+            origins
+                .origin(&json!({"iss": AGENT_DID, CONNECTION_ID_CLAIM: PEER_CONNECTION}))
+                .await
+                .expect_err("it may name a connection that cannot be read");
+            for (claims, expected) in [
+                (json!({"iss": AGENT_DID, CONNECTION_ID_CLAIM: known.id}), connection(Some("tenant-a"))),
+                (
+                    json!({"iss": AGENT_DID, GATEWAY_DID_CLAIM: PEER_DID, CONNECTION_ID_CLAIM: PEER_CONNECTION}),
+                    TokenOrigin::Elsewhere,
+                ),
+                (json!({"iss": AGENT_DID}), TokenOrigin::Elsewhere),
+                (json!({"iss": "https://idp.example", CONNECTION_ID_CLAIM: PEER_CONNECTION}), TokenOrigin::Elsewhere),
+            ] {
+                assert_eq!(
+                    origins
+                        .origin(&claims)
+                        .await
+                        .unwrap(),
+                    expected,
+                    "{claims}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_token_naming_a_connection_whose_record_cannot_be_read_has_no_origin() {
+        let (here, _other, dir, _temp) = two_nodes().await;
+        std::fs::write(dir.join("broken.json"), b"not json").unwrap();
+        let (origins, gateway_did, _issuer) = origins_with(Some(here)).await;
+        for claims in [
+            json!({"iss": AGENT_DID, CONNECTION_ID_CLAIM: "broken"}),
+            json!({"iss": AGENT_DID, GATEWAY_DID_CLAIM: gateway_did, CONNECTION_ID_CLAIM: "broken"}),
+        ] {
+            let error = origins
+                .origin(&claims)
+                .await
+                .expect_err("the record is stored");
+            assert_eq!(error.to_string(), "sts_client broken is stored but could not be read", "{claims}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_token_naming_no_gateway_and_no_connection_here_is_from_elsewhere() {
+        let (clients, _) = store_with(&[("alpha", Some("tenant-a"))]).await;
+        let (origins, _, _dir) = origins_with(Some(clients)).await;
+        for id in ["theirs", "../../theirs"] {
+            assert_eq!(
+                origins
+                    .origin(&json!({"iss": PEER_DID, CONNECTION_ID_CLAIM: id}))
+                    .await
+                    .unwrap(),
+                TokenOrigin::Elsewhere,
+                "{id}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn without_a_connection_store_a_token_that_may_be_ours_has_no_origin() {
+        let (origins, _, _dir) = origins_with(None).await;
+        let error = origins
+            .origin(&json!({"iss": AGENT_DID, CONNECTION_ID_CLAIM: "any"}))
+            .await
+            .expect_err("no store");
+        assert_eq!(error.to_string(), "the STS managed connection store is unavailable");
+        assert_eq!(
+            origins
+                .origin(&json!({"iss": AGENT_DID}))
+                .await
+                .unwrap(),
+            TokenOrigin::Elsewhere,
+            "it names no connection"
+        );
     }
 }
