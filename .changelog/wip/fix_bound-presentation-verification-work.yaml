@@ -206,9 +206,11 @@ changes:
         work than a verifier allows. The request goes on without the binding,
         and the presentation still counts as used.
     - timestamp: '2026-12-30T07:10:00Z'
-      title: Check a credential proof's expiry when it is named expiration
+      title: Check a proof's expiry when it is named expiration
       description: >-
         An older security context calls the expiry of a proof expiration rather
         than expires. The gateway now checks the date under either name before
-        accepting a credential.
+        accepting a presentation or a credential. It also refuses a
+        presentation signed in an RDF-canonicalised format whose proof has a
+        member that is not a plain term, as it does for a credential.
   breaking: []

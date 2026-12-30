@@ -1804,10 +1804,13 @@ of clock skew between them. No proof may be created more than 2 minutes ahead of
 clock. A proof with `expires` but no `created` is bounded only by its `expires`, so it is accepted
 in the last 7 minutes before it expires. The gateway mints its own presentations with `created`
 and a 5 minute lifetime. A credential's proof may live as long as its issuer chose, but a
-presentation is refused when a credential proof's `expires`, or `expiration`, the name an older
-security context gives it, has passed or its `created` is more
-than 2 minutes ahead of the gateway's clock, before any signature is checked. A `created` or
-`expires` on any proof that is not a date written as text is refused the same way.
+presentation is refused when a credential proof's `expires` has passed or its `created` is more
+than 2 minutes ahead of the gateway's clock, before any signature is checked. On any proof the
+gateway reads `expiration`, the name an older security context gives the expiry, as it reads
+`expires`. A `created` or expiry on any proof that is not a date written as text is refused the same
+way. The proof of a presentation or credential signed in an RDF-canonicalised format may hold plain
+terms only: one with a member written as an IRI, a compact IRI or a JSON-LD keyword is refused,
+other than an `@context` at the top of a presentation's proof.
 
 A presentation may take at most 256 KiB written as JSON, and carry at most 16 credentials, each
 with at most 4 proofs and 8 `credentialStatus` entries. One that is larger or carries more is
