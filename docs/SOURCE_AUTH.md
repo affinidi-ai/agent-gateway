@@ -1880,9 +1880,11 @@ credentials about 95 KB. Statements may nest at most 256 levels deep, each neste
 entry of a JSON-LD list being one level. A document with a key longer than 1,024 bytes, or whose
 objects and arrays nest more than 16 levels deep, outside a JSON literal, is refused before it is
 expanded, since expansion copies a value once for each level it is nested under. Real
-presentations and credentials nest about 3 to 7 levels. One document, its credentials
+presentations and credentials nest about 3 to 7 levels. One presentation, its credentials
 included, may hold at most 2,048 values (objects, arrays, texts, numbers, booleans and nulls) outside a
-JSON literal, since expansion may process a context for each. A presentation of one credential holds
+JSON literal, since expansion may process a context for each. In a presentation signed in a JCS format,
+which is not expanded itself, the credentials signed in an RDF-canonicalised format share that limit
+and the one on contexts. A presentation of one credential holds
 about 30, and one of 16 credentials under 1,000.
 
 The gateway signs the presentation that passes on an identity binding's credentials in

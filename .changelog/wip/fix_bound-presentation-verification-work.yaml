@@ -14,6 +14,14 @@ changes:
   fixed: []
   removed: []
   security:
+    - timestamp: '2026-12-30T12:00:00Z'
+      title: Share one value and context limit across a presentation's credentials
+      description: >-
+        The limits of 2,048 values and 128 JSON-LD contexts applied to each
+        credential on its own when the presentation carrying them was signed in
+        a JCS format, so 15 credentials could take 15 times the work. The
+        credentials of one presentation now share both limits, whatever format
+        the presentation is signed in.
     - timestamp: '2026-12-30T11:00:00Z'
       title: Refuse a proof that names its key with a query
       description: >-

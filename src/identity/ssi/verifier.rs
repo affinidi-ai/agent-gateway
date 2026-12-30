@@ -538,7 +538,7 @@ async fn check_bindings_and_jcs_proofs(
 /// it, and a document's keys are terms or IRIs of a vocabulary.
 const MAX_EXPANDED_KEY_BYTES: usize = 1024;
 
-/// The most `@context` URLs one document may name, its credentials and proofs included. JSON-LD
+/// The most `@context` URLs one presentation may name, its credentials and proofs included. JSON-LD
 /// processes a context again wherever it is named. A credential names two, and its proof may name
 /// both again, so a presentation of 16 credentials names up to about 70.
 const MAX_NAMED_CONTEXTS: usize = 128;
@@ -548,13 +548,13 @@ const MAX_NAMED_CONTEXTS: usize = 128;
 /// signs and published test credentials nest at most 7 levels.
 const MAX_EXPANDED_DEPTH: usize = 16;
 
-/// The most values one document the gateway expands may hold, its credentials included, outside JSON
+/// The most values one presentation the gateway expands may hold, its credentials included, outside JSON
 /// literal data: each object, array, text, number, boolean and null. Expansion may process a
 /// context or copy the active one for every value, before any statement is measured. Presentations
 /// of one credential hold about 30 values, and of 16 credentials under 1,000.
 const MAX_EXPANDED_VALUES: usize = 2048;
 
-/// What one document may still name and hold when the gateway expands it.
+/// What the documents of one presentation may still name and hold when the gateway expands them.
 #[derive(Debug, Clone, Copy)]
 struct ExpansionAllowance {
     contexts: usize,
@@ -578,22 +578,14 @@ enum Unexpandable {
 }
 
 /// Refuses `document`, which `ssi` expands as JSON-LD, when it defines a JSON-LD context of its own
-/// anywhere rather than naming one by its URL, names one the gateway does not carry, or names more
-/// than [`MAX_NAMED_CONTEXTS`], so expanding it uses only the terms of the contexts the gateway
-/// knows, or when a key it expands is longer than [`MAX_EXPANDED_KEY_BYTES`] or it nests deeper than
-/// [`MAX_EXPANDED_DEPTH`].
+/// anywhere rather than naming one by its URL or names one the gateway does not carry, so expanding
+/// it uses only the terms of the contexts the gateway knows, when a key it expands is longer than
+/// [`MAX_EXPANDED_KEY_BYTES`] or it nests deeper than [`MAX_EXPANDED_DEPTH`], or when it names more
+/// contexts or holds more values than are left of `allowance`, from which it takes its own.
 fn ensure_expandable(
     document: &Value,
     what: &str,
-) -> Result<()> {
-    ensure_expandable_within(document, what, EXPANSION_ALLOWANCE)
-}
-
-/// [`ensure_expandable`] for a document that may name at most `max_contexts` contexts.
-fn ensure_expandable_within(
-    document: &Value,
-    what: &str,
-    allowance: ExpansionAllowance,
+    allowance: &mut ExpansionAllowance,
 ) -> Result<()> {
     match unexpandable(document, allowance) {
         None => Ok(()),
@@ -602,7 +594,7 @@ fn ensure_expandable_within(
             anyhow::bail!("{what} names a JSON-LD context the gateway does not carry")
         }
         Some(Unexpandable::TooManyContexts) => {
-            anyhow::bail!("{what} names more than {} JSON-LD contexts", allowance.contexts)
+            anyhow::bail!("{what} takes the presentation over the {MAX_NAMED_CONTEXTS} JSON-LD contexts it may name")
         }
         Some(Unexpandable::LongKey) => {
             anyhow::bail!("{what} has a key longer than the {MAX_EXPANDED_KEY_BYTES} bytes the gateway expands")
@@ -611,7 +603,7 @@ fn ensure_expandable_within(
             anyhow::bail!("{what} nests deeper than the {MAX_EXPANDED_DEPTH} levels the gateway expands")
         }
         Some(Unexpandable::TooManyValues) => {
-            anyhow::bail!("{what} holds more than the {} values the gateway expands", allowance.values)
+            anyhow::bail!("{what} takes the presentation over the {MAX_EXPANDED_VALUES} values the gateway expands")
         }
     }
 }
@@ -619,21 +611,21 @@ fn ensure_expandable_within(
 /// Whether every `@context` JSON-LD processes in `json` is a URL or a list of URLs.
 #[cfg(test)]
 fn names_its_contexts_only(json: &Value) -> bool {
-    unexpandable(json, EXPANSION_ALLOWANCE) != Some(Unexpandable::InlineContext)
+    unexpandable(json, &mut { EXPANSION_ALLOWANCE }) != Some(Unexpandable::InlineContext)
 }
 
 /// The first thing in `json` that JSON-LD would expand and the gateway does not: an `@context`
-/// that is not a URL or a list of URLs, a URL of a context the gateway does not carry, more than
-/// `max_contexts` URLs, a key longer than [`MAX_EXPANDED_KEY_BYTES`], or nesting deeper than
-/// [`MAX_EXPANDED_DEPTH`]. A value
+/// that is not a URL or a list of URLs, a URL of a context the gateway does not carry, more URLs or
+/// values than are left of `allowance`, a key longer than [`MAX_EXPANDED_KEY_BYTES`], or nesting
+/// deeper than [`MAX_EXPANDED_DEPTH`]. What it reads is taken from `allowance`. A value
 /// under a term that the contexts `json` names declare a JSON literal (`"@type": "@json"`) is data
 /// JSON-LD does not expand, so nothing inside it counts. Below a context the gateway does not carry,
 /// whose terms are unknown, no value counts as data.
 fn unexpandable(
     json: &Value,
-    allowance: ExpansionAllowance,
+    allowance: &mut ExpansionAllowance,
 ) -> Option<Unexpandable> {
-    unexpandable_under(json, Some(&super::context::JsonLiteralTerms::new()), &mut { allowance }, MAX_EXPANDED_DEPTH)
+    unexpandable_under(json, Some(&super::context::JsonLiteralTerms::new()), allowance, MAX_EXPANDED_DEPTH)
 }
 
 fn unexpandable_under(
@@ -1075,7 +1067,7 @@ pub(crate) async fn check_credentials_to_pass_on_are_bounded(credentials: &[Valu
     let mut budget = CANONICALISATION_BUDGET - PASSED_ON_HEADROOM;
     let refs: Vec<&Value> = credentials.iter().collect();
     let presentation = presentation_passing_on(credentials);
-    ensure_expandable_within(&presentation, "VP", PASSED_ON_EXPANSION_ALLOWANCE)?;
+    ensure_expandable(&presentation, "VP", &mut { PASSED_ON_EXPANSION_ALLOWANCE })?;
     // Read as the gateway reads it to sign it, which panics on a credential that cannot be written back.
     let signed: JsonPresentation = serde_json::from_value(presentation.clone())?;
     serde_json::to_value(&signed).context("a presentation cannot be signed with these credentials")?;
@@ -1122,7 +1114,7 @@ async fn documents_for_ssi(
         None
     } else {
         ensure_measured_proof_formats(presentation, "VP")?;
-        ensure_expandable(presentation, "VP")?;
+        ensure_expandable(presentation, "VP", &mut { EXPANSION_ALLOWANCE })?;
         // Credentials are parsed as raw values, not as `AnyDataIntegrity`.
         // During the migration a presentation legitimately mixes suites —
         // VTA-signed JCS credentials inside a gateway-signed RDFC
@@ -1144,6 +1136,9 @@ async fn documents_for_ssi(
         ensure_canonicalisation_is_bounded(&vp, environment, "VP", budget).await?;
         Some(vp)
     };
+    // The credentials share one allowance: in a JCS presentation, which is not expanded itself,
+    // nothing else limits what they hold together.
+    let mut allowance = EXPANSION_ALLOWANCE;
     let mut vcs_for_ssi = Vec::with_capacity(vcs.len());
     for (i, vc_json) in vcs.iter().enumerate() {
         let what = format!("VC[{i}]");
@@ -1152,7 +1147,7 @@ async fn documents_for_ssi(
             continue;
         }
         ensure_measured_proof_formats(vc_json, &what)?;
-        ensure_expandable(vc_json, &what)?;
+        ensure_expandable(vc_json, &what, &mut allowance)?;
         let vc: AnyDataIntegrity<JsonCredential> = serde_json::from_value((*vc_json).clone())
             .with_context(|| format!("{} is not a Data Integrity credential", what))?;
         ensure_canonicalisation_is_bounded(&vc, environment, &what, budget).await?;
@@ -3299,15 +3294,15 @@ mod tests {
     #[test]
     fn a_document_nested_deeper_than_the_gateway_expands_is_refused() {
         for wrapper in ["@set", "@list", "https://vocab.example/p"] {
-            assert_eq!(unexpandable(&nested_in(wrapper, 16), EXPANSION_ALLOWANCE), None, "{wrapper}");
+            assert_eq!(unexpandable(&nested_in(wrapper, 16), &mut { EXPANSION_ALLOWANCE }), None, "{wrapper}");
             assert_eq!(
-                unexpandable(&nested_in(wrapper, 17), EXPANSION_ALLOWANCE),
+                unexpandable(&nested_in(wrapper, 17), &mut { EXPANSION_ALLOWANCE }),
                 Some(Unexpandable::TooDeep),
                 "{wrapper}"
             );
         }
         let arrays = (0..17).fold(json!(0), |inner, _| json!([inner]));
-        assert_eq!(unexpandable(&arrays, EXPANSION_ALLOWANCE), Some(Unexpandable::TooDeep));
+        assert_eq!(unexpandable(&arrays, &mut { EXPANSION_ALLOWANCE }), Some(Unexpandable::TooDeep));
     }
 
     #[test]
@@ -3319,8 +3314,8 @@ mod tests {
         // The document, the property's list and its entries each count.
         for value in [json!({}), json!([]), json!(0), json!("a"), Value::Null] {
             let document = |entries: usize| json!({ "https://vocab.example/p": vec![value.clone(); entries] });
-            assert_eq!(unexpandable(&document(8), allowance), None, "{value}");
-            assert_eq!(unexpandable(&document(9), allowance), Some(Unexpandable::TooManyValues), "{value}");
+            assert_eq!(unexpandable(&document(8), &mut { allowance }), None, "{value}");
+            assert_eq!(unexpandable(&document(9), &mut { allowance }), Some(Unexpandable::TooManyValues), "{value}");
         }
     }
 
@@ -3331,7 +3326,7 @@ mod tests {
             "credentialSubject": { "identityFields": { "roles": vec!["admin"; 10_000] } },
         });
 
-        assert_eq!(unexpandable(&credential, EXPANSION_ALLOWANCE), None);
+        assert_eq!(unexpandable(&credential, &mut { EXPANSION_ALLOWANCE }), None);
     }
 
     #[test]
@@ -3341,7 +3336,7 @@ mod tests {
             "credentialSubject": { "identityFields": nested_in("claim", 60) },
         });
 
-        assert_eq!(unexpandable(&credential, EXPANSION_ALLOWANCE), None);
+        assert_eq!(unexpandable(&credential, &mut { EXPANSION_ALLOWANCE }), None);
     }
 
     #[tokio::test]
@@ -3360,7 +3355,7 @@ mod tests {
             "statusListCredential": "https://issuer.example/status/1",
         });
 
-        assert_eq!(unexpandable(&credential, EXPANSION_ALLOWANCE), None);
+        assert_eq!(unexpandable(&credential, &mut { EXPANSION_ALLOWANCE }), None);
         assert_eq!(bound_refusal(&credential).await, None);
     }
 
@@ -3494,7 +3489,7 @@ mod tests {
             panic!("a document naming too many contexts is refused");
         };
 
-        assert!(refusal.contains("VP names more than 128 JSON-LD contexts"), "{refusal}");
+        assert!(refusal.contains("VP takes the presentation over the 128 JSON-LD contexts"), "{refusal}");
     }
 
     #[tokio::test]
@@ -3650,7 +3645,7 @@ mod tests {
             "credentialSubject": { "identityFields": fields },
         });
 
-        assert_eq!(unexpandable(&credential, EXPANSION_ALLOWANCE), None);
+        assert_eq!(unexpandable(&credential, &mut { EXPANSION_ALLOWANCE }), None);
     }
 
     #[tokio::test]
@@ -4181,6 +4176,76 @@ mod tests {
         }
     }
 
+    /// A JCS presentation over `count` self-issued credentials in `eddsa-rdfc-2022`, each edited by
+    /// `edit` after it was signed.
+    async fn jcs_presentation_of_rdfc_credentials(
+        count: usize,
+        edit: impl Fn(&mut Value),
+    ) -> Value {
+        let f = fixture().await;
+        let (holder_key, holder_did, holder_vm) = did_key_identity();
+        let mut credentials = Vec::with_capacity(count);
+        for _ in 0..count {
+            let mut credential = issue_vc(&f, &holder_did).await;
+            edit(&mut credential);
+            credentials.push(credential);
+        }
+        let unsigned_vp = json!({
+            "@context": ["https://www.w3.org/ns/credentials/v2"],
+            "type": ["VerifiablePresentation"],
+            "holder": holder_did,
+            "verifiableCredential": credentials,
+            "id": "urn:uuid:7a7a0000-0000-4000-8000-000000000005",
+        });
+        sign_jcs(unsigned_vp, &holder_key, &holder_did, &holder_vm, "authentication").await
+    }
+
+    #[tokio::test]
+    async fn the_credentials_of_a_jcs_presentation_share_one_expansion_allowance() {
+        let f = fixture().await;
+        let values = |credential: &mut Value| {
+            credential["https://vocab.example/p"] = json!(vec![Value::Null; MAX_EXPANDED_VALUES / 3]);
+        };
+        let contexts = |credential: &mut Value| {
+            credential["https://vocab.example/p"] =
+                json!(vec![json!({ "@context": "https://www.w3.org/ns/credentials/v2" }); MAX_NAMED_CONTEXTS / 3]);
+        };
+        let alone = verify(&f, &jcs_presentation_of_rdfc_credentials(1, values).await)
+            .await
+            .err()
+            .expect("a credential with a key of its own is not in its issued shape");
+        assert!(alone.contains("is not in its issued shape"), "{alone}");
+
+        for (presentation, expected) in [
+            (
+                jcs_presentation_of_rdfc_credentials(4, values).await,
+                "VC[2] takes the presentation over the 2048 values",
+            ),
+            (
+                jcs_presentation_of_rdfc_credentials(4, contexts).await,
+                "VC[2] takes the presentation over the 128 JSON-LD contexts",
+            ),
+        ] {
+            let refusal = verify(&f, &presentation)
+                .await
+                .err()
+                .expect("the credentials together hold too much");
+            assert!(refusal.contains(expected), "{refusal}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_jcs_presentation_of_16_rdfc_credentials_is_accepted() {
+        let f = fixture().await;
+        let presentation = jcs_presentation_of_rdfc_credentials(MAX_PRESENTATION_CREDENTIALS, |_| {}).await;
+
+        let verified = verify(&f, &presentation)
+            .await
+            .expect("16 real credentials fit one allowance");
+
+        assert_eq!(verified.credentials.len(), MAX_PRESENTATION_CREDENTIALS);
+    }
+
     /// `credential` with an `eddsa-rdfc-2022` proof of its own that is never checked.
     fn with_unchecked_proof(mut credential: Value) -> Value {
         credential["proof"] = json!({
@@ -4286,7 +4351,7 @@ mod tests {
                         .as_array()
                         .unwrap(),
                 );
-                unexpandable(&passed_on, PASSED_ON_EXPANSION_ALLOWANCE).is_none()
+                unexpandable(&passed_on, &mut { PASSED_ON_EXPANSION_ALLOWANCE }).is_none()
             })
             .expect("some credential is passed on");
 
@@ -4298,7 +4363,7 @@ mod tests {
                 .clone(),
         );
 
-        assert_eq!(unexpandable(&presentation_passing_on(&signed), EXPANSION_ALLOWANCE), None);
+        assert_eq!(unexpandable(&presentation_passing_on(&signed), &mut { EXPANSION_ALLOWANCE }), None);
         assert!(
             check_credentials_to_pass_on_are_bounded(
                 holding(most + 1)
@@ -4308,7 +4373,7 @@ mod tests {
             .await
             .is_err_and(|refusal| refusal
                 .to_string()
-                .contains("holds more than the 1792 values"))
+                .contains("over the 2048 values"))
         );
     }
 

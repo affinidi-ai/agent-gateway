@@ -76,6 +76,16 @@ Feature: Caller presentation canonicalisation
     Then the response status is 403
     And managed agent "bravo" was not called
 
+  Scenario Outline: The credentials of a presentation in a JCS format share one limit on the values they hold
+    When the caller sends a request with a presentation in a JCS format of <count> credentials it issued itself in an RDF-canonicalised one, each holding 700 values
+    Then the response status is <status>
+    And managed agent "bravo" <reached>
+
+    Examples:
+      | count | status | reached                        |
+      | 2     | 200    | received the forwarded request |
+      | 4     | 403    | was not called                 |
+
   Scenario: A presentation with a number the gateway's libraries fail on gives no caller identity
     When the caller sends a request with a presentation carrying the unsigned number 1e3, of a credential it issued itself
     Then the response status is 403

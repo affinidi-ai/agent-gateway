@@ -524,6 +524,39 @@ impl PresentationSigner {
             .await
     }
 
+    /// A presentation signed in `eddsa-jcs-2022` and addressed to `domain`, of `count` credentials the
+    /// caller issued itself in `eddsa-rdfc-2022`, each with a status entry that lists its type
+    /// `values` times.
+    pub async fn present_own_rdfc_credentials_in_jcs_addressed_to(
+        &self,
+        count: usize,
+        values: usize,
+        domain: &str,
+    ) -> Value {
+        let status = json!({ "type": vec!["BitstringStatusListEntry"; values] });
+        let mut credentials = Vec::with_capacity(count);
+        for _ in 0..count {
+            credentials.push(
+                self.signer
+                    .sign_credential_with_status(&self.signer.did, None, Some((CREDENTIALS_V2, status.clone())))
+                    .await,
+            );
+        }
+        self.signer
+            .sign_in_jcs(
+                json!({
+                    "@context": [CREDENTIALS_V2],
+                    "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+                    "type": ["VerifiablePresentation"],
+                    "holder": self.signer.did,
+                    "verifiableCredential": credentials,
+                }),
+                "authentication",
+                Some(domain),
+            )
+            .await
+    }
+
     /// A presentation addressed to `domain` of a credential the caller issued itself whose subject
     /// also carries `property`, a name and its value, with the credential and the presentation both
     /// signed in `eddsa-jcs-2022`, as an agent whose keys a trust agent holds signs them.

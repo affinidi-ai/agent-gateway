@@ -828,6 +828,21 @@ async fn caller_sends_presentation_with_empty_nodes(
 }
 
 #[when(
+    expr = "the caller sends a request with a presentation in a JCS format of {int} credentials it issued itself in an RDF-canonicalised one, each holding {int} values"
+)]
+async fn caller_sends_jcs_presentation_of_rdfc_credentials(
+    world: &mut SurfaceWorld,
+    count: usize,
+    values: usize,
+) {
+    let receiver = access_point_origin(world).await;
+    let presentation = presentation_signer(world)
+        .present_own_rdfc_credentials_in_jcs_addressed_to(count, values, &receiver)
+        .await;
+    send_presentation(world, presentation, vec![]).await;
+}
+
+#[when(
     expr = "the caller sends a request with a presentation carrying the unsigned number {word}, of a credential it issued itself"
 )]
 async fn caller_sends_presentation_with_a_number(
