@@ -393,8 +393,8 @@ The checks run in this order:
    signed, so a replay costs no signature. That read only saves a signature: a store that cannot
    be read (a DynamoDB table without `dynamodb:GetItem`, for example) logs a warning and leaves
    the decision to the record below. The token is then signed, and only once it is the
-   grant recorded as redeemed under its `iss` and `jti`, with the workload issuer's required claim
-   when it has one, in the MCP replay store
+   grant recorded as redeemed under its `iss`, `sub` and `jti`, so it is spent whichever
+   registration matched it, in the MCP replay store
    (`sts.mcp_replay`), in its own namespace (`workload-grant`, or the `StsWorkloadGrant` item
    type on DynamoDB), until 60 seconds after its `exp`. That record is atomic: of two
    redemptions at once, one gets the token and the other `invalid_grant`, its signed token

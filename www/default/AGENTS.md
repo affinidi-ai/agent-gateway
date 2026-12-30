@@ -847,6 +847,9 @@ gateway, which judges an avatar by its bytes and refuses anything else with `400
   reports `mcp_issuer: null`, or "Nothing can get a token yet" while no STS client and no
   workload issuer allows its resource (the variant's own in a variant view) or grants are off
   (`noTokenSource`). It says nothing about a list the user may not view or that failed to load.
+  The stored `mcp_http.authorization` is the element's only config (`payloadOwnsConfig`): one
+  removed outside the dashboard is not restored from the canvas data, and only an element saved
+  without a resource stays as a placeholder.
   Neither blocks Save: the gateway saves the surface, and answers its callers `503` until
   `sts.mcp_issuer` is set. `SurfaceFormShell` reads the sources with `useTokenSources` only while a
   Gateway Tokens element is on the canvas and passes them in `SurfaceMetaContext.tokenSources` to

@@ -101,4 +101,7 @@ export const gatewayTokensDefinition: NodeDefinition = {
     return [{ path: 'mcp_http.authorization', value: { resource, scopes } }];
   },
   configFromPayload: slice => readGatewayTokens(slice),
+  // A requirement removed outside the dashboard must not come back from the canvas data.
+  payloadOwnsConfig: true,
+  isBlobPlaceholder: c => !readGatewayTokens(c).resource,
 };

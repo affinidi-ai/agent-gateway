@@ -3,6 +3,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import '@testing-library/jest-dom';
 import { MemoryRouter } from 'react-router-dom';
 import { registry } from '../../index';
+import { buildCanvasBlob } from '../../registry';
 import { deriveEdges } from '../../edges/deriveEdges';
 import { tryDrop } from '../../edges/archetypes';
 import { nodesFromSurface } from '../../../nodesFromSurface';
@@ -218,6 +219,49 @@ const known = (sts: unknown[], wag: { state: 'off' } | ReturnType<typeof ready>)
   mcpIssuer: 'https://gateway.example/api/oauth2/mcp',
   stsClients: ready(sts),
   workloadIssuers: wag,
+});
+
+describe('a saved canvas', () => {
+  const surface = (authorization?: { resource: string; scopes: string[] }) => ({
+    name: 'news',
+    status: 'active',
+    tags: [],
+    access_point: {
+      listen_address: 'https://gateway.example',
+      route: '/mcp/news',
+      protocol: 'mcp',
+    },
+    target: { endpoint: 'https://tools.example/mcp' },
+    ...(authorization ? { mcp_http: { authorization } } : {}),
+  });
+  const gatewayTokens = (payload: unknown) =>
+    registry.nodesFromPayload(payload).find(node => node.type === 'gateway-tokens');
+  const canvasOf = (payload: unknown) => buildCanvasBlob(registry.nodesFromPayload(payload));
+
+  it('does not restore a requirement removed outside the dashboard', () => {
+    const canvas = canvasOf(surface({ resource: RESOURCE, scopes: ['tools'] }));
+
+    expect(gatewayTokens({ ...surface(), canvas })).toBeUndefined();
+  });
+
+  it('keeps an element saved without a resource', () => {
+    const nodes = registry.nodesFromPayload(surface({ resource: RESOURCE, scopes: [] }));
+    const canvas = buildCanvasBlob(
+      nodes.map(node =>
+        node.type === 'gateway-tokens' ? { ...node, config: { resource: '', scopes: [] } } : node
+      )
+    );
+
+    expect(gatewayTokens({ ...surface(), canvas })).toBeDefined();
+  });
+
+  it('takes the stored requirement over the canvas one', () => {
+    const canvas = canvasOf(surface({ resource: RESOURCE, scopes: ['tools'] }));
+
+    const node = gatewayTokens({ ...surface({ resource: RESOURCE, scopes: ['read'] }), canvas });
+
+    expect(node?.config).toEqual({ resource: RESOURCE, scopes: ['read'] });
+  });
 });
 
 describe('the canvas', () => {

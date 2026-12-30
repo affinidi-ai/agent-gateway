@@ -373,16 +373,11 @@ pub fn bound_subject(
     Ok(format!("urn:affinidi:mcp:workload:{}", hex::encode(Sha256::digest(identity))))
 }
 
-/// The `jti` a redemption is recorded under. Platforms sharing an issuer pick
-/// their own, so the claim that tells them apart is part of it.
-fn redemption_id(
-    registration: &WorkloadIssuer,
-    jti: &str,
-) -> String {
-    match &registration.required_claim {
-        None => jti.to_string(),
-        Some(required) => json!([required.name, required.value, jti]).to_string(),
-    }
+/// The `jti` a redemption is recorded under, beside the grant's `iss`. It is
+/// built from the grant alone, so a grant is spent whichever registration
+/// matched it, and agents sharing an issuer don't share `jti` values.
+fn redemption_id(agent: &GrantedAgent) -> String {
+    json!([agent.subject, agent.jti]).to_string()
 }
 
 /// The scopes an issued token carries: those requested, which must all be in
@@ -591,7 +586,7 @@ async fn redeem(
     // only once its token is: one whose token could not be signed is still
     // redeemable. The record stays the authoritative check, so of two
     // redemptions at once only one returns its token.
-    let redemption = redemption_id(registration, &agent.jti);
+    let redemption = redemption_id(&agent);
     if replay
         .workload_grant_redeemed(&profile.issuer, &agent.issuer, &redemption, now)
         .await?
@@ -906,6 +901,7 @@ mod tests {
             let mut grant = live_grant();
             grant["iss"] = json!("https://identity.anthropic.com/agents");
             grant["tenant"] = json!(org);
+            grant["sub"] = json!(format!("{org}/agent_1"));
             grant["jti"] = json!("same-jti");
             let form = form(&signed(&grant), Some(RESOURCE), None);
             exchange(&state, &HeaderMap::new(), &form)
@@ -1194,6 +1190,43 @@ mod tests {
             .await
             .expect("first redemption");
         assert!(matches!(exchange(&state, &HeaderMap::new(), &request).await, Err(StsError::InvalidGrant(_))));
+    }
+
+    #[tokio::test]
+    async fn a_grant_is_redeemed_once_whichever_registration_matches_it() {
+        const OTHER: &str = "https://gateway.example/other";
+        let open = workload_issuer();
+        let claimed = WorkloadIssuer {
+            id: "wi-2".into(),
+            allowed_resources: vec![OTHER.into()],
+            required_claim: Some(RequiredClaim {
+                name: "tenant".into(),
+                value: "iss_abc".into(),
+            }),
+            ..workload_issuer()
+        };
+        let (state, _dir) = state_with(vec![open, claimed], Arc::new(Recording(Default::default()))).await;
+
+        for (first, second) in [(RESOURCE, OTHER), (OTHER, RESOURCE)] {
+            let grant = signed(&live_grant());
+            exchange(&state, &HeaderMap::new(), &form(&grant, Some(first), None))
+                .await
+                .unwrap_or_else(|e| panic!("{first}: {e:?}"));
+            let replayed = exchange(&state, &HeaderMap::new(), &form(&grant, Some(second), None)).await;
+            assert!(matches!(replayed, Err(StsError::InvalidGrant(_))), "{second}: {replayed:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn two_agents_of_one_platform_may_use_the_same_jti() {
+        let (state, _dir) = state_with(vec![workload_issuer()], Arc::new(Recording(Default::default()))).await;
+        let mut grant = live_grant();
+        for agent in ["agent_1", "agent_2"] {
+            grant["sub"] = json!(agent);
+            exchange(&state, &HeaderMap::new(), &form(&signed(&grant), Some(RESOURCE), None))
+                .await
+                .unwrap_or_else(|e| panic!("{agent}: {e:?}"));
+        }
     }
 
     /// Counts its signatures, and fails the first while `fails_first` is set.

@@ -89,6 +89,16 @@ Feature: Workload Authorization Grants at the MCP issuer
     Then the response status is 200
     And the issued token is scoped to the MCP Access Point
 
+  Scenario: A grant redeemed for one registration of a platform cannot be redeemed for another
+    Given the operator registers workload issuer "platform" for the MCP Access Point with scope "read"
+    And the operator also registers workload issuer "platform" for resource "https://gateway.bdd.example/other"
+    And agent "triage" of workload issuer "platform" holds a workload authorization grant
+    And agent "triage" has presented its workload authorization grant for the MCP Access Point
+    When agent "triage" presents its workload authorization grant for resource "https://gateway.bdd.example/other"
+    Then the response status is 400
+    And the response is an "invalid_grant" error
+    And no token is issued
+
   Scenario: A grant presented with a secret is refused
     Given the operator registers workload issuer "platform" for the MCP Access Point with scope "read"
     And agent "triage" of workload issuer "platform" holds a workload authorization grant

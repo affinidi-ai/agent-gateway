@@ -104,6 +104,12 @@ changes:
   fixed: []
   removed: []
   security:
+    - timestamp: '2026-12-29T18:00:00Z'
+      title: Redeem a workload grant once across every registration that accepts it
+      description: >-
+        A redemption is now recorded under the grant's iss, sub and jti, not the
+        registration's required claim, so one grant cannot get a token from each
+        of two registrations of a platform that serve different resources.
     - timestamp: '2026-12-29T16:00:00Z'
       title: Bound the lifetime of untyped workload grants and refuse odd typ headers
       description: >-
