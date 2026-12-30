@@ -448,17 +448,16 @@ fn proofs_of(
     Ok(proofs)
 }
 
-/// The DID that controls a proof, taken from its `verificationMethod`.
+/// The DID that controls a proof, taken from its `verificationMethod`. One with a query is refused:
+/// `ssi` reads the query as options for resolving the DID, which are not the sender's to choose.
 fn proof_controller(proof: &Value) -> Result<String> {
     let vm = proof
         .get("verificationMethod")
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("proof has no verificationMethod"))?;
-    let did = DIDURL::new(vm.as_bytes())
-        .map_err(|_| anyhow::anyhow!("invalid proof verificationMethod {}", vm))?
-        .did()
-        .to_string();
-    Ok(did)
+    let url = DIDURL::new(vm.as_bytes()).map_err(|_| anyhow::anyhow!("invalid proof verificationMethod {}", vm))?;
+    anyhow::ensure!(url.query().is_none(), "proof names its key with a query");
+    Ok(url.did().to_string())
 }
 
 /// `document` with its `proof` member removed.
@@ -4142,6 +4141,44 @@ mod tests {
                 .contains("cannot be signed with these credentials"),
             "{refusal}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_proof_key_named_with_a_query_is_refused() {
+        let f = fixture().await;
+        for query in ["versionId=1", "service=a&service=b"] {
+            for of_presentation in [true, false] {
+                let (mut vp, _) = mint_vp().await;
+                let proof = if of_presentation {
+                    first_proof_mut(&mut vp)
+                } else {
+                    first_proof_mut(first_vc_mut(&mut vp))
+                };
+                let key = proof["verificationMethod"]
+                    .as_str()
+                    .unwrap()
+                    .replacen('#', &format!("?{query}#"), 1);
+                proof["verificationMethod"] = json!(key);
+                let document = if of_presentation {
+                    vp.clone()
+                } else {
+                    first_vc_mut(&mut vp).clone()
+                };
+
+                let refusal = check_bindings_and_jcs_proofs(
+                    &document,
+                    key.split('?').next().unwrap(),
+                    "signer",
+                    VC_PROOF_PURPOSES,
+                    "document",
+                    &f.verifier.did_cache,
+                )
+                .await
+                .expect_err("a query is refused");
+
+                assert!(format!("{refusal:#}").contains("names its key with a query"), "{refusal:#}");
+            }
+        }
     }
 
     /// `credential` with an `eddsa-rdfc-2022` proof of its own that is never checked.

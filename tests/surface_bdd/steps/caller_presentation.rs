@@ -842,6 +842,25 @@ async fn caller_sends_presentation_with_a_number(
     send_presentation(world, presentation, vec![]).await;
 }
 
+#[when(
+    expr = "the caller sends a request with a presentation whose proof names its key with the query {string}, of a credential it issued itself"
+)]
+async fn caller_sends_presentation_naming_its_key_with_a_query(
+    world: &mut SurfaceWorld,
+    query: String,
+) {
+    let receiver = access_point_origin(world).await;
+    let mut presentation = presentation_signer(world)
+        .present_own_credential_addressed_to(&receiver)
+        .await;
+    let key = presentation["proof"]["verificationMethod"]
+        .as_str()
+        .expect("the proof names its key")
+        .replacen('#', &format!("?{query}#"), 1);
+    presentation["proof"]["verificationMethod"] = json!(key);
+    send_presentation(world, presentation, vec![]).await;
+}
+
 async fn send_timed_presentation(
     world: &mut SurfaceWorld,
     presentation: Value,

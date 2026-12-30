@@ -14,6 +14,14 @@ changes:
   fixed: []
   removed: []
   security:
+    - timestamp: '2026-12-30T11:00:00Z'
+      title: Refuse a proof that names its key with a query
+      description: >-
+        The query of a proof's verificationMethod was read as options for
+        resolving the DID that names the key, before the signature was checked.
+        The gateway now refuses a presentation, or a credential in one, whose
+        proof names its key with a query, before resolving the DID. No such
+        proof has a use here: a key's DID URL needs only a fragment.
     - timestamp: '2026-12-30T10:00:00Z'
       title: Refuse a presentation the gateway's libraries fail on
       description: >-
