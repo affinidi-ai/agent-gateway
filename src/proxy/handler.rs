@@ -14268,7 +14268,6 @@ async fn handle_fabric_request_inner(
                 .as_ref()
                 .map(|b| b.inbound_credentials.clone())
                 .unwrap_or_default();
-            let chain_len = chained_credentials.len();
             let fabric_vp = match crate::identity::VpDomain::did(&remote_gateway_did) {
                 Some(peer) => {
                     vc_issuer
@@ -14287,12 +14286,7 @@ async fn handle_fabric_request_inner(
             };
             match fabric_vp {
                 Ok(vp_jwt) => {
-                    channel_info!(
-                        config_id,
-                        "Created identity binding VP for fabric forwarding did={} chained_vcs={}",
-                        result.did,
-                        chain_len
-                    );
+                    channel_info!(config_id, "Created identity binding VP for fabric forwarding did={}", result.did);
                     Some(vp_jwt)
                 }
                 Err(e) if names_no_holder_key(&e) => {
