@@ -1830,6 +1830,11 @@ presentation is in one of the two, and decoding base58 takes time in proportion 
 length. A presentation with a longer one is refused before anything in it is decoded. An ML-DSA-87
 signature takes about 6,320 characters and its public key about 3,550.
 
+A presentation that a library verifying it fails on is refused like a bad
+signature. One such value is a number written with an exponent and no decimal point (`1e3`) in a
+document signed in an RDF-canonicalised format; a credential in a JCS format may hold one, but an
+identity binding with such a credential gives no binding, since the gateway could not sign it.
+
 Before it canonicalises a presentation or credential signed in an RDF-canonicalised format
 (`eddsa-rdfc-2022` and the other `ssi` formats; not the JCS ones), the gateway runs the same
 canonicalisation on each graph `ssi` builds for it, counting its steps: the document without its

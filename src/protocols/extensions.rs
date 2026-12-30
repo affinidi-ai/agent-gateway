@@ -2781,6 +2781,8 @@ mod tests {
                     json!({
                         "@context": ["https://www.w3.org/ns/credentials/v2"],
                         "type": ["VerifiableCredential"],
+                        "issuer": "did:example:issuer",
+                        "credentialSubject": { "id": "did:example:alpha" },
                         "proof": {
                             "type": "DataIntegrityProof",
                             "cryptosuite": "eddsa-jcs-2022",

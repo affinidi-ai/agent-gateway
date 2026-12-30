@@ -827,6 +827,21 @@ async fn caller_sends_presentation_with_empty_nodes(
     send_presentation(world, presentation, vec![]).await;
 }
 
+#[when(
+    expr = "the caller sends a request with a presentation carrying the unsigned number {word}, of a credential it issued itself"
+)]
+async fn caller_sends_presentation_with_a_number(
+    world: &mut SurfaceWorld,
+    number: String,
+) {
+    let receiver = access_point_origin(world).await;
+    let mut presentation = presentation_signer(world)
+        .present_own_credential_addressed_to(&receiver)
+        .await;
+    presentation["https://vocab.example/number"] = serde_json::from_str(&number).expect("a JSON number");
+    send_presentation(world, presentation, vec![]).await;
+}
+
 async fn send_timed_presentation(
     world: &mut SurfaceWorld,
     presentation: Value,

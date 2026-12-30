@@ -6,6 +6,7 @@ use anyhow::{Context as AnyhowContext, Result};
 use async_trait::async_trait;
 use chrono::{DateTime, Duration, Utc};
 use did_peer::resolve_did_peer;
+use futures::FutureExt;
 use serde_json::Value;
 use ssi::claims::data_integrity::{AnyDataIntegrity, AnySuite, Proof, Proofs};
 use ssi::claims::vc::v2::syntax::{JsonCredential, JsonPresentation};
@@ -1018,6 +1019,16 @@ fn written_within(
     serde_json::to_writer(Counter { written: 0, limit }, value).is_ok()
 }
 
+/// Runs `work` on a presentation, refusing it when `work` panics. `ssi` and the DID method libraries
+/// panic on some values rather than refuse them, such as a number written with an exponent, before
+/// any signature is checked.
+async fn refusing_panics<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
+    std::panic::AssertUnwindSafe(work)
+        .catch_unwind()
+        .await
+        .unwrap_or_else(|_| anyhow::bail!("the presentation cannot be read by the libraries that verify it"))
+}
+
 /// The room an identity binding's credentials leave in a presentation for the credential and the
 /// proofs the gateway adds when it passes them on. The gateway's own presentations take 1 to 13 KB.
 const PASSED_ON_HEADROOM_BYTES: usize = 32 * 1024;
@@ -1066,7 +1077,11 @@ pub(crate) async fn check_credentials_to_pass_on_are_bounded(credentials: &[Valu
     let refs: Vec<&Value> = credentials.iter().collect();
     let presentation = presentation_passing_on(credentials);
     ensure_expandable_within(&presentation, "VP", PASSED_ON_EXPANSION_ALLOWANCE)?;
-    documents_for_ssi(&presentation, &refs, &expansion_environment().await?, &mut budget).await?;
+    // Read as the gateway reads it to sign it, which panics on a credential that cannot be written back.
+    let signed: JsonPresentation = serde_json::from_value(presentation.clone())?;
+    serde_json::to_value(&signed).context("a presentation cannot be signed with these credentials")?;
+    let environment = expansion_environment().await?;
+    refusing_panics(documents_for_ssi(&presentation, &refs, &environment, &mut budget)).await?;
     Ok(())
 }
 
@@ -1371,9 +1386,7 @@ impl Verifier for LocalVerifier {
     ) -> Result<VpVerificationResult> {
         let mut refreshed = HashSet::new();
         loop {
-            let result = self
-                .verify_vp_with(presentation, &refreshed)
-                .await;
+            let result = refusing_panics(self.verify_vp_with(presentation, &refreshed)).await;
             match result
                 .as_ref()
                 .err()
@@ -4071,6 +4084,62 @@ mod tests {
             refusal
                 .to_string()
                 .contains("defines a JSON-LD context of its own"),
+            "{refusal}"
+        );
+    }
+
+    fn number_with_an_exponent() -> Value {
+        serde_json::from_str("1e3").unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_presentation_a_library_panics_on_is_refused() {
+        type Change = fn(&mut Value);
+        let changes: [(&str, Change); 5] = [
+            ("a number with an exponent in the credential", |vp| {
+                first_vc_mut(vp)["credentialSubject"]["identityFields"] = json!({ "n": number_with_an_exponent() });
+            }),
+            ("one in the presentation", |vp| vp["https://vocab.example/n"] = number_with_an_exponent()),
+            ("one in the proof", |vp| first_proof_mut(vp)["https://vocab.example/n"] = number_with_an_exponent()),
+            ("a did:peer without a key", |vp| {
+                vp["holder"] = json!("did:peer:2");
+                first_proof_mut(vp)["verificationMethod"] = json!("did:peer:2#key-1");
+            }),
+            ("a did:tz that is not UTF-8", |vp| {
+                let did = "did:tz:%ff:tz1VSUr8wwNhLAzempoch5d6hLRiTh8Cjcjb";
+                vp["holder"] = json!(did);
+                first_proof_mut(vp)["verificationMethod"] = json!(format!("{did}#blockchainAccountId"));
+            }),
+        ];
+        let f = fixture().await;
+        for (what, change) in changes {
+            let (mut vp, _) = mint_vp().await;
+            change(&mut vp);
+
+            let Err(refusal) = verify(&f, &vp).await else {
+                panic!("{what} is refused");
+            };
+
+            assert!(refusal.contains("cannot be read by the libraries that verify it"), "{what}: {refusal}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_jcs_credential_whose_signing_would_panic_is_not_passed_on() {
+        let f = fixture().await;
+        let vp = jcs_binding_over_subject_value("https://vocab.example/n", number_with_an_exponent()).await;
+        let verified = verify(&f, &vp)
+            .await
+            .expect("a JCS presentation is verified without the library that panics");
+
+        let refusal = check_credentials_to_pass_on_are_bounded(&verified.raw_credentials)
+            .await
+            .expect_err("signing it would panic");
+
+        assert!(
+            refusal
+                .to_string()
+                .contains("cannot be signed with these credentials"),
             "{refusal}"
         );
     }

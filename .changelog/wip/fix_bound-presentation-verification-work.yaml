@@ -14,6 +14,15 @@ changes:
   fixed: []
   removed: []
   security:
+    - timestamp: '2026-12-30T10:00:00Z'
+      title: Refuse a presentation the gateway's libraries fail on
+      description: >-
+        Some values, such as a number written 1e3 or a malformed DID, made a
+        library verifying a presentation panic before the signature was checked,
+        so the request ended without an answer. The gateway now refuses such a
+        presentation like a bad signature. An identity binding whose
+        JCS-signed credential holds such a number gives no binding, since
+        signing the presentation that passes it on failed the same way.
     - timestamp: '2026-12-30T09:00:00Z'
       title: ⭐ Verify a request's presentation once, however often it is listed
       description: >-

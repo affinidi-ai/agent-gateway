@@ -76,6 +76,11 @@ Feature: Caller presentation canonicalisation
     Then the response status is 403
     And managed agent "bravo" was not called
 
+  Scenario: A presentation with a number the gateway's libraries fail on gives no caller identity
+    When the caller sends a request with a presentation carrying the unsigned number 1e3, of a credential it issued itself
+    Then the response status is 403
+    And managed agent "bravo" was not called
+
   Scenario: A presentation of a credential with a StatusList2021 entry gives a verified caller identity
     When the caller sends a request with a presentation of a credential it issued itself with a StatusList2021 entry
     Then the response status is 200
