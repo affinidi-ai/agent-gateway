@@ -1834,7 +1834,10 @@ in the last 7 minutes before it expires. The gateway mints its own presentations
 and a 5 minute lifetime.
 
 A proof names its key by the signer's DID and the key's fragment. One whose `verificationMethod` has
-a query, such as `did:web:agent.example?versionId=1#key-1`, is refused like a bad signature.
+a query, such as `did:web:agent.example?versionId=1#key-1`, is refused like a bad signature. So is a
+presentation, or a credential in one, whose signer is a `did:peer` with more than 12 parts, the
+limit of the gateway's DID cache: the leading `2` is one part, and each key and service is another,
+so it may list 11 of them. The limit does not count characters, so a long service entry is fine.
 
 The receiver check has no exception for an issuer. A presentation from the peer's own issuer and
 one from an issuer the operator trusts for the connection (`trusted_issuer_dids`, see

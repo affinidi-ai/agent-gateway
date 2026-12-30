@@ -11,3 +11,11 @@ changes:
         A proof's verificationMethod names a key by its signer's DID and a
         fragment. The gateway now refuses a presentation, or a credential in
         one, whose proof adds a query to that name, which no key needs.
+    - timestamp: '2026-12-30T14:05:00Z'
+      title: Hold did:peer signers to the DID cache's limit on parts
+      description: >-
+        The gateway's DID cache resolves a did:peer of at most 12 parts, which
+        is 11 keys and services, but the signer of a presentation or a
+        credential was not always held to that limit. It now is, whatever
+        format the proof is in. The length of a did:peer is not limited here,
+        so long service entries are still accepted.

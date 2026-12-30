@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use crate::bdd_support::actors::TargetActorKind;
 use crate::bdd_support::json_rpc::build_mcp_tool_call_with_meta;
 use crate::bdd_support::mock_server::MockResponse;
-use crate::bdd_support::presentation_signer::{PresentationSigner, ProofTimes};
+use crate::bdd_support::presentation_signer::{PresentationSigner, ProofTimes, present_own_credential_of_peer_listing};
 use crate::steps::when::send_json_request_and_record;
 use crate::world::{RequestPolicyFixture, SurfaceWorld};
 
@@ -116,6 +116,18 @@ async fn send_presentation(
         .did()
         .to_string();
     send_json_request_and_record(world, message_with_presentation(&holder, &presentation), headers).await;
+}
+
+#[when(
+    expr = "a caller whose did:peer lists {int} keys sends a request with a presentation of a credential it issued itself"
+)]
+async fn caller_with_a_did_peer_sends_presentation(
+    world: &mut SurfaceWorld,
+    keys: usize,
+) {
+    let receiver = access_point_origin(world).await;
+    let (holder, presentation) = present_own_credential_of_peer_listing(keys, &receiver).await;
+    send_json_request_and_record(world, message_with_presentation(&holder, &presentation), vec![]).await;
 }
 
 #[given("the surface has a request policy that requires a verified caller identity")]

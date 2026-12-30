@@ -177,11 +177,11 @@ fn public_key_multibase(key: &JWK) -> String {
     format!("z{}", bs58::encode(multicodec.as_bytes()).into_string())
 }
 
-/// A `did:peer` whose key is listed under every verification relationship.
-fn peer_signer() -> SigningKey {
+/// A `did:peer` whose key is listed `keys` times, each under every verification relationship.
+fn peer_signer(keys: usize) -> SigningKey {
     let key = JWK::generate_ed25519().expect("generate an Ed25519 key");
     let public_key = public_key_multibase(&key);
-    let keys = (0..2)
+    let keys = (0..keys)
         .map(|_| did_peer::DIDPeerCreateKeys {
             purpose: did_peer::DIDPeerKeys::Verification,
             type_: None,
@@ -271,6 +271,22 @@ async fn serve_log(State(log): State<Arc<RwLock<Vec<String>>>>) -> String {
     log.read()
         .expect("the DID log lock")
         .join("\n")
+}
+
+/// The DID of a caller whose `did:peer` lists `keys` keys, and its presentation, addressed to
+/// `receiver`, of a credential it issued to itself.
+pub async fn present_own_credential_of_peer_listing(
+    keys: usize,
+    receiver: &str,
+) -> (String, Value) {
+    let signer = peer_signer(keys);
+    let credential = signer
+        .sign_credential(&signer.did)
+        .await;
+    let presentation = signer
+        .sign_presentation_for(vec![credential], ProofTimes::ExpiresIn(Duration::minutes(5)), Some(receiver))
+        .await;
+    (signer.did, presentation)
 }
 
 impl PresentationSigner {
@@ -428,7 +444,7 @@ impl PresentationSigner {
     /// A presentation signed by this caller for authentication, of a credential another issuer, whose
     /// key is listed for every purpose, issued to it.
     pub async fn present_credential_from_another_issuer(&self) -> Value {
-        let credential = peer_signer()
+        let credential = peer_signer(2)
             .sign_credential(&self.signer.did)
             .await;
         self.signer
@@ -441,7 +457,7 @@ impl PresentationSigner {
         &self,
         receiver: &str,
     ) -> Value {
-        let credential = peer_signer()
+        let credential = peer_signer(2)
             .sign_credential(&self.signer.did)
             .await;
         self.signer
