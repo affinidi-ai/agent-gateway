@@ -1,0 +1,21 @@
+branch: fix/sts-token-tenant-check
+changes:
+  added:
+    - timestamp: '2026-12-30T00:00:00Z'
+      title: Name the issuing gateway in STS tokens a trust agent signs
+      description: >-
+        An access token or ID-JAG the Security Token Service issues under the DID of a trust
+        agent's key carries the gateway DID in `gateway_did`, so a verifier can tell which gateway
+        issued it. Tokens issued under the gateway DID or the MCP issuer are unchanged.
+  changed:
+    - timestamp: '2026-12-30T00:00:00Z'
+      title: Check the tenant of STS tokens at JWT Bearer surfaces
+      description: >-
+        A JWT Bearer surface or Transit Point accepts a token of this gateway's Security Token
+        Service, signed by the gateway or by a trust agent, when the managed connection it was
+        issued to belongs to the surface's tenant or to no tenant. To use one token at surfaces of
+        several tenants, issue it to an appliance-wide managed connection.
+  fixed: []
+  removed: []
+  security: []
+  breaking: []

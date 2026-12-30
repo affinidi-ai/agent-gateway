@@ -302,6 +302,16 @@ pub trait StorageBackend<T: StorableEntity>: Send + Sync {
         self.get(id).await
     }
 
+    /// Get an entity by ID, as [`Self::get_checked`], for an id that may never
+    /// have been stored here: a cached backend looks for the record's own file
+    /// on a miss, and reads the directory only when there is one.
+    async fn get_if_stored(
+        &self,
+        id: &str,
+    ) -> Result<Option<T>> {
+        self.get_checked(id).await
+    }
+
     /// List all entities
     async fn list_all(&self) -> Result<Vec<T>>;
 
@@ -2047,15 +2057,40 @@ impl<T: StorableEntity> CachedFilesystemStorage<T> {
         if let Some(entity) = self.get(id).await? {
             return Ok(Some(entity));
         }
-        if crate::storage::validate_storage_id(id).is_err() {
-            return Ok(None);
-        }
-        if tokio::fs::try_exists(get_raw_path(&self.storage_dir, id)).await?
-            || tokio::fs::try_exists(get_encrypted_path(&self.storage_dir, id)).await?
-        {
+        if self.has_file(id).await? {
             anyhow::bail!("{} {} is stored but could not be read", self.entity_name, loggable_id::<T>(id));
         }
         Ok(None)
+    }
+
+    /// The entity `id`, as [`Self::get_checked`], without reading the storage
+    /// directory when no file of it is stored. A storage directory that is
+    /// missing or cannot be searched is an error.
+    pub async fn get_if_stored(
+        &self,
+        id: &str,
+    ) -> Result<Option<T>> {
+        if let Some(entity) = self.cached_entity(id) {
+            return Ok(Some(entity));
+        }
+        if self.has_file(id).await? {
+            return self.get_checked(id).await;
+        }
+        tokio::fs::metadata(&self.storage_dir)
+            .await
+            .context("Failed to read storage directory")?;
+        Ok(None)
+    }
+
+    async fn has_file(
+        &self,
+        id: &str,
+    ) -> Result<bool> {
+        if crate::storage::validate_storage_id(id).is_err() {
+            return Ok(false);
+        }
+        Ok(tokio::fs::try_exists(get_raw_path(&self.storage_dir, id)).await?
+            || tokio::fs::try_exists(get_encrypted_path(&self.storage_dir, id)).await?)
     }
 
     /// List all entities
@@ -2177,6 +2212,13 @@ impl<T: StorableEntity> StorageBackend<T> for CachedFilesystemStorage<T> {
         id: &str,
     ) -> Result<Option<T>> {
         CachedFilesystemStorage::get_checked(self, id).await
+    }
+
+    async fn get_if_stored(
+        &self,
+        id: &str,
+    ) -> Result<Option<T>> {
+        CachedFilesystemStorage::get_if_stored(self, id).await
     }
     async fn list_all(&self) -> Result<Vec<T>> {
         CachedFilesystemStorage::list_all(self).await

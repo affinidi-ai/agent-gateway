@@ -112,6 +112,13 @@ pub trait StsClientStorage: Send + Sync {
         &self,
         id: &str,
     ) -> Result<Option<StsClient>>;
+    /// The connection `id`, which may be another gateway's: finding that none is
+    /// stored here does not read the whole store. A store or a record that
+    /// cannot be read is an error.
+    async fn get_if_stored(
+        &self,
+        id: &str,
+    ) -> Result<Option<StsClient>>;
     async fn get_by_client_id(
         &self,
         client_id: &str,
@@ -211,6 +218,15 @@ impl StsClientStorage for FileSystemStsClientStore {
         id: &str,
     ) -> Result<Option<StsClient>> {
         self.storage.get(id).await
+    }
+
+    async fn get_if_stored(
+        &self,
+        id: &str,
+    ) -> Result<Option<StsClient>> {
+        self.storage
+            .get_if_stored(id)
+            .await
     }
 
     async fn get_by_client_id(

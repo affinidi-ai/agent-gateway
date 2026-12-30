@@ -134,7 +134,9 @@ Every access token and ID-JAG also carries `connection_id`, the record id of the
 managed connection it was minted for. Unlike `client_id`, which an administrator can
 rename and which can be reused once its connection is deleted, the record id never
 changes, so surfaces resolve a token's connection by it (see
-[Tenant check of STS tokens](SOURCE_AUTH.md#tenant-check-of-sts-tokens)).
+[Tenant check of STS tokens](SOURCE_AUTH.md#tenant-check-of-sts-tokens)). A token issued under the
+DID of a trust agent's key also carries `gateway_did`, the DID of the gateway that issued it; one
+issued under the gateway DID or the MCP issuer does not, since its issuer already says so.
 
 ## Token-exchange order
 
