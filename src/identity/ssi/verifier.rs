@@ -1064,11 +1064,13 @@ fn presentation_to_sign(
     credentials: &[Value],
 ) -> Value {
     let mut presentation = super::vp_issuer::build_unsigned_presentation(holder, credentials);
+    let now = Utc::now().to_rfc3339();
     presentation["proof"] = serde_json::json!({
         "@context": presentation["@context"],
         "type": "DataIntegrityProof",
         "cryptosuite": "eddsa-rdfc-2022",
-        "created": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "created": now,
+        "expires": now,
         "verificationMethod": format!("{holder}#key-1"),
         "proofPurpose": "authentication",
         "proofValue": format!("z{}", "1".repeat(7 * 1024)),
@@ -4419,6 +4421,60 @@ mod tests {
         let credentials = credentials_with_contexts_in_their_proofs(MAX_PRESENTATION_CREDENTIALS).await;
 
         assert_eq!(verifier_refusal(&credentials).await, None);
+    }
+
+    /// What reading `presentation` and its credentials leaves of the verifier's limits.
+    async fn left_of_the_limits(presentation: &Value) -> (usize, usize, CanonicalisationBudget) {
+        let mut left = EXPANSION_ALLOWANCE;
+        ensure_expandable(presentation, "VP", EXPANSION_ALLOWANCE, &mut left).expect("within the limits");
+        let mut budget = CANONICALISATION_BUDGET;
+        let credentials = presentation["verifiableCredential"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .collect::<Vec<_>>();
+        documents_for_ssi(
+            presentation,
+            &credentials,
+            &expansion_environment()
+                .await
+                .unwrap(),
+            &mut budget,
+        )
+        .await
+        .expect("within the limits");
+        (left.values, left.contexts, budget)
+    }
+
+    #[tokio::test]
+    async fn the_presentation_checked_before_signing_takes_no_less_than_the_one_signed() {
+        const DOMAIN: &str = "did:web:receiver.example";
+        let f = fixture().await;
+        let credentials = vec![issue_vc(&f, &f.holder_did).await, issue_vc(&f, &f.holder_did).await];
+        let signed = LocalVpIssuer::new(Arc::new(LocalVpSigner::new()))
+            .issue(VpIssuerPayload::Credentials(Credentials {
+                holder_key: Some(Cow::Borrowed(&f.holder_key)),
+                holder_did: Cow::Borrowed(&f.holder_did),
+                verifiable_credentials: Cow::Borrowed(&credentials),
+                challenge: None,
+                domain: Some(Cow::Borrowed(DOMAIN)),
+                proof_purpose: ssi::verification_methods::ProofPurpose::Authentication,
+            }))
+            .await
+            .unwrap();
+        let checked = presentation_to_sign(&f.holder_did, Some(DOMAIN), &credentials);
+
+        let (values, contexts, budget) = left_of_the_limits(&checked).await;
+        let (signed_values, signed_contexts, signed_budget) = left_of_the_limits(&signed).await;
+
+        assert!(checked.to_string().len() >= signed.to_string().len());
+        assert!(values <= signed_values, "{values} values left, {signed_values} once signed");
+        assert!(contexts <= signed_contexts, "{contexts} contexts left, {signed_contexts} once signed");
+        assert!(budget.steps <= signed_budget.steps, "{budget:?} left, {signed_budget:?} once signed");
+        assert!(
+            budget.statement_bytes <= signed_budget.statement_bytes,
+            "{budget:?} left, {signed_budget:?} once signed"
+        );
     }
 
     /// A JCS presentation is what an agent whose key lives in a VTA makes — the holder proof moves to the
