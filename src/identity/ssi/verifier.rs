@@ -24,8 +24,9 @@ use super::vp_issuer::VP_LIFETIME_MINUTES;
 const JCS_CRYPTOSUITES: &str = "eddsa-jcs-2022 or mldsa87-jcs-2024";
 
 /// The most `.`-separated parts of a `did:peer` signer the gateway resolves: the leading `2`, its
-/// keys and its services. The DID cache, which resolves the signers of JCS proofs, has this limit.
-const MAX_DID_PEER_PARTS: usize = 12;
+/// keys and its services. Some SDKs list a key once for each of its five purposes, so six such keys fit.
+/// The DID cache, which resolves the signers of JCS proofs, has lower limits.
+const MAX_DID_PEER_PARTS: usize = 32;
 
 #[allow(dead_code)]
 pub struct VcVerificationResult {
@@ -1752,7 +1753,7 @@ mod tests {
     async fn a_did_peer_signer_within_the_part_limit_is_accepted_whatever_its_length() {
         let f = fixture().await;
         let key = JWK::generate_ed25519().unwrap();
-        for (keys, services) in [(2, 0), (2, 1), (2, 3), (11, 0), (8, 3)] {
+        for (keys, services) in [(2, 0), (2, 1), (2, 3), (15, 2), (31, 0), (28, 3)] {
             let did = peer_did_listing(&key, keys, services);
             assert!(services == 0 || did.len() > 1_000, "the services make the DID long: {}", did.len());
 
@@ -1768,7 +1769,7 @@ mod tests {
     async fn a_did_peer_signer_over_the_part_limit_is_refused() {
         let f = fixture().await;
         let key = JWK::generate_ed25519().unwrap();
-        for (keys, services) in [(12, 0), (9, 3), (40, 0)] {
+        for (keys, services) in [(32, 0), (29, 3), (60, 0)] {
             let did = peer_did_listing(&key, keys, services);
 
             let refused = verify(&f, &present_own_credential_of(&key, &did).await).await;
@@ -1781,7 +1782,7 @@ mod tests {
     async fn a_credential_whose_did_peer_issuer_is_over_the_part_limit_is_refused() {
         let f = fixture().await;
         let key = JWK::generate_ed25519().unwrap();
-        for (keys, accepted) in [(11, true), (12, false)] {
+        for (keys, accepted) in [(31, true), (32, false)] {
             let config = signer_config(&peer_did_listing(&key, keys, 0), &key);
             let vc = LocalVcIssuer::new(config.clone(), Arc::new(LocalVcSigner::new(config)))
                 .issue(IssueVcPayload::AgentIdentity(AgentIdentity {
@@ -1800,32 +1801,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_part_limit_is_the_did_caches() {
-        let f = fixture().await;
+    async fn the_did_cache_that_resolves_jcs_signers_has_a_lower_part_limit() {
+        let _fixture = fixture().await;
         let key = JWK::generate_ed25519().unwrap();
-        let cache = crate::gateways::did_cache::shared_resolver();
-        let resolver = CompositeResolver::new(cache.clone());
         for (keys, accepted) in [(11, true), (12, false)] {
-            let did = peer_did_listing(&key, keys, 0);
+            let resolved = crate::gateways::did_cache::shared_resolver()
+                .resolve(&peer_did_listing(&key, keys, 0))
+                .await;
 
-            assert_eq!(
-                cache
-                    .resolve(&did)
-                    .await
-                    .is_ok(),
-                accepted,
-                "the DID cache, {keys} keys"
-            );
-            assert_eq!(
-                resolver
-                    .resolve_representation(DID::new(&did).unwrap(), Options::default())
-                    .await
-                    .is_ok(),
-                accepted,
-                "the verifier, {keys} keys"
-            );
+            assert_eq!(resolved.is_ok(), accepted, "{keys} keys");
         }
-        drop(f);
     }
 
     #[tokio::test]
