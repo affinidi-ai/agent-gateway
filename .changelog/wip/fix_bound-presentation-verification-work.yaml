@@ -212,4 +212,10 @@ changes:
         the gateway does not carry. It goes on without a binding, as an A2A
         request does, and the audit log records why. A presentation that fails
         verification still refuses the request.
+    - timestamp: '2026-12-30T07:10:00Z'
+      title: Check a credential proof's expiry when it is named expiration
+      description: >-
+        An older security context calls the expiry of a proof expiration rather
+        than expires. The gateway now checks the date under either name before
+        accepting a credential.
   breaking: []

@@ -73,6 +73,33 @@ pub(crate) fn carries_context(url: &str) -> bool {
     carried_contexts().any(|(carried, _)| *carried == url)
 }
 
+/// Calls `read` with each term the carried contexts define, scoped contexts included, and its definition.
+#[cfg(test)]
+pub(crate) fn for_each_carried_definition(read: &mut impl FnMut(&str, &serde_json::Value)) {
+    fn walk(
+        value: &serde_json::Value,
+        read: &mut impl FnMut(&str, &serde_json::Value),
+    ) {
+        match value {
+            serde_json::Value::Array(items) => items
+                .iter()
+                .for_each(|item| walk(item, read)),
+            serde_json::Value::Object(members) => members
+                .iter()
+                .for_each(|(term, definition)| {
+                    if !term.starts_with('@') {
+                        read(term, definition);
+                    }
+                    walk(definition, read);
+                }),
+            _ => {}
+        }
+    }
+    for (url, document) in carried_contexts() {
+        walk(&serde_json::from_str(document).unwrap_or_else(|error| panic!("{url}: {error}")), read);
+    }
+}
+
 /// What a term does to the value under it, for finding the contexts JSON-LD processes: the value is
 /// a JSON literal, which JSON-LD keeps as data and does not expand, or it is read under the terms of
 /// the term's scoped context.

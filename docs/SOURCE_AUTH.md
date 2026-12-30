@@ -1804,7 +1804,8 @@ of clock skew between them. No proof may be created more than 2 minutes ahead of
 clock. A proof with `expires` but no `created` is bounded only by its `expires`, so it is accepted
 in the last 7 minutes before it expires. The gateway mints its own presentations with `created`
 and a 5 minute lifetime. A credential's proof may live as long as its issuer chose, but a
-presentation is refused when a credential proof's `expires` has passed or its `created` is more
+presentation is refused when a credential proof's `expires`, or `expiration`, the name an older
+security context gives it, has passed or its `created` is more
 than 2 minutes ahead of the gateway's clock, before any signature is checked. A `created` or
 `expires` on any proof that is not a date written as text is refused the same way.
 

@@ -324,18 +324,26 @@ fn check_same_receivers(
     Err(anyhow::Error::new(refusal).context("VP proofs name different receivers"))
 }
 
-/// Checks one credential proof's dates: its `expires`, when present, must not have passed, and
-/// its `created`, when present, must not be later than the gateway's clock plus clock skew.
+/// The members of a proof that give its expiry. The gateway's contexts define both as the one
+/// property `https://w3id.org/security#expiration`, so an `eddsa-rdfc-2022` signature does not tell
+/// them apart. A credential that names the property any other way is not in its issued shape
+/// ([`ensure_issued_shape`]).
+const PROOF_EXPIRY_MEMBERS: [&str; 2] = ["expires", "expiration"];
+
+/// Checks one credential proof's dates: its expiry ([`PROOF_EXPIRY_MEMBERS`]), when present, must
+/// not have passed, and its `created`, when present, must not be later than the gateway's clock plus clock skew.
 /// Unlike a presentation proof, a credential proof may live as long as its issuer chose.
 fn verify_vc_proof_dates(
     proof: &Value,
     what: &str,
 ) -> Result<()> {
     let now = Utc::now();
-    if let Some(expires) = proof_date(proof, "expires", what)?
-        && now > expires
-    {
-        anyhow::bail!("{what} proof has expired (expires: {expires})");
+    for member in PROOF_EXPIRY_MEMBERS {
+        if let Some(expires) = proof_date(proof, member, what)?
+            && now > expires
+        {
+            anyhow::bail!("{what} proof has expired ({member}: {expires})");
+        }
     }
     if let Some(created) = proof_date(proof, "created", what)?
         && created > now + Duration::seconds(VP_CLOCK_SKEW_SECONDS)
@@ -2849,6 +2857,145 @@ mod tests {
         let refusal = refusal_of(&vp).await;
 
         assert!(refusal.contains("VC[0] proof has expired"), "{refusal}");
+    }
+
+    /// A credential about `subject_did` from a `did:key` issuer, whose `eddsa-rdfc-2022` proof
+    /// expires at `expires`.
+    async fn vc_whose_proof_expires(
+        subject_did: &str,
+        expires: DateTime<Utc>,
+    ) -> Value {
+        use ssi::claims::data_integrity::CryptographicSuite as _;
+        let key = JWK::generate_ed25519().unwrap();
+        let issuer = ssi::dids::DIDKey::generate(&key).unwrap();
+        let method = format!("{issuer}#{}", issuer.method_specific_id());
+        let credential: ssi::claims::vc::v2::SpecializedJsonCredential = serde_json::from_value(json!({
+            "@context": ["https://www.w3.org/ns/credentials/v2"],
+            "id": "urn:uuid:22222222-2222-4222-8222-222222222222",
+            "type": ["VerifiableCredential"],
+            "issuer": issuer.as_str(),
+            "credentialSubject": { "id": subject_did },
+        }))
+        .unwrap();
+        let mut options = ssi::claims::data_integrity::ProofOptions::from_method(
+            ssi::verification_methods::ReferenceOrOwned::Reference(method.parse().unwrap()),
+        );
+        options.expires = Some(
+            expires
+                .to_rfc3339()
+                .parse()
+                .unwrap(),
+        );
+        let signed = ssi::claims::data_integrity::AnySuite::EdDsaRdfc2022
+            .sign_with(
+                create_signature_environment(None)
+                    .await
+                    .unwrap(),
+                credential,
+                AnyDidMethod::default().into_vm_resolver::<AnyMethod>(),
+                ssi::verification_methods::SingleSecretSigner::new(key).into_local(),
+                options,
+                Default::default(),
+            )
+            .await
+            .expect("sign the credential");
+        serde_json::to_value(&signed).unwrap()
+    }
+
+    /// Other members a credential's proof can give the signed value of its `expires` as, each with
+    /// the context the credential names for it.
+    fn expiry_in_other_members(expires: &Value) -> Vec<(&'static str, Value)> {
+        let typed = json!({ "@type": "http://www.w3.org/2001/XMLSchema#dateTime", "@value": expires });
+        vec![
+            ("https://w3id.org/security/v1", json!({ "expiration": expires })),
+            ("https://w3id.org/security/v2", json!({ "expiration": expires })),
+            ("https://w3id.org/security/v1", json!({ "sec:expiration": typed })),
+            ("https://w3id.org/security/v1", json!({ "https://w3id.org/security#expiration": typed })),
+            ("https://w3id.org/security/v1", json!({ "@nest": { "expires": expires } })),
+            ("https://w3id.org/security/v1", json!({ "@nest": [{ "@nest": { "expiration": expires } }] })),
+        ]
+    }
+
+    #[tokio::test]
+    async fn verify_vp_refuses_an_expired_credential_proof_whatever_member_gives_its_expiry() {
+        let f = fixture().await;
+        let vc = vc_whose_proof_expires(&f.holder_did, Utc::now() - Duration::hours(1)).await;
+        let mut accepted = Vec::new();
+
+        for (context, member) in expiry_in_other_members(&vc["proof"]["expires"]) {
+            let mut vc = vc.clone();
+            vc["@context"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(context));
+            let proof = vc["proof"]
+                .as_object_mut()
+                .unwrap();
+            proof.remove("expires");
+            proof.extend(
+                member
+                    .as_object()
+                    .unwrap()
+                    .clone(),
+            );
+            let vp = present(&f.holder_key, &f.holder_did, vec![vc]).await;
+
+            match verify(&f, &vp).await {
+                Ok(_) => accepted.push(member),
+                Err(refusal) => assert!(
+                    refusal.contains("VC[0] proof has expired")
+                        || refusal.contains("VC[0] is not in its issued shape: proof has the key"),
+                    "{member}: {refusal}"
+                ),
+            }
+        }
+
+        assert!(accepted.is_empty(), "accepted although its proof expired: {accepted:#?}");
+    }
+
+    #[test]
+    fn every_term_the_gateways_contexts_define_as_a_proofs_expiry_is_read() {
+        let mut terms = std::collections::BTreeSet::new();
+        super::super::context::for_each_carried_definition(&mut |term, definition| {
+            let iri = definition
+                .get("@id")
+                .unwrap_or(definition);
+            if iri == "sec:expiration" || iri == "https://w3id.org/security#expiration" {
+                terms.insert(term.to_string());
+            }
+        });
+
+        assert_eq!(
+            terms,
+            PROOF_EXPIRY_MEMBERS
+                .map(String::from)
+                .into()
+        );
+    }
+
+    #[tokio::test]
+    async fn verify_vp_accepts_a_credential_proof_that_has_not_expired_as_expires_or_expiration() {
+        let f = fixture().await;
+        let vc = vc_whose_proof_expires(&f.holder_did, Utc::now() + Duration::hours(1)).await;
+        let mut as_expiration = vc.clone();
+        as_expiration["@context"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("https://w3id.org/security/v1"));
+        let proof = as_expiration["proof"]
+            .as_object_mut()
+            .unwrap();
+        let expires = proof
+            .remove("expires")
+            .unwrap();
+        proof.insert("expiration".to_string(), expires);
+
+        for vc in [vc, as_expiration] {
+            let vp = present(&f.holder_key, &f.holder_did, vec![vc]).await;
+            verify(&f, &vp)
+                .await
+                .expect("the credential's proof has not expired");
+        }
     }
 
     #[tokio::test]
