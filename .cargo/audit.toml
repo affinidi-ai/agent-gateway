@@ -40,5 +40,14 @@ ignore = [
     # Revisit when the dalek 2.x dependents and ssi move to curve25519-dalek 5.
     # https://rustsec.org/advisories/RUSTSEC-2026-0620
     "RUSTSEC-2026-0620",
+
+    # eventsource-stream 0.2.3 — Panic when a stream starts with a UTF-8 byte order mark. No
+    # release has the fix (https://github.com/jpopesculian/eventsource-stream/pull/10).
+    # Direct dependency only. Outside tests, the gateway calls the parser only in `decode_events`
+    # (src/mcp/modern_sse.rs), which removes a leading mark itself and always passes a newline
+    # first, so the parser never sees a stream that starts with one.
+    # Revisit when a release after 0.2.3 has the fix, or before calling the parser elsewhere.
+    # https://rustsec.org/advisories/RUSTSEC-2026-0733
+    "RUSTSEC-2026-0733",
 ]
 informational_warnings = ["unmaintained", "unsound", "notice"]
