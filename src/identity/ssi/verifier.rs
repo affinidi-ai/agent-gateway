@@ -589,20 +589,21 @@ enum Unexpandable {
 /// anywhere rather than naming one by its URL or names one the gateway does not carry, so expanding
 /// it uses only the terms of the contexts the gateway knows, when a key it expands is longer than
 /// [`MAX_EXPANDED_KEY_BYTES`] or it nests deeper than [`MAX_EXPANDED_DEPTH`], or when it names more
-/// contexts or holds more values than are left of `allowance`, from which it takes its own.
+/// contexts or holds more values than are `left` of `allowance`, from which it takes its own.
 fn ensure_expandable(
     document: &Value,
     what: &str,
-    allowance: &mut ExpansionAllowance,
+    allowance: ExpansionAllowance,
+    left: &mut ExpansionAllowance,
 ) -> Result<()> {
-    match unexpandable(document, allowance) {
+    match unexpandable(document, left) {
         None => Ok(()),
         Some(Unexpandable::InlineContext) => anyhow::bail!("{what} defines a JSON-LD context of its own"),
         Some(Unexpandable::UnknownContext) => {
             anyhow::bail!("{what} names a JSON-LD context the gateway does not carry")
         }
         Some(Unexpandable::TooManyContexts) => {
-            anyhow::bail!("{what} takes the presentation over the {MAX_NAMED_CONTEXTS} JSON-LD contexts it may name")
+            anyhow::bail!("{what} takes the presentation over the {} JSON-LD contexts it may name", allowance.contexts)
         }
         Some(Unexpandable::LongKey) => {
             anyhow::bail!("{what} has a key longer than the {MAX_EXPANDED_KEY_BYTES} bytes the gateway expands")
@@ -611,7 +612,7 @@ fn ensure_expandable(
             anyhow::bail!("{what} nests deeper than the {MAX_EXPANDED_DEPTH} levels the gateway expands")
         }
         Some(Unexpandable::TooManyValues) => {
-            anyhow::bail!("{what} takes the presentation over the {MAX_EXPANDED_VALUES} values the gateway expands")
+            anyhow::bail!("{what} takes the presentation over the {} values the gateway expands", allowance.values)
         }
     }
 }
@@ -1075,7 +1076,7 @@ pub(crate) async fn check_credentials_to_pass_on_are_bounded(credentials: &[Valu
     let mut budget = CANONICALISATION_BUDGET - PASSED_ON_HEADROOM;
     let refs: Vec<&Value> = credentials.iter().collect();
     let presentation = presentation_passing_on(credentials);
-    ensure_expandable(&presentation, "VP", &mut { PASSED_ON_EXPANSION_ALLOWANCE })?;
+    ensure_expandable(&presentation, "VP", PASSED_ON_EXPANSION_ALLOWANCE, &mut { PASSED_ON_EXPANSION_ALLOWANCE })?;
     // Read as the gateway reads it to sign it, which panics on a credential that cannot be written back.
     let signed: JsonPresentation = serde_json::from_value(presentation.clone())?;
     serde_json::to_value(&signed).context("a presentation cannot be signed with these credentials")?;
@@ -1122,7 +1123,7 @@ async fn documents_for_ssi(
         None
     } else {
         ensure_measured_proof_formats(presentation, "VP")?;
-        ensure_expandable(presentation, "VP", &mut { EXPANSION_ALLOWANCE })?;
+        ensure_expandable(presentation, "VP", EXPANSION_ALLOWANCE, &mut { EXPANSION_ALLOWANCE })?;
         // Credentials are parsed as raw values, not as `AnyDataIntegrity`.
         // During the migration a presentation legitimately mixes suites —
         // VTA-signed JCS credentials inside a gateway-signed RDFC
@@ -1146,7 +1147,7 @@ async fn documents_for_ssi(
     };
     // The credentials share one allowance: in a JCS presentation, which is not expanded itself,
     // nothing else limits what they hold together.
-    let mut allowance = EXPANSION_ALLOWANCE;
+    let mut left = EXPANSION_ALLOWANCE;
     let mut vcs_for_ssi = Vec::with_capacity(vcs.len());
     for (i, vc_json) in vcs.iter().enumerate() {
         let what = format!("VC[{i}]");
@@ -1155,7 +1156,7 @@ async fn documents_for_ssi(
             continue;
         }
         ensure_measured_proof_formats(vc_json, &what)?;
-        ensure_expandable(vc_json, &what, &mut allowance)?;
+        ensure_expandable(vc_json, &what, EXPANSION_ALLOWANCE, &mut left)?;
         let vc: AnyDataIntegrity<JsonCredential> = serde_json::from_value((*vc_json).clone())
             .with_context(|| format!("{} is not a Data Integrity credential", what))?;
         ensure_canonicalisation_is_bounded(&vc, environment, &what, budget).await?;
@@ -4479,6 +4480,15 @@ mod tests {
             }
         }
         assert!(most > 0, "some credential is passed on");
+        let refusal = check_credentials_to_pass_on_are_bounded(&[naming(most + 1)])
+            .await
+            .expect_err("one more context leaves no room");
+        assert!(
+            refusal
+                .to_string()
+                .contains("over the 120 JSON-LD contexts"),
+            "{refusal}"
+        );
 
         let signed = [credentials[0].clone(), naming(most)];
 
@@ -4520,7 +4530,7 @@ mod tests {
             .await
             .is_err_and(|refusal| refusal
                 .to_string()
-                .contains("over the 2048 values"))
+                .contains("over the 1792 values"))
         );
     }
 

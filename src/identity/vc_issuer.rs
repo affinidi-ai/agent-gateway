@@ -2992,8 +2992,9 @@ impl VCIssuer {
 }
 
 /// The most presentations sent with one request the gateway verifies: its identity credential and
-/// its identity binding. Each has its own limits on size and work, so this bounds the work of the
-/// whole request, however often and wherever it repeats a presentation.
+/// its identity binding. Each has its own limits on size and work, and checking whether the gateway
+/// can pass a verified binding's credentials on takes up to about as much again, so this bounds the
+/// work of the whole request, however often and wherever it repeats a presentation.
 const MAX_REQUEST_PRESENTATIONS: usize = 2;
 
 /// Refuses a presentation sent with the request being served once [`MAX_REQUEST_PRESENTATIONS`]

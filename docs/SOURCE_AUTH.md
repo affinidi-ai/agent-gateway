@@ -1824,7 +1824,8 @@ first gateway and gives no binding at the next.
 
 The gateway verifies at most two of the presentations sent with one request, its identity credential
 and its identity binding, and refuses a further one unread, so the limits in this section also bound
-what a whole request can cost. An extension a message lists more than once in `extensions` is read
+what a whole request can cost. That is more than two verifications, since the gateway reads a verified
+binding's credentials once more to check that it can pass them on. An extension a message lists more than once in `extensions` is read
 once.
 
 No text in a proof of a presentation or credential, nor in a DID document the gateway fetches to
