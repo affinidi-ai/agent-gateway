@@ -2847,9 +2847,21 @@ impl VCIssuer {
             .issue(IssueVcPayload::AgentIdentity(agent_identity))
             .await?;
 
-        let mut credentials_list: Vec<serde_json::Value> = Vec::with_capacity(1 + chained_credentials.len());
-        credentials_list.push(vc);
-        credentials_list.extend(chained_credentials);
+        let mut credentials_list = vec![vc];
+        if !chained_credentials.is_empty() {
+            credentials_list.extend(chained_credentials);
+            // Boxed: its future is large enough to overflow the stack of a 2 MiB thread.
+            let presentable = crate::identity::ssi::verifier::check_presentable(agent_did, domain, &credentials_list);
+            if let Err(refusal) = Box::pin(presentable).await {
+                warn!(
+                    agent_did = agent_did,
+                    credentials = credentials_list.len() - 1,
+                    error = %crate::audit::request_events::capped_identity_binding_detail(&format!("{refusal:#}")),
+                    "Not passing on the credentials of an identity binding: a verifier would refuse the presentation"
+                );
+                credentials_list.truncate(1);
+            }
+        }
         let proof_purpose = match agent_key.as_ref() {
             Some(key)
                 if self
@@ -2992,9 +3004,8 @@ impl VCIssuer {
 }
 
 /// The most presentations sent with one request the gateway verifies: its identity credential and
-/// its identity binding. Each has its own limits on size and work, and checking whether the gateway
-/// can pass a verified binding's credentials on takes up to about as much again, so this bounds the
-/// work of the whole request, however often and wherever it repeats a presentation.
+/// its identity binding. Each has its own limits on size and work, so this bounds the work of the
+/// whole request, however often and wherever it repeats a presentation.
 const MAX_REQUEST_PRESENTATIONS: usize = 2;
 
 /// Refuses a presentation sent with the request being served once [`MAX_REQUEST_PRESENTATIONS`]
@@ -7083,6 +7094,86 @@ mod tests {
             (Some("receiver.example"), Err(Some(VpDomainRefusal::Unparseable))),
         ] {
             assert_eq!(domain_outcome(domain, &ours).await, outcome, "{domain:?}");
+        }
+    }
+
+    /// How many credentials the presentation the gateway signs carries after it is asked to pass on
+    /// `chained`.
+    async fn credentials_presented(chained: Vec<serde_json::Value>) -> usize {
+        let (issuer, _files) = crate::identity::test_helpers::test_vc_issuer().await;
+        let identity_fields = HashMap::from([("name".to_string(), json!("alpha"))]);
+        let holder_did = issuer
+            .issue_or_get_credential(identity_fields.clone(), None, None, None)
+            .await
+            .expect("agent identity")
+            .did;
+        let presentation = issuer
+            .create_agent_identity_presentation_chained(
+                &holder_did,
+                &identity_fields,
+                None,
+                None,
+                None,
+                chained,
+                &crate::vta::key_directory::KeyScope::default(),
+            )
+            .await
+            .expect("the gateway always presents its own credential");
+        let presentation: serde_json::Value = serde_json::from_str(&presentation).unwrap();
+        presentation["verifiableCredential"]
+            .as_array()
+            .map_or(1, Vec::len)
+    }
+
+    #[tokio::test]
+    async fn credentials_a_verifier_would_refuse_are_not_passed_on() {
+        type Edit = fn(&mut serde_json::Value);
+        let cases: [(&str, usize, usize, Edit); 9] = [
+            ("15 credentials", 15, 16, |_| {}),
+            ("16 credentials", 16, 1, |_| {}),
+            ("200 KiB", 1, 2, |c| c["credentialSubject"]["identityFields"]["x"] = json!("x".repeat(200 * 1024))),
+            ("256 KiB", 1, 1, |c| c["credentialSubject"]["identityFields"]["x"] = json!("x".repeat(255 * 1024))),
+            ("an uncarried context", 1, 1, |c| c["@context"] = json!(["https://issuer.example/contexts/employee/v1"])),
+            ("a context of its own", 1, 1, |c| c["@context"] = json!([{ "name": "https://vocab.example/name" }])),
+            ("a number that cannot be signed", 1, 1, |c| {
+                c["credentialSubject"]["https://vocab.example/n"] = serde_json::from_str("1e3").unwrap();
+            }),
+            ("too many values", 1, 1, |c| c["https://vocab.example/n"] = json!(vec![0; 2048])),
+            ("look-alike nodes", 1, 1, |c| {
+                c["https://vocab.example/n"] = (0..6)
+                    .map(|i| {
+                        let links: Vec<_> = (0..6)
+                            .filter(|j| *j != i)
+                            .map(|j| json!({ "@id": format!("_:b{j}") }))
+                            .collect();
+                        json!({ "@id": format!("_:b{i}"), "https://vocab.example/link": links })
+                    })
+                    .collect();
+            }),
+        ];
+        for (what, count, presented, edit) in cases {
+            let chained = (0..count)
+                .map(|_| {
+                    let mut credential = json!({
+                        "@context": ["https://www.w3.org/ns/credentials/v2", crate::identity::ssi::context::CTX_AGENT_IDENTITY_URL],
+                        "type": ["VerifiableCredential", "AgentIdentityCredential"],
+                        "id": uuid::Uuid::new_v4().urn().to_string(),
+                        "issuer": "did:example:issuer",
+                        "credentialSubject": { "id": "did:example:alpha", "identityFields": {} },
+                        "proof": {
+                            "type": "DataIntegrityProof",
+                            "cryptosuite": "eddsa-jcs-2022",
+                            "verificationMethod": "did:example:issuer#key-1",
+                            "proofPurpose": "assertionMethod",
+                            "proofValue": format!("z{}", uuid::Uuid::new_v4().simple()),
+                        }
+                    });
+                    edit(&mut credential);
+                    credential
+                })
+                .collect();
+
+            assert_eq!(credentials_presented(chained).await, presented, "{what}");
         }
     }
 

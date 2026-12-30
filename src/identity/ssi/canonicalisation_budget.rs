@@ -108,20 +108,6 @@ pub(super) struct CanonicalisationBudget {
     pub(super) statement_bytes: u64,
 }
 
-impl std::ops::Sub for CanonicalisationBudget {
-    type Output = Self;
-
-    fn sub(
-        self,
-        spent: Self,
-    ) -> Self {
-        Self {
-            steps: self.steps - spent.steps,
-            statement_bytes: self.statement_bytes - spent.statement_bytes,
-        }
-    }
-}
-
 /// The most bytes the N-Quads lines of one proof's configuration may take. A proof the gateway or a
 /// trust agent makes takes about 1 KB; `ssi` builds a proof's statements into an indexed dataset,
 /// which costs far more per byte than the document's own statements.

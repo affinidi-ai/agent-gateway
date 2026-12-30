@@ -1815,21 +1815,11 @@ other than an `@context` at the top of a presentation's proof.
 A presentation may take at most 256 KiB written as JSON, and carry at most 16 credentials, each
 with at most 4 proofs and 8 `credentialStatus` entries. One that is larger or carries more is
 refused before any of its credentials is resolved or verified, like a bad signature. The gateway's
-own presentations take 1 to 13 KB. The gateway passes on the credentials of an identity binding
-presentation after its own credential, in the presentation it signs for the request it forwards or
-the answer, so an identity binding presentation of more than 15 credentials, or whose credentials
-take more than 224 KiB written as JSON, gives no binding. That leaves room for the gateway's own
-credential and proofs. On an A2A or AP2 request it is checked before the binding presentation is
-verified. On an MCP request it is checked after, because a presentation that fails verification
-refuses an MCP request, while one the gateway only cannot pass on does not. Each gateway a
-request passes through adds its own credential, so a binding of 15 credentials is passed on by the
-first gateway and gives no binding at the next.
+own presentations take 1 to 13 KB.
 
 The gateway verifies at most two of the presentations sent with one request, its identity credential
 and its identity binding, and refuses a further one unread, so the limits in this section also bound
-what a whole request can cost. That is more than two verifications, since the gateway reads a verified
-binding's credentials once more to check that it can pass them on. An extension a message lists more than once in `extensions` is read
-once.
+what a whole request can cost. An extension a message lists more than once in `extensions` is read once.
 
 No text in a proof of a presentation or credential, nor in a DID document the gateway fetches to
 verify one, may be longer than 8 KiB, whatever member holds it. Every signature and key decoded to verify a
@@ -1841,8 +1831,7 @@ A proof whose `verificationMethod` has a query, such as `did:web:agent.example?v
 refused before the DID is resolved: the query would set options of that resolution, which are not the
 sender's to choose. A presentation that a library verifying it fails on is refused like a bad
 signature. One such value is a number written with an exponent and no decimal point (`1e3`) in a
-document signed in an RDF-canonicalised format; a credential in a JCS format may hold one, but an
-identity binding with such a credential gives no binding, since the gateway could not sign it.
+document signed in an RDF-canonicalised format; one in a JCS format may hold it.
 
 Before it canonicalises a presentation or credential signed in an RDF-canonicalised format
 (`eddsa-rdfc-2022` and the other `ssi` formats; not the JCS ones), the gateway runs the same
@@ -1894,22 +1883,16 @@ which is not expanded itself, the credentials signed in an RDF-canonicalised for
 and the one on contexts. A presentation of one credential holds
 about 30, and one of 16 credentials under 1,000.
 
-The gateway signs the presentation that passes on an identity binding's credentials in
-`eddsa-rdfc-2022`, so it canonicalises every credential it passes on, including ones signed in a
-JCS format that it did not canonicalise to verify them. After verifying an identity binding
-presentation, the gateway applies these checks to a presentation holding its credentials, with 200
-steps, 32 KiB of statements, 8 contexts and 256 values left for its own credential, and gives no binding when a credential
-defines a JSON-LD context of its own, names one the gateway does not carry, or the presentation would
-take or name more. That holds for a credential signed in a JCS format too, although verifying it needs no
-context.
-
-A request whose valid binding presentation cannot be passed on, for any of these reasons, goes on
-without a binding on every protocol, MCP included, and the audit log records the binding as
-`invalid` with the reason. A presentation the gateway verified before finding that out counts as
-used all the same, so sent again it is refused like any other (see
-[Identity presentation receiver and single use](#identity-presentation-receiver-and-single-use)).
-On an MCP request all of this holds for an identity credential presentation too, since the gateway
-reads a binding from either.
+The gateway passes on the credentials of a verified identity binding after its own credential, in the
+presentation it signs for the peer gateway it forwards to or for the answer. It signs in
+`eddsa-rdfc-2022`, so it canonicalises every credential it passes on, including ones signed in a JCS
+format that it did not canonicalise to verify them. Before signing, it checks that presentation
+against every limit above, whatever format each credential is signed in. When it is over one, holds a
+context the gateway does not carry, or cannot be signed, the gateway logs why and signs a
+presentation of its own credential alone. The binding still counts here: policy sees it, and its
+presentation is used. The next gateway sees only this gateway's credential, which is the same with or
+without the others. Each gateway a request passes through adds its own credential, so a binding of 15
+credentials is passed on by the first gateway and not by the next.
 
 The receiver check has no exception for an issuer. A presentation from the peer's own issuer and
 one from an issuer the operator trusts for the connection (`trusted_issuer_dids`, see
@@ -1988,8 +1971,7 @@ already used, a caller over its limit, a record that cannot take it and a proof 
 be keyed (below). A presentation that fails verification for another reason (signature, issuer,
 lifetime) leaves an A2A or AP2 request without a caller identity; an MCP Access Point refuses any
 failed verification of the presentation in its metadata with `422` ("Invalid MCP identity
-presentation") and a `request_rejected` record. A valid presentation whose credentials the gateway
-cannot pass on does not refuse the request (see above), unless it was already used. Origins are
+presentation") and a `request_rejected` record. Origins are
 compared after normalisation (lowercase scheme and host, no default port, one trailing dot dropped
 from the host; the `domain` the gateway signs for an http(s) destination is normalised the same
 way), so a gateway behind a proxy whose `external_urls` name another host or port than

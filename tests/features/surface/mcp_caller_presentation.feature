@@ -3,8 +3,7 @@ Feature: MCP caller presentation
   its proof's domain, and is accepted once. One that names another receiver, names none, or
   names a label the gateway reserves for its answers is refused, and so is one sent again,
   before the MCP server is called. A valid presentation whose credentials the gateway cannot pass
-  on after its own does not refuse the request, which goes on without a caller identity, but it is
-  still accepted only once.
+  on after its own is served like any other, and is accepted once too.
 
   Background:
     Given MCP surface "alpha" targets MCP server "bravo"

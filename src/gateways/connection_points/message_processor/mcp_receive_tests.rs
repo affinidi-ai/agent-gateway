@@ -5708,8 +5708,8 @@ async fn fabric_mcp_presentation_must_name_the_receiving_connection_point() {
     );
 }
 
-/// A presentation whose credentials the gateway cannot pass on leaves an MCP request received over
-/// Fabric without a binding, and is still accepted only once.
+/// A presentation of more credentials than the gateway passes on is accepted once on an MCP request
+/// received over Fabric.
 #[tokio::test]
 async fn a_fabric_mcp_presentation_that_cannot_be_passed_on_is_accepted_once() {
     if super::fabric_transit_tests::ran_in_child("AG_MCP_RECEIVE_NOT_PASSED_ON_CHILD").await {

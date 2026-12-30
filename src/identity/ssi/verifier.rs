@@ -1034,75 +1034,48 @@ async fn refusing_panics<T>(work: impl Future<Output = Result<T>>) -> Result<T> 
         .unwrap_or_else(|_| anyhow::bail!("the presentation cannot be read by the libraries that verify it"))
 }
 
-/// The room an identity binding's credentials leave in a presentation for the credential and the
-/// proofs the gateway adds when it passes them on. The gateway's own presentations take 1 to 13 KB.
-const PASSED_ON_HEADROOM_BYTES: usize = 32 * 1024;
-
-/// Refuses identity binding `credentials` the gateway could not pass on after its own credential
-/// in a presentation a verifier accepts: more than one fewer than [`MAX_PRESENTATION_CREDENTIALS`],
-/// or larger written as JSON than [`MAX_PRESENTATION_BYTES`] less [`PASSED_ON_HEADROOM_BYTES`].
-pub(crate) fn check_credentials_to_pass_on(credentials: &[Value]) -> Result<()> {
-    let max_credentials = MAX_PRESENTATION_CREDENTIALS - 1;
-    anyhow::ensure!(
-        credentials.len() <= max_credentials,
-        "carries more than {max_credentials} credentials, the most the gateway passes on with its own"
-    );
-    let max_bytes = MAX_PRESENTATION_BYTES - PASSED_ON_HEADROOM_BYTES;
-    anyhow::ensure!(
-        written_within(&credentials, max_bytes),
-        "carries credentials larger than the {} KiB the gateway passes on with its own",
-        max_bytes / 1024
-    );
-    Ok(())
-}
-
-/// What an identity binding's credentials leave of [`CANONICALISATION_BUDGET`] for the credential
-/// the gateway adds when it passes them on. The gateway's own credential adds about 100 steps and
-/// 5 KB of statements.
-const PASSED_ON_HEADROOM: CanonicalisationBudget = CanonicalisationBudget {
-    steps: 200,
-    statement_bytes: 32 * 1024,
-};
-
-/// What an identity binding's credentials leave of [`EXPANSION_ALLOWANCE`] for the credential the
-/// gateway adds and for its proofs, which may name the credential's two contexts again, and for the
-/// proofs of the presentation it signs.
-const PASSED_ON_EXPANSION_ALLOWANCE: ExpansionAllowance = ExpansionAllowance {
-    contexts: MAX_NAMED_CONTEXTS - 8,
-    values: MAX_EXPANDED_VALUES - 256,
-};
-
-/// Refuses identity binding `credentials` the gateway could not pass on in a presentation of its own
-/// that a verifier accepts: one where a credential defines a JSON-LD context of its own, that names
-/// or holds more than [`PASSED_ON_EXPANSION_ALLOWANCE`], or whose graphs take more than [`CANONICALISATION_BUDGET`] less [`PASSED_ON_HEADROOM`] to
-/// canonicalise. The gateway signs that presentation with `eddsa-rdfc-2022`, so it canonicalises
-/// every credential it passes on, whatever suite signed it.
-pub(crate) async fn check_credentials_to_pass_on_are_bounded(credentials: &[Value]) -> Result<()> {
-    let mut budget = CANONICALISATION_BUDGET - PASSED_ON_HEADROOM;
+/// Refuses `credentials` when a verifier would refuse the presentation `holder` signs over them for
+/// `domain`: it runs the verifier's own limits on that presentation, whatever suites signed the
+/// credentials, since the gateway canonicalises them all when it signs.
+pub(crate) async fn check_presentable(
+    holder: &str,
+    domain: Option<&str>,
+    credentials: &[Value],
+) -> Result<()> {
+    let presentation = presentation_to_sign(holder, domain, credentials);
     let refs: Vec<&Value> = credentials.iter().collect();
-    let presentation = presentation_passing_on(credentials);
-    ensure_expandable(&presentation, "VP", PASSED_ON_EXPANSION_ALLOWANCE, &mut { PASSED_ON_EXPANSION_ALLOWANCE })?;
-    // Read as the gateway reads it to sign it, which panics on a credential that cannot be written back.
-    let signed: JsonPresentation = serde_json::from_value(presentation.clone())?;
-    serde_json::to_value(&signed).context("a presentation cannot be signed with these credentials")?;
+    check_presentation_size(&presentation)?;
+    check_document_limits(&refs)?;
     let environment = expansion_environment().await?;
-    refusing_panics(documents_for_ssi(&presentation, &refs, &environment, &mut budget)).await?;
+    refusing_panics(async {
+        // Read and written back as signing does, which panics on some values.
+        serde_json::to_value(serde_json::from_value::<JsonPresentation>(presentation.clone())?)?;
+        documents_for_ssi(&presentation, &refs, &environment, &mut { CANONICALISATION_BUDGET }).await
+    })
+    .await?;
     Ok(())
 }
 
-/// A presentation shaped as the one the gateway signs to pass `credentials` on, without its own
-/// credential, with a proof that is never checked.
-fn presentation_passing_on(credentials: &[Value]) -> Value {
-    let holder = "did:example:gateway-agent";
+/// The presentation `holder` signs over `credentials` for `domain`, with a proof that is never checked
+/// and is larger than any the gateway or its trust agent makes.
+fn presentation_to_sign(
+    holder: &str,
+    domain: Option<&str>,
+    credentials: &[Value],
+) -> Value {
     let mut presentation = super::vp_issuer::build_unsigned_presentation(holder, credentials);
     presentation["proof"] = serde_json::json!({
+        "@context": presentation["@context"],
         "type": "DataIntegrityProof",
         "cryptosuite": "eddsa-rdfc-2022",
         "created": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         "verificationMethod": format!("{holder}#key-1"),
         "proofPurpose": "authentication",
-        "proofValue": "z1111111111111111111111111111111111111111111111111111111111111111",
+        "proofValue": format!("z{}", "1".repeat(7 * 1024)),
     });
+    if let Some(domain) = domain {
+        presentation["proof"]["domain"] = domain.into();
+    }
     presentation
 }
 
@@ -4239,102 +4212,6 @@ mod tests {
         assert!(err.contains("verification failed") || err.contains("InvalidSignature"), "{err}");
     }
 
-    #[tokio::test]
-    async fn a_jcs_presentation_whose_credentials_leave_no_room_to_pass_them_on_still_verifies() {
-        let f = fixture().await;
-        let (issuer_key, issuer_did, issuer_vm) = did_key_identity();
-        let (holder_key, holder_did, holder_vm) = did_key_identity();
-        let mut unsigned_vc = unsigned_agent_vc(&holder_did, &issuer_did);
-        unsigned_vc["credentialSubject"]["identityFields"]["notes"] = json!("x".repeat(225 * 1024));
-        let vc = sign_jcs(unsigned_vc, &issuer_key, &issuer_did, &issuer_vm, "assertionMethod").await;
-        let unsigned_vp = json!({
-            "@context": ["https://www.w3.org/ns/credentials/v2"],
-            "type": ["VerifiablePresentation"],
-            "holder": holder_did,
-            "verifiableCredential": [vc],
-            "id": "urn:uuid:7a7a0000-0000-4000-8000-000000000003",
-        });
-        let vp = sign_jcs(unsigned_vp, &holder_key, &holder_did, &holder_vm, "authentication").await;
-
-        verify(&f, &vp)
-            .await
-            .expect("a presentation within 256 KiB verifies");
-        let refusal = check_credentials_to_pass_on(std::slice::from_ref(&vp["verifiableCredential"][0]))
-            .expect_err("the gateway's own credential would not fit beside it");
-
-        assert!(
-            refusal
-                .to_string()
-                .contains("224 KiB"),
-            "{refusal}"
-        );
-    }
-
-    /// A JCS presentation over one JCS credential whose subject carries `nodes`, both self-signed.
-    async fn jcs_binding_over_subject_value(
-        property: &str,
-        nodes: Value,
-    ) -> Value {
-        let (issuer_key, issuer_did, issuer_vm) = did_key_identity();
-        let (holder_key, holder_did, holder_vm) = did_key_identity();
-        let mut unsigned_vc = unsigned_agent_vc(&holder_did, &issuer_did);
-        unsigned_vc["credentialSubject"][property] = nodes;
-        let vc = sign_jcs(unsigned_vc, &issuer_key, &issuer_did, &issuer_vm, "assertionMethod").await;
-        let unsigned_vp = json!({
-            "@context": ["https://www.w3.org/ns/credentials/v2"],
-            "type": ["VerifiablePresentation"],
-            "holder": holder_did,
-            "verifiableCredential": [vc],
-            "id": "urn:uuid:7a7a0000-0000-4000-8000-000000000004",
-        });
-        sign_jcs(unsigned_vp, &holder_key, &holder_did, &holder_vm, "authentication").await
-    }
-
-    #[tokio::test]
-    async fn a_jcs_credential_too_costly_to_canonicalise_where_the_gateway_signs_it_is_not_passed_on() {
-        let f = fixture().await;
-        let vp = jcs_binding_over_subject_value("https://vocab.example/nodes", indistinguishable_blank_nodes(6)).await;
-        let verified = verify(&f, &vp)
-            .await
-            .expect("a JCS presentation is not canonicalised to verify it");
-        check_credentials_to_pass_on(&verified.raw_credentials).expect("few and small enough to pass on");
-
-        let refusal = check_credentials_to_pass_on_are_bounded(&verified.raw_credentials)
-            .await
-            .expect_err("the gateway would canonicalise it when it signs");
-
-        assert!(
-            refusal
-                .to_string()
-                .contains("would take more work to canonicalise than the gateway allows"),
-            "{refusal}"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_jcs_credential_that_defines_a_context_of_its_own_is_not_passed_on() {
-        let f = fixture().await;
-        let vp = jcs_binding_over_subject_value(
-            "extra",
-            json!({ "@context": { "term": "https://vocab.example/term" }, "term": "a" }),
-        )
-        .await;
-        let verified = verify(&f, &vp)
-            .await
-            .expect("a JCS presentation is not expanded to verify it");
-
-        let refusal = check_credentials_to_pass_on_are_bounded(&verified.raw_credentials)
-            .await
-            .expect_err("the gateway would expand it when it signs");
-
-        assert!(
-            refusal
-                .to_string()
-                .contains("defines a JSON-LD context of its own"),
-            "{refusal}"
-        );
-    }
-
     fn number_with_an_exponent() -> Value {
         serde_json::from_str("1e3").unwrap()
     }
@@ -4369,26 +4246,6 @@ mod tests {
 
             assert!(refusal.contains("cannot be read by the libraries that verify it"), "{what}: {refusal}");
         }
-    }
-
-    #[tokio::test]
-    async fn a_jcs_credential_whose_signing_would_panic_is_not_passed_on() {
-        let f = fixture().await;
-        let vp = jcs_binding_over_subject_value("https://vocab.example/n", number_with_an_exponent()).await;
-        let verified = verify(&f, &vp)
-            .await
-            .expect("a JCS presentation is verified without the library that panics");
-
-        let refusal = check_credentials_to_pass_on_are_bounded(&verified.raw_credentials)
-            .await
-            .expect_err("signing it would panic");
-
-        assert!(
-            refusal
-                .to_string()
-                .contains("cannot be signed with these credentials"),
-            "{refusal}"
-        );
     }
 
     #[tokio::test]
@@ -4537,7 +4394,7 @@ mod tests {
     async fn verifier_refusal(credentials: &[Value]) -> Option<String> {
         let mut budget = CANONICALISATION_BUDGET;
         documents_for_ssi(
-            &presentation_passing_on(credentials),
+            &presentation_to_sign("did:example:gateway-agent", None, credentials),
             &credentials
                 .iter()
                 .collect::<Vec<_>>(),
@@ -4556,161 +4413,6 @@ mod tests {
         let credentials = credentials_with_contexts_in_their_proofs(MAX_PRESENTATION_CREDENTIALS).await;
 
         assert_eq!(verifier_refusal(&credentials).await, None);
-    }
-
-    #[tokio::test]
-    async fn as_many_credentials_as_the_gateway_passes_on_may_name_contexts_in_their_proofs() {
-        let credentials = credentials_with_contexts_in_their_proofs(MAX_PRESENTATION_CREDENTIALS - 1).await;
-
-        check_credentials_to_pass_on_are_bounded(&credentials)
-            .await
-            .expect("a full binding is passed on");
-    }
-
-    #[tokio::test]
-    async fn credentials_passed_on_leave_room_for_the_contexts_of_the_credential_the_gateway_adds() {
-        let credentials = credentials_with_contexts_in_their_proofs(2).await;
-        let naming = |contexts: usize| {
-            let mut credential = credentials[1].clone();
-            credential["proof"]["@context"] = json!(vec!["https://www.w3.org/ns/credentials/v2"; contexts]);
-            credential
-        };
-        let mut most = 0;
-        for contexts in 1..=MAX_NAMED_CONTEXTS {
-            if check_credentials_to_pass_on_are_bounded(&[naming(contexts)])
-                .await
-                .is_ok()
-            {
-                most = contexts;
-            }
-        }
-        assert!(most > 0, "some credential is passed on");
-        let refusal = check_credentials_to_pass_on_are_bounded(&[naming(most + 1)])
-            .await
-            .expect_err("one more context leaves no room");
-        assert!(
-            refusal
-                .to_string()
-                .contains("over the 120 JSON-LD contexts"),
-            "{refusal}"
-        );
-
-        let signed = [credentials[0].clone(), naming(most)];
-
-        assert_eq!(verifier_refusal(&signed).await, None, "{most} contexts passed on");
-    }
-
-    #[tokio::test]
-    async fn credentials_passed_on_leave_room_for_the_values_of_the_credential_the_gateway_adds() {
-        let f = fixture().await;
-        let own = issue_vc(&f, &f.holder_did).await;
-        let holding = |values: usize| json!([{ "https://vocab.example/p": vec![Value::Null; values] }]);
-        let most = (1..=MAX_EXPANDED_VALUES)
-            .rev()
-            .find(|values| {
-                let passed_on = presentation_passing_on(
-                    holding(*values)
-                        .as_array()
-                        .unwrap(),
-                );
-                unexpandable(&passed_on, &mut { PASSED_ON_EXPANSION_ALLOWANCE }).is_none()
-            })
-            .expect("some credential is passed on");
-
-        let mut signed = vec![own];
-        signed.extend(
-            holding(most)
-                .as_array()
-                .unwrap()
-                .clone(),
-        );
-
-        assert_eq!(unexpandable(&presentation_passing_on(&signed), &mut { EXPANSION_ALLOWANCE }), None);
-        assert!(
-            check_credentials_to_pass_on_are_bounded(
-                holding(most + 1)
-                    .as_array()
-                    .unwrap()
-            )
-            .await
-            .is_err_and(|refusal| refusal
-                .to_string()
-                .contains("over the 1792 values"))
-        );
-    }
-
-    #[tokio::test]
-    async fn credentials_cheap_to_canonicalise_alone_but_costly_together_are_not_passed_on() {
-        let credential = with_unchecked_proof(delegation_credential("cp-alpha", &["repo", "read", "write"]).await);
-        assert_eq!(bound_refusal(&credential).await, None, "one alone is within the budget");
-
-        let refusal = check_credentials_to_pass_on_are_bounded(&[credential.clone(), credential])
-            .await
-            .expect_err("together they take more work than the gateway allows");
-
-        assert!(
-            refusal
-                .to_string()
-                .contains("more work to canonicalise"),
-            "{refusal}"
-        );
-    }
-
-    /// What the canonicalisation bound takes for `presentation` and its credentials.
-    async fn spent_to_canonicalise(presentation: &Value) -> CanonicalisationBudget {
-        let credentials = match &presentation["verifiableCredential"] {
-            Value::Array(credentials) => credentials
-                .iter()
-                .collect::<Vec<_>>(),
-            credential => vec![credential],
-        };
-        let mut budget = CANONICALISATION_BUDGET;
-        documents_for_ssi(
-            presentation,
-            &credentials,
-            &expansion_environment()
-                .await
-                .unwrap(),
-            &mut budget,
-        )
-        .await
-        .expect("within the budget");
-        CANONICALISATION_BUDGET - budget
-    }
-
-    #[tokio::test]
-    async fn credentials_passed_on_leave_room_for_the_credential_the_gateway_adds() {
-        let f = fixture().await;
-        let (issuer_key, issuer_did, issuer_vm) = did_key_identity();
-        let mut passed_on = vec![
-            issue_vc(&f, &f.holder_did).await,
-            sign_jcs(
-                unsigned_agent_vc(&f.holder_did, &issuer_did),
-                &issuer_key,
-                &issuer_did,
-                &issuer_vm,
-                "assertionMethod",
-            )
-            .await,
-        ];
-        for i in 0..4 {
-            passed_on.push(with_unchecked_proof(delegation_credential(&format!("cp-{i}"), &["repo", "read"]).await));
-        }
-        check_credentials_to_pass_on_are_bounded(&passed_on)
-            .await
-            .expect("credentials a gateway issues are passed on");
-
-        let mut signed_credentials = vec![issue_vc(&f, &f.holder_did).await];
-        signed_credentials.extend(passed_on.clone());
-        let signed = present(&f.holder_key, &f.holder_did, signed_credentials).await;
-        let checked = spent_to_canonicalise(&presentation_passing_on(&passed_on)).await;
-        let spent = spent_to_canonicalise(&signed).await;
-
-        assert!(
-            spent.steps <= checked.steps + PASSED_ON_HEADROOM.steps
-                && spent.statement_bytes <= checked.statement_bytes + PASSED_ON_HEADROOM.statement_bytes,
-            "the gateway's presentation took {spent:?}, {checked:?} checked before it added its own credential"
-        );
     }
 
     /// A JCS presentation is what an agent whose key lives in a VTA makes — the holder proof moves to the
