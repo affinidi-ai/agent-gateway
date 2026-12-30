@@ -14,6 +14,15 @@ changes:
   fixed: []
   removed: []
   security:
+    - timestamp: '2026-12-30T09:00:00Z'
+      title: ⭐ Verify a request's presentation once, however often it is listed
+      description: >-
+        An A2A or AP2 message that listed the identity credential extension
+        several times had its presentation verified again for each, so the
+        limits on verifying a presentation did not limit the request. The
+        gateway now reads an extension a message lists more than once only
+        once, and verifies at most two of the presentations sent with one
+        request, its identity credential and its identity binding.
     - timestamp: '2026-12-29T22:00:00Z'
       title: Refuse a presentation that holds more than 2,048 values
       description: >-

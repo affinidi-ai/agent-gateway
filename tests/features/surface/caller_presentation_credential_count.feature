@@ -3,7 +3,8 @@ Feature: Caller presentation size and credential count
   credentials, each with at most 4 proofs and 8 status entries. A presentation that is larger or
   carries more is refused before any credential in it is verified, like a bad signature, so the
   request carries no caller identity. So is one whose signature, or a key in
-  its proof, is longer than any accepted format's.
+  its proof, is longer than any accepted format's. An extension a request lists more than once
+  is read once.
 
   Background:
     Given an A2A surface targeting managed agent "bravo"
@@ -21,6 +22,12 @@ Feature: Caller presentation size and credential count
     When the caller sends a request with a presentation of 17 credentials it issued itself
     Then the response status is 403
     And managed agent "bravo" was not called
+
+  Scenario: A presentation whose extension a request lists many times is verified once
+    When the caller sends a request listing the identity credential extension 5000 times, with a presentation of a credential it issued itself
+    Then the response status is 200
+    And managed agent "bravo" received the forwarded request
+    And the gateway answered the presentation within 2 seconds
 
   Scenario: A presentation larger than 256 KiB gives no caller identity
     When the caller sends a request with a presentation larger than 256 KiB, of a credential it issued itself

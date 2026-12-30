@@ -2912,6 +2912,7 @@ impl VCIssuer {
         vp_input: &str,
         recipient_did: &str,
     ) -> Result<VerifiedAgentPresentation> {
+        take_request_presentation()?;
         self.verify_addressed_presentation(vp_input, |domains| check_presentation_audience(domains, recipient_did))
             .await
     }
@@ -2984,9 +2985,26 @@ impl VCIssuer {
         vp_input: &str,
         receivers: &crate::identity::ExpectedReceivers,
     ) -> Result<VerifiedAgentPresentation> {
+        take_request_presentation()?;
         self.verify_addressed_presentation(vp_input, |domains| refuse_unless_addressed_to(domains, receivers))
             .await
     }
+}
+
+/// The most presentations sent with one request the gateway verifies: its identity credential and
+/// its identity binding. Each has its own limits on size and work, so this bounds the work of the
+/// whole request, however often and wherever it repeats a presentation.
+const MAX_REQUEST_PRESENTATIONS: usize = 2;
+
+/// Refuses a presentation sent with the request being served once [`MAX_REQUEST_PRESENTATIONS`]
+/// have been taken for verification, before it is read.
+fn take_request_presentation() -> Result<()> {
+    let taken = crate::observability::policy_audit::count_request_presentation().unwrap_or_default();
+    anyhow::ensure!(
+        taken <= MAX_REQUEST_PRESENTATIONS,
+        "the request has more than {MAX_REQUEST_PRESENTATIONS} presentations to verify"
+    );
+    Ok(())
 }
 
 /// Full result of [`VCIssuer::verify_agent_presentation_full`], carrying the

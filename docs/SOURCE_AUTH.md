@@ -1819,6 +1819,11 @@ credential and proofs, and is checked before the binding presentation is verifie
 request passes through adds its own credential, so a binding of 15 credentials is passed on by the
 first gateway and gives no binding at the next.
 
+The gateway verifies at most two of the presentations sent with one request, its identity credential
+and its identity binding, and refuses a further one unread, so the limits in this section also bound
+what a whole request can cost. An extension a message lists more than once in `extensions` is read
+once.
+
 No text in a proof of a presentation or credential, nor in a DID document the gateway fetches to
 verify one, may be longer than 8 KiB, whatever member holds it. Every signature and key decoded to verify a
 presentation is in one of the two, and decoding base58 takes time in proportion to the square of its

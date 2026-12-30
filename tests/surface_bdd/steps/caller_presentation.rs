@@ -836,6 +836,25 @@ async fn send_timed_presentation(
     world.presentation_answer_time = Some(sent.elapsed());
 }
 
+#[when(
+    expr = "the caller sends a request listing the identity credential extension {int} times, with a presentation of a credential it issued itself"
+)]
+async fn caller_sends_presentation_listing_its_extension_many_times(
+    world: &mut SurfaceWorld,
+    times: usize,
+) {
+    let receiver = access_point_origin(world).await;
+    let signer = presentation_signer(world);
+    let presentation = signer
+        .present_own_credential_addressed_to(&receiver)
+        .await;
+    let mut message = message_with_presentation(signer.did(), &presentation);
+    message["params"]["message"]["extensions"] = json!(vec![AGENT_IDENTITY_CREDENTIAL_URI; times]);
+    let sent = std::time::Instant::now();
+    send_json_request_and_record(world, message, vec![]).await;
+    world.presentation_answer_time = Some(sent.elapsed());
+}
+
 #[when(expr = "the caller sends a request with a presentation larger than {int} KiB, of a credential it issued itself")]
 async fn caller_sends_presentation_larger_than(
     world: &mut SurfaceWorld,
