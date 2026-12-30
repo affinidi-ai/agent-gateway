@@ -274,7 +274,7 @@ pub async fn generate_connection_point_identity_web(
     .await
 }
 
-async fn generate_connection_point_identity_web_with(
+pub(crate) async fn generate_connection_point_identity_web_with(
     connection_point_id: &str,
     domain: &str,
     storage_path: &std::path::Path,

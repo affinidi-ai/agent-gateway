@@ -255,7 +255,7 @@ pub struct GatewayListItem {
     /// The DIDComm envelope the peer gateway last used, and any downgrade from post-quantum.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peer_envelope: Option<crate::gateways::peer_envelope::PeerEnvelope>,
-    /// Whether this gateway's DIDComm identities on the connection publish ML-KEM-1024.
+    /// Whether this gateway's DIDComm identities on the connection publish ML-KEM keys.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub didcomm_key_agreement: Option<crate::gateways::connection_points::key_agreement_upgrade::KeyAgreementPosture>,
 }

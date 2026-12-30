@@ -35,8 +35,9 @@ pub fn configured() -> KeyAgreementAlgorithm {
 
 /// Adds the ML-KEM keys `algorithm` asks for to `doc`, the DID document of `did`, named
 /// `#key-{first_index}` onwards and published as [`publish_ml_kem_keys`] does: ML-KEM-768 alone,
-/// or ML-KEM-1024 then ML-KEM-768. A sender uses the largest one published, so ML-KEM-768 alone
-/// is the only way to receive at ML-KEM-768. Returns their secrets; none for X25519.
+/// or ML-KEM-1024 then ML-KEM-768. A sender that supports both encrypts to ML-KEM-1024 when it
+/// is published, so it uses ML-KEM-768 only when that is published alone. Returns their secrets;
+/// none for X25519.
 pub fn add_ml_kem_keys(
     doc: &mut Value,
     did: &str,
