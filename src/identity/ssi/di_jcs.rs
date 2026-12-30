@@ -222,7 +222,7 @@ fn find_verification_method(
 /// Any other key type is a rejection rather than something to coerce: each
 /// suite is defined over one key type, and the caller checks the proof's suite
 /// against the type returned here.
-fn public_key_from_method(
+pub(crate) fn public_key_from_method(
     method: &Value,
     vm: &str,
 ) -> std::result::Result<ResolvedKey, DataIntegrityError> {

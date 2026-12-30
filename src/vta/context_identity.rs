@@ -1078,6 +1078,10 @@ pub(crate) mod mock {
         /// Answer `webvh/dids/create` with a `403`, after giving the context
         /// `raced_did` as another gateway process would.
         pub refuse_webvh: bool,
+        /// Has the built-in template of an ML-DSA-87 context.
+        pub has_template: bool,
+        /// The key that template publishes, when not the context's own.
+        pub template_key: Option<String>,
         pub raced_did: Option<String>,
         /// The `type` of every `keys/sign-document` request.
         pub sign_tasks: Vec<String>,
@@ -1400,11 +1404,29 @@ pub(crate) mod mock {
                         .into_response();
                 }
             }
-            let Some(document) = payload
-                .get("didDocument")
-                .cloned()
-            else {
-                return refusal("invalidArgument");
+            let document = match (payload.get("template"), payload.get("didDocument")) {
+                (Some(template), None) => {
+                    let mut state = vta.state.lock().unwrap();
+                    if !state.has_template || *template != json!(crate::vta::context_did::ML_DSA_87_TEMPLATE) {
+                        let name = template
+                            .as_str()
+                            .unwrap_or_default();
+                        let body = json!({ "payload": {
+                            "code": "taskFailed",
+                            "message": format!("not found: DID template '{name}' not found (searched global, builtin)"),
+                            "details": { "reason": "not_found" },
+                        }});
+                        return (axum::http::StatusCode::NOT_FOUND, Json(body)).into_response();
+                    }
+                    state.key_minted = true;
+                    let key = state
+                        .template_key
+                        .clone()
+                        .unwrap_or_else(|| vta.public_key());
+                    crate::vta::context_did::ml_dsa_87_context_document(&key)
+                }
+                (None, Some(document)) => document.clone(),
+                _ => return refusal("invalidArgument"),
             };
             let url = payload["url"]
                 .as_str()

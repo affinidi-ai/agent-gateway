@@ -16,10 +16,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use affinidi_secrets_resolver::secrets::KeyType;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::config::vta::{ContextDidHosting, ContextDidMethod, VtaConfig};
+use crate::identity::ssi::di_jcs::public_key_from_method;
 use crate::vta::VtaError;
 use crate::vta::client::VtaRestClient;
 use crate::vta::context_identity::payload_of;
@@ -294,13 +296,13 @@ pub fn ml_dsa_87_context_document(public_key: &str) -> Value {
     })
 }
 
-/// The id, made absolute, of the `assertionMethod` of `document` (the document
-/// of `did`) whose key is `public_key`.
-pub fn assertion_method_carrying(
-    document: &Value,
+/// The `assertionMethod` entries of `document` (the document of `did`), each as
+/// its absolute id and verification method; `None` for one that names no method
+/// of the document.
+fn assertion_methods<'a>(
+    document: &'a Value,
     did: &str,
-    public_key: &str,
-) -> Option<String> {
+) -> Vec<Option<(String, &'a Value)>> {
     let absolute = |id: &str| match id.strip_prefix('#') {
         Some(fragment) => format!("{did}#{fragment}"),
         None => id.to_string(),
@@ -315,28 +317,61 @@ pub fn assertion_method_carrying(
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .find_map(|entry| {
-            let (id, method) = match entry {
-                Value::String(reference) => {
-                    let id = absolute(reference);
-                    let method = methods.iter().find(|m| {
-                        m.get("id")
-                            .and_then(Value::as_str)
-                            .map(absolute)
-                            .as_deref()
-                            == Some(id.as_str())
-                    })?;
-                    (id, method)
-                }
-                Value::Object(_) => (absolute(entry.get("id")?.as_str()?), entry),
-                _ => return None,
-            };
-            (method
+        .map(|entry| match entry {
+            Value::String(reference) => {
+                let id = absolute(reference);
+                let method = methods.iter().find(|m| {
+                    m.get("id")
+                        .and_then(Value::as_str)
+                        .map(absolute)
+                        .as_deref()
+                        == Some(id.as_str())
+                })?;
+                Some((id, method))
+            }
+            Value::Object(_) => Some((absolute(entry.get("id")?.as_str()?), entry)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The id, made absolute, of the `assertionMethod` of `document` (the document
+/// of `did`) whose key is `public_key`.
+pub fn assertion_method_carrying(
+    document: &Value,
+    did: &str,
+    public_key: &str,
+) -> Option<String> {
+    assertion_methods(document, did)
+        .into_iter()
+        .flatten()
+        .find(|(_, method)| {
+            method
                 .get("publicKeyMultibase")
                 .and_then(Value::as_str)
-                == Some(public_key))
-            .then_some(id)
+                == Some(public_key)
         })
+        .map(|(id, _)| id)
+}
+
+/// The id of the first `assertionMethod` of `document` (the document of `did`)
+/// when every one of them is an ML-DSA-87 key.
+fn ml_dsa_87_assertion_method(
+    document: &Value,
+    did: &str,
+) -> Option<String> {
+    let methods = assertion_methods(document, did)
+        .into_iter()
+        .collect::<Option<Vec<_>>>()?;
+    let ml_dsa_87 = |(id, method): &(String, &Value)| {
+        public_key_from_method(method, id).is_ok_and(|key| key.key_type == KeyType::MlDsa87)
+    };
+    if !methods.iter().all(ml_dsa_87) {
+        return None;
+    }
+    methods
+        .first()
+        .map(|(id, _)| id.clone())
 }
 
 /// The current document of a `did:webvh` the trust agent holds, from its log,
@@ -400,52 +435,69 @@ pub async fn published_method_key(
         .map(str::to_string))
 }
 
+/// Which DID document a new context `did:webvh` publishes.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ContextDocument {
+    /// The one the trust agent composes, with an Ed25519 key.
+    TrustAgentDefault,
+    /// The one of the trust agent's built-in [`ML_DSA_87_TEMPLATE`]: the trust
+    /// agent makes the ML-DSA-87 key and lists only that one.
+    MlDsa87Template,
+    /// One the gateway composed around `public_key`, an ML-DSA-87 key the
+    /// context holds (see [`ml_dsa_87_context_document`]).
+    MlDsa87Key { public_key: String },
+}
+
+/// The template a trust agent ships for a context that signs with ML-DSA-87.
+pub const ML_DSA_87_TEMPLATE: &str = "context-signer-ml-dsa-87";
+
+/// Whether the trust agent has no [`ML_DSA_87_TEMPLATE`]. It says so before it
+/// makes anything.
+pub fn lacks_ml_dsa_87_template(error: &VtaError) -> bool {
+    matches!(error, VtaError::Http { body, .. } if body.contains(&format!("DID template '{ML_DSA_87_TEMPLATE}' not found")))
+}
+
 /// A `403` to a context's `did:webvh`, said as what the operator can change.
-/// `own_document`: the gateway composed the DID document (an ML-DSA-87 context),
-/// which the trust agent takes from an administrator only, whatever the grant.
 fn explain_refusal(
     error: VtaError,
     context_id: &str,
-    own_document: bool,
+    document: &ContextDocument,
 ) -> VtaError {
     let VtaError::Http { status: 403, body } = error else {
         return error;
     };
-    let hint = if own_document {
+    let grant = super::onboarding::WEBVH_CONTEXT_CAPABILITIES.join("` and `");
+    let hint = if *document == ContextDocument::TrustAgentDefault {
         format!(
-            "VTA refused context `{context_id}` an ML-DSA-87 did:webvh (HTTP 403): a VTA from 0.112.0 on takes a DID \
-             document the gateway composed from an administrator only; use [vta] context_key_algorithm = \"ed25519\""
+            "VTA refused context `{context_id}` a did:webvh (HTTP 403): check the gateway's grant carries `{grant}`, \
+             which need a VTA later than 0.112.0"
         )
     } else {
         format!(
-            "VTA refused context `{context_id}` a did:webvh (HTTP 403): check the gateway's grant carries `{}`, which \
-             need a VTA later than 0.112.0",
-            super::onboarding::WEBVH_CONTEXT_CAPABILITIES.join("` and `")
+            "VTA refused context `{context_id}` an ML-DSA-87 did:webvh (HTTP 403): check the gateway's grant; from \
+             0.112.0 on the VTA must also be a later release with the built-in DID template `{ML_DSA_87_TEMPLATE}`, \
+             and the grant must carry `{grant}`; the gateway does not fall back to Ed25519"
         )
     };
     let detail = format!("{hint}; it answered {body}");
     VtaError::ContextDidRefused { hint, detail }
 }
 
-/// Have the trust agent create the `did:webvh` of `context_id`, and publish its
-/// log when this gateway hosts it. Returns the DID.
-///
-/// `document`, when given, is the DID document to publish instead of the one
-/// the trust agent composes (see [`ml_dsa_87_context_document`]).
+/// Have the trust agent create the `did:webvh` of `context_id`, publishing
+/// `document`, and publish its log when this gateway hosts it. Returns the DID.
 pub async fn create_context_webvh(
     client: &VtaRestClient,
     context_id: &str,
     hosting: &Hosting,
-    document: Option<Value>,
+    document: &ContextDocument,
 ) -> Result<String, VtaError> {
     let mut request = json!({ "contextId": context_id, "label": "agent-gateway context identity" });
-    let signing_key = document
-        .as_ref()
-        .and_then(|d| d.pointer("/verificationMethod/0/publicKeyMultibase"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    if let Some(document) = document {
-        request["didDocument"] = document;
+    match document {
+        ContextDocument::TrustAgentDefault => {}
+        ContextDocument::MlDsa87Template => request["template"] = json!(ML_DSA_87_TEMPLATE),
+        ContextDocument::MlDsa87Key { public_key } => {
+            request["didDocument"] = ml_dsa_87_context_document(public_key);
+        }
     }
     let token = hosting_token(client.vta_did(), context_id);
     match hosting {
@@ -459,7 +511,7 @@ pub async fn create_context_webvh(
     let created = client
         .dispatch_signed_at_most_once::<Value>(TASK_WEBVH_DIDS_CREATE, request)
         .await
-        .map_err(|e| explain_refusal(e, context_id, signing_key.is_some()))?;
+        .map_err(|e| explain_refusal(e, context_id, document))?;
     let created = payload_of(&created);
     let did = created
         .get("did")
@@ -471,14 +523,20 @@ pub async fn create_context_webvh(
         .and_then(Value::as_str)
     {
         Some(log) => log.to_string(),
-        None if signing_key.is_some() || matches!(hosting, Hosting::Gateway { .. }) => webvh_log(client, &did).await?,
+        None if *document != ContextDocument::TrustAgentDefault || matches!(hosting, Hosting::Gateway { .. }) => {
+            webvh_log(client, &did).await?
+        }
         None => String::new(),
     };
-    if let Some(public_key) = &signing_key {
+    if *document != ContextDocument::TrustAgentDefault {
         let published = document_of_log(&did, &log).await?;
-        let method = assertion_method_carrying(&published, &did, public_key).ok_or_else(|| {
+        let method = match document {
+            ContextDocument::MlDsa87Key { public_key } => assertion_method_carrying(&published, &did, public_key),
+            _ => ml_dsa_87_assertion_method(&published, &did),
+        }
+        .ok_or_else(|| {
             VtaError::Protocol(format!(
-                "the trust agent published `{did}` without the context's key as an assertion method"
+                "the trust agent published `{did}` without the context's ML-DSA-87 key as an assertion method"
             ))
         })?;
         tracing::info!(target: "vta_audit", did = %did, verification_method = %method, "context did:webvh created");
@@ -546,11 +604,11 @@ mod tests {
 
     #[test]
     fn a_refused_context_did_says_what_to_change_and_keeps_the_answer_for_the_log() {
-        let refused = |own_document| {
+        let refused = |document: ContextDocument| {
             let body = r#"{"code":"permissionDenied"}"#.to_string();
-            explain_refusal(VtaError::Http { status: 403, body }, "gw/agent-1", own_document)
+            explain_refusal(VtaError::Http { status: 403, body }, "gw/agent-1", &document)
         };
-        let grant = refused(false);
+        let grant = refused(ContextDocument::TrustAgentDefault);
         assert!(
             grant
                 .to_string()
@@ -578,16 +636,72 @@ mod tests {
             grant.log_detail()
         );
 
-        let ml_dsa = refused(true).to_string();
-        assert!(ml_dsa.contains("context_key_algorithm"), "{ml_dsa}");
-        assert!(!ml_dsa.contains("context-did-create"), "no grant helps: {ml_dsa}");
+        for document in
+            [ContextDocument::MlDsa87Template, ContextDocument::MlDsa87Key { public_key: "zKey".to_string() }]
+        {
+            let ml_dsa = refused(document).to_string();
+            assert!(ml_dsa.contains("`service-owner` and `context-did-create`"), "{ml_dsa}");
+            assert!(ml_dsa.contains(ML_DSA_87_TEMPLATE), "{ml_dsa}");
+            assert!(ml_dsa.contains("0.112.0"), "{ml_dsa}");
+            assert!(ml_dsa.contains("does not fall back to Ed25519"), "{ml_dsa}");
+            assert!(!ml_dsa.contains("permissionDenied"), "{ml_dsa}");
+        }
     }
 
     #[test]
     fn another_failure_to_create_a_context_did_is_left_as_it_is() {
         let body = "busy".to_string();
-        let error = explain_refusal(VtaError::Http { status: 503, body }, "gw/agent-1", false);
+        let error =
+            explain_refusal(VtaError::Http { status: 503, body }, "gw/agent-1", &ContextDocument::TrustAgentDefault);
         assert!(matches!(error, VtaError::Http { status: 503, .. }), "{error:?}");
+    }
+
+    #[test]
+    fn only_the_template_a_trust_agent_does_not_have_is_missing() {
+        let answered = |status, message: &str| VtaError::Http {
+            status,
+            body: json!({ "payload": { "code": "taskFailed", "message": message } }).to_string(),
+        };
+        let missing = "not found: DID template 'context-signer-ml-dsa-87' not found (searched global, builtin)";
+        assert!(lacks_ml_dsa_87_template(&answered(404, missing)));
+        for other in ["DID template 'ai-agent' not found", "context `gw/a` not found", "webvh server `s` not found"] {
+            assert!(!lacks_ml_dsa_87_template(&answered(404, other)), "{other}");
+        }
+        assert!(!lacks_ml_dsa_87_template(&VtaError::Transport(missing.to_string())));
+    }
+
+    #[test]
+    fn a_context_document_signs_with_ml_dsa_87_only_when_every_assertion_method_does() {
+        let did = "did:webvh:Qm:h";
+        let ml_dsa = crate::vta::control_key::ControlKey::ml_dsa_87_from_seeds([5u8; 32], [6u8; 32]);
+        let ed25519 = crate::vta::control_key::ControlKey::from_seed([7u8; 32]);
+        let document = ml_dsa_87_context_document(&ml_dsa.public_key_multibase());
+        let published: Value = serde_json::from_str(
+            &document
+                .to_string()
+                .replace("{DID}", did),
+        )
+        .unwrap();
+        assert_eq!(ml_dsa_87_assertion_method(&published, did), Some(format!("{did}#mldsa87-0")));
+
+        let mut mixed = published.clone();
+        mixed["verificationMethod"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "id": "#key-0", "type": "Multikey", "controller": did,
+                          "publicKeyMultibase": ed25519.public_key_multibase() }));
+        assert!(ml_dsa_87_assertion_method(&mixed, did).is_some(), "a key that is not an assertion method");
+        mixed["assertionMethod"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("#key-0"));
+        assert_eq!(ml_dsa_87_assertion_method(&mixed, did), None);
+
+        for assertion in [json!([]), json!(["#absent"])] {
+            let mut none = published.clone();
+            none["assertionMethod"] = assertion;
+            assert_eq!(ml_dsa_87_assertion_method(&none, did), None);
+        }
     }
 
     #[test]
@@ -814,6 +928,14 @@ mod live_tests {
         })
     }
 
+    /// The key a new context gets: `VTA_LIVE_CONTEXT_KEY=mldsa87`, or Ed25519.
+    fn context_key_algorithm() -> crate::config::vta::ControlKeyAlgorithm {
+        match std::env::var("VTA_LIVE_CONTEXT_KEY").as_deref() {
+            Ok("mldsa87") => crate::config::vta::ControlKeyAlgorithm::MlDsa87,
+            _ => crate::config::vta::ControlKeyAlgorithm::Ed25519,
+        }
+    }
+
     async fn webvh_creator(client: Arc<VtaRestClient>) -> (GatewayContextCreator, PathBuf, tempfile::TempDir) {
         let dir = tempfile::tempdir().expect("tempdir");
         let storage = dir.path().to_path_buf();
@@ -824,7 +946,7 @@ mod live_tests {
                 storage: storage.clone(),
                 domain,
             },
-            key_algorithm: crate::config::vta::ControlKeyAlgorithm::Ed25519,
+            key_algorithm: context_key_algorithm(),
         }));
         (creator, storage, dir)
     }
@@ -878,6 +1000,11 @@ mod live_tests {
             .await
             .expect("signed as the did:webvh");
         assert_eq!(signed["proof"]["verificationMethod"], json!(identity.verification_method));
+        let suite = match context_key_algorithm() {
+            crate::config::vta::ControlKeyAlgorithm::MlDsa87 => "mldsa87-jcs-2024",
+            crate::config::vta::ControlKeyAlgorithm::Ed25519 => "eddsa-jcs-2022",
+        };
+        assert_eq!(signed["proof"]["cryptosuite"], json!(suite));
         a_peer_verifies(&signed).await;
 
         let claims = crate::gateways::issuer_attestation::IssuerAttestationClaims::new(
@@ -952,6 +1079,7 @@ mod live_tests {
         let mut lines = republished.lines();
         let (before_key, after_key) = (key_of(lines.next().unwrap()), key_of(lines.next().unwrap()));
         assert_ne!(before_key, after_key, "the rotation put a new key behind the method");
+        assert_eq!(after["proof"]["cryptosuite"], json!(suite));
         a_peer_verifies(&after).await;
         eprintln!("LIVE_WEBVH_ROTATED did={did} vm={rotated_vm} key {before_key} -> {after_key}");
     }

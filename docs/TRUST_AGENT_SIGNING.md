@@ -410,16 +410,22 @@ for the whole deployment by `[vta] context_did_method`:
 `[vta] context_key_algorithm` (`"ed25519"` or `"mldsa87"`, default `"ed25519"`) is the issuer key
 of a `did:webvh` context the gateway creates from then on, on every connection, independent of the
 control key. A context that already has a DID keeps its key: signing reads the key type the
-context holds. With `mldsa87` the context signs with ML-DSA-87: the gateway first mints an `mldsa87` key in
-the context (`keys/create/0.3`, the first version that lists `mldsa87`, derived from the trust agent's seed, since the trust agent mints no
-internal ML-DSA-87 key), then asks for the `did:webvh` with a document that lists only that key,
-under `assertionMethod` and `authentication`, as `#mldsa87-0`, a name no key the trust agent mints
-for the DID takes, and checks that the published document lists it. The trust agent still signs the
-log with an Ed25519 update key of its own, which it records as `#key-0`. With `ed25519` the gateway leaves the document to the trust agent, as before.
-An ML-DSA-87 context needs a trust agent that serves `keys/create/0.3`, `keys/sign-document/0.3`,
-`keys/sign-jws/0.3`, `keys/list/0.4` and `keys/show/0.3`; against one that does not, every credential and presentation it signs fails with
-`UnsupportedTaskType`. No released trust agent serves them yet, so the default stays `ed25519`: set
-`context_key_algorithm = "mldsa87"` only against a trust agent you know serves them.
+context holds. With `mldsa87` the context signs with ML-DSA-87. The gateway names the trust agent's
+built-in DID template `context-signer-ml-dsa-87` in `webvh/dids/create`, and the trust agent makes
+every key: an ML-DSA-87 key, the only one in the document, under `assertionMethod` and
+`authentication`, and an Ed25519 update key that signs the log only. The gateway checks that every
+assertion method of the published document is an ML-DSA-87 key.
+Only when the trust agent answers that it has no such template does the gateway mint an `mldsa87`
+key in the context (`keys/create/0.3`, the first version that lists `mldsa87`) and send a document that lists
+only that key, as `#mldsa87-0`. It never falls back to Ed25519. With `ed25519` the gateway leaves
+the document to the trust agent.
+The operator can rotate the key of a context made from the template. A 0.111.0 trust agent refuses
+to rotate one whose document the gateway sent. The key type is checked when the DID is created, not
+when the gateway later uses a context that already has a DID.
+An ML-DSA-87 context needs a trust agent that serves `keys/sign-document/0.3`, `keys/sign-jws/0.3`,
+`keys/list/0.4` and `keys/show/0.3`, which releases from 0.101.0 on do; against one that does not,
+every credential and presentation it signs fails with `UnsupportedTaskType`. Set
+`context_key_algorithm = "mldsa87"` only against a trust agent that serves them.
 Such a context signs its tokens, including the fabric issuer attestation, with `ML-DSA-87`, and
 names its `did:webvh` as their issuer, so a peer verifies the attestation against that DID's key.
 A `did:key` context is always Ed25519: an ML-DSA-87 `did:key` is longer than a DID resolver or
@@ -452,9 +458,10 @@ Which grant a new `did:webvh` context needs depends on the trust agent's release
 | 0.112.0 | None works: only an administrator may set a context's DID. Use a later release |
 | Later | The printed command, all six capabilities, with a `pnm` later than 0.91.0 |
 
-From 0.112.0 on a trust agent also refuses the DID document the gateway composes for
-`context_key_algorithm = "mldsa87"`, whatever the grant, so a new `did:webvh` context there signs
-with Ed25519.
+With `context_key_algorithm = "mldsa87"` a trust agent from 0.112.0 on must also have the built-in
+template `context-signer-ml-dsa-87`: under this grant it refuses a DID document the gateway
+composes. One without the template refuses the context, and the gateway's error names the grant and
+the template.
 
 The gateway asks for the newest version of a task first and falls back to the older one only
 when the trust agent answers `unsupportedVersion` or `unsupportedType`: `contexts/update-did` 1.2

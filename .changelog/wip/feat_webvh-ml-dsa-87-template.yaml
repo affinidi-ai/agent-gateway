@@ -1,0 +1,16 @@
+branch: feat/webvh-ml-dsa-87-template
+changes:
+  added: []
+  changed: []
+  fixed:
+    - timestamp: '2026-12-30T12:00:00Z'
+      title: Create ML-DSA-87 did:webvh contexts on trust agents from 0.112.0 on
+      description: >-
+        With context_did_method = "did_webvh" and context_key_algorithm = "mldsa87" the gateway
+        now asks the trust agent for its built-in DID template context-signer-ml-dsa-87, so the
+        trust agent makes every key itself. A trust agent from 0.112.0 on refuses the DID document
+        the gateway composed before. A trust agent that does not have the template still gets
+        that document, and one that refuses the template gives a clear error, never an Ed25519 key.
+  removed: []
+  security: []
+  breaking: []
