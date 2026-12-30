@@ -3831,6 +3831,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn refuses_a_proof_whose_statements_are_over_the_limit_for_one_proof() {
+        let f = fixture().await;
+        let (mut vp, _) = mint_vp().await;
+        let statements = long_iri_related_to_numbers(450, 40);
+        first_proof_mut(&mut vp)["https://vocab.example/big"] = statements.clone();
+
+        let Err(refusal) = verify(&f, &vp).await else {
+            panic!("about 20 KB of proof statements are refused");
+        };
+
+        assert!(refusal.contains("VP proof 0 would make more RDF statements than the gateway allows"), "{refusal}");
+        let (mut same_in_document, _) = mint_vp().await;
+        same_in_document["https://vocab.example/big"] = statements;
+        assert_eq!(bound_refusal(&same_in_document).await, None, "a document may make as many");
+    }
+
+    #[tokio::test]
     async fn refuses_a_presentation_with_a_list_too_long_to_read_without_building_it() {
         let f = fixture().await;
         let (mut vp, _) = mint_vp().await;
