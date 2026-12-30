@@ -5708,6 +5708,82 @@ async fn fabric_mcp_presentation_must_name_the_receiving_connection_point() {
     );
 }
 
+/// A presentation whose credentials the gateway cannot pass on leaves an MCP request received over
+/// Fabric without a binding, and is still accepted only once.
+#[tokio::test]
+async fn a_fabric_mcp_presentation_that_cannot_be_passed_on_is_accepted_once() {
+    if super::fabric_transit_tests::ran_in_child("AG_MCP_RECEIVE_NOT_PASSED_ON_CHILD").await {
+        return;
+    }
+    const SENDER_DID: &str = "did:web:sender.example";
+    let signed =
+        crate::identity::test_helpers::signed_agent_presentation_of_credentials_bound_to(16, PRESENTATION_RECEIVER_DID)
+            .await;
+    let temp_dir = tempfile::tempdir().unwrap();
+    let peers = [remote_peer(SENDER_DID, Some(&signed.issuer_did), &[])];
+    let _issuer_dir = install_listener_manager_with_peers(temp_dir.path(), &peers).await;
+    super::init_vc_issuer(signed.issuer.clone(), None).await;
+    let target = MockServer::start_with_response(json!({"jsonrpc": "2.0", "id": "p", "result": {}}).to_string()).await;
+    let storage_path = temp_dir
+        .path()
+        .join("surfaces");
+    let surface: AgentSurface = serde_json::from_value(json!({
+        "surface_id": "fabric-mcp-not-passed-on",
+        "name": "Fabric MCP presentation not passed on",
+        "access_point": { "listen_address": "127.0.0.1:8080", "route": "/mcp", "protocol": "mcp" },
+        "target": { "endpoint": format!("http://{}", target.addr) }
+    }))
+    .unwrap();
+    FileSystemAgentSurfaceStore::new(storage_path.clone())
+        .await
+        .unwrap()
+        .save(&surface)
+        .await
+        .unwrap();
+    let body = json!({"jsonrpc": "2.0", "id": "p", "method": "tools/list", "params": {"_meta": {
+        crate::config::MCP_AGENT_IDENTITY_CREDENTIAL_KEY: {
+            "did": signed.holder_did, "verifiablePresentation": signed.presentation.to_string()
+        }
+    }}});
+
+    let mut statuses = Vec::new();
+    for _ in 0..2 {
+        let message = ReceivedMessage::new(
+            "receiver-connection".to_string(),
+            "receiver-gateway".to_string(),
+            MessageType::ForwardRequest.to_string(),
+            uuid::Uuid::new_v4().to_string(),
+            None,
+            Some(SENDER_DID.to_string()),
+            vec![PRESENTATION_RECEIVER_DID.to_string()],
+            None,
+            Some(super::super::envelope_replay::now_secs() + 60),
+            json!({
+                "channel_id": surface.surface_id, "method": "POST", "path": "/mcp",
+                "headers": {"MCP-Protocol-Version": MCP_LEGACY_VERSION}, "body": body
+            }),
+            MessageMetadata {
+                encrypted: true,
+                authenticated: true,
+                from_key: None,
+                extra: Value::Null,
+            },
+        )
+        .on_its_recipient()
+        .with_context("agent_surface_storage_path", json!(storage_path));
+        let (forward_response, _) = receive(&message).await;
+        statuses.push(forward_response["status"].clone());
+    }
+
+    assert_eq!(statuses, [json!(200), json!(422)]);
+    assert_eq!(
+        target
+            .request_count
+            .load(Ordering::SeqCst),
+        1
+    );
+}
+
 const PRESENTATION_RECEIVER_DID: &str = "did:web:receiver.example";
 
 /// A receiving gateway paired with a sender whose issuer signed `signed`'s

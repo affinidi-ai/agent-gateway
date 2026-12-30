@@ -485,29 +485,37 @@ pub struct SignedAgentPresentation {
 }
 
 pub async fn signed_agent_presentation() -> SignedAgentPresentation {
-    signed_agent_presentation_about(None, PresentationDomain::None, None).await
+    signed_agent_presentation_about(None, PresentationDomain::None, None, 1).await
 }
 
 /// A [`signed_agent_presentation`] whose credential names `subject_did`
 /// instead of the presentation's holder.
 pub async fn signed_agent_presentation_for_another_subject(subject_did: &str) -> SignedAgentPresentation {
-    signed_agent_presentation_about(Some(subject_did), PresentationDomain::None, None).await
+    signed_agent_presentation_about(Some(subject_did), PresentationDomain::None, None, 1).await
 }
 
 /// A [`signed_agent_presentation`] whose proof names `domain` as its audience.
 pub async fn signed_agent_presentation_bound_to(domain: &str) -> SignedAgentPresentation {
-    signed_agent_presentation_about(None, PresentationDomain::Named(domain), None).await
+    signed_agent_presentation_about(None, PresentationDomain::Named(domain), None, 1).await
+}
+
+/// A [`signed_agent_presentation_bound_to`] of `count` credentials.
+pub async fn signed_agent_presentation_of_credentials_bound_to(
+    count: usize,
+    domain: &str,
+) -> SignedAgentPresentation {
+    signed_agent_presentation_about(None, PresentationDomain::Named(domain), None, count).await
 }
 
 /// A [`signed_agent_presentation`] whose proof names the DID of the gateway
 /// `issuer` that verifies it.
 pub async fn signed_agent_presentation_bound_to_its_gateway() -> SignedAgentPresentation {
-    signed_agent_presentation_about(None, PresentationDomain::Gateway, None).await
+    signed_agent_presentation_about(None, PresentationDomain::Gateway, None, 1).await
 }
 
 /// A [`signed_agent_presentation`] whose proof carries `challenge`.
 pub async fn signed_agent_presentation_with_challenge(challenge: &str) -> SignedAgentPresentation {
-    signed_agent_presentation_about(None, PresentationDomain::None, Some(challenge)).await
+    signed_agent_presentation_about(None, PresentationDomain::None, Some(challenge), 1).await
 }
 
 enum PresentationDomain<'a> {
@@ -520,6 +528,7 @@ async fn signed_agent_presentation_about(
     subject_did: Option<&str>,
     domain: PresentationDomain<'_>,
     challenge: Option<&str>,
+    credentials: usize,
 ) -> SignedAgentPresentation {
     use crate::identity::ssi::vc_issuer::{AgentIdentity, IssueVcPayload, LocalVcIssuer, LocalVcSigner, VcIssuer};
     use crate::identity::ssi::vp_issuer::{Credentials, LocalVpIssuer, LocalVpSigner, VpIssuer, VpIssuerPayload};
@@ -550,20 +559,25 @@ async fn signed_agent_presentation_about(
         signing_key,
     }));
     let signer = Arc::new(LocalVcSigner::new(config.clone()));
-    let credential = LocalVcIssuer::new(config, signer)
-        .issue(IssueVcPayload::AgentIdentity(AgentIdentity {
-            did: Cow::Borrowed(subject_did.unwrap_or(&holder_did)),
-            identity_fields: Cow::Owned(HashMap::new()),
-            workload_binding: None,
-            display_name: None,
-        }))
-        .await
-        .unwrap();
+    let issuer_of_credentials = LocalVcIssuer::new(config, signer);
+    let mut issued = Vec::with_capacity(credentials);
+    for _ in 0..credentials {
+        let credential = issuer_of_credentials
+            .issue(IssueVcPayload::AgentIdentity(AgentIdentity {
+                did: Cow::Borrowed(subject_did.unwrap_or(&holder_did)),
+                identity_fields: Cow::Owned(HashMap::new()),
+                workload_binding: None,
+                display_name: None,
+            }))
+            .await
+            .unwrap();
+        issued.push(credential);
+    }
     let presentation = LocalVpIssuer::new(Arc::new(LocalVpSigner::new()))
         .issue(VpIssuerPayload::Credentials(Credentials {
             holder_key: Some(Cow::Owned(holder_key)),
             holder_did: Cow::Borrowed(&holder_did),
-            verifiable_credentials: Cow::Owned(vec![credential]),
+            verifiable_credentials: Cow::Owned(issued),
             challenge: challenge.map(Cow::Borrowed),
             domain: domain.map(Cow::Borrowed),
             proof_purpose: ssi::verification_methods::ProofPurpose::Assertion,

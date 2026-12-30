@@ -12,6 +12,7 @@ use crate::world::{RequestPolicyFixture, SurfaceWorld};
 
 const AGENT_IDENTITY_CREDENTIAL_URI: &str = "https://fabric.affinidi.io/extensions/agent-identity-credential/v1";
 const AGENT_IDENTITY_BINDING_URI: &str = "https://fabric.affinidi.io/extensions/agent-identity-binding/v1";
+const MCP_AGENT_IDENTITY_BINDING_KEY: &str = "io.affinidi.fabric/agent-identity-binding";
 const MCP_AGENT_IDENTITY_CREDENTIAL_KEY: &str = "io.affinidi.fabric/agent-identity-credential";
 
 fn presentation_signer(world: &SurfaceWorld) -> &PresentationSigner {
@@ -1040,6 +1041,57 @@ async fn caller_sends_mcp_presentation_of_own_credentials(
     send_mcp_tool_call_with_presentation(world, presentation).await;
 }
 
+#[given(
+    expr = "the gateway has accepted an MCP tool call with a presentation of {int} credentials the caller issued itself"
+)]
+async fn gateway_accepted_mcp_presentation_of_own_credentials(
+    world: &mut SurfaceWorld,
+    count: usize,
+) {
+    let receiver = access_point_origin(world).await;
+    let presentation = presentation_signer(world)
+        .present_own_credentials_addressed_to(count, &receiver)
+        .await;
+    world.sent_presentation = Some(presentation.clone());
+    send_mcp_tool_call_with_presentation(world, presentation).await;
+    assert_first_presentation_accepted(world);
+}
+
+fn assert_first_presentation_accepted(world: &SurfaceWorld) {
+    let status = world
+        .caller_response
+        .as_ref()
+        .map(|response| response.status);
+    assert_eq!(status, Some(200), "the gateway must accept the caller's first presentation");
+}
+
+#[when(
+    expr = "the caller sends that presentation again in an MCP tool call, beside an identity binding presentation of {int} credentials"
+)]
+async fn caller_sends_presentation_again_beside_binding_presentation(
+    world: &mut SurfaceWorld,
+    count: usize,
+) {
+    let earlier = world
+        .sent_presentation
+        .clone()
+        .expect("the caller must have sent a presentation");
+    let receiver = access_point_origin(world).await;
+    let signer = presentation_signer(world);
+    let binding = signer
+        .present_own_credentials_addressed_to(count, &receiver)
+        .await;
+    let holder = signer.did().to_string();
+    let body = build_mcp_tool_call_with_meta(
+        "get_news",
+        json!({
+            MCP_AGENT_IDENTITY_BINDING_KEY: { "did": holder, "verifiablePresentation": binding.to_string() },
+            MCP_AGENT_IDENTITY_CREDENTIAL_KEY: { "did": holder, "verifiablePresentation": earlier.to_string() },
+        }),
+    );
+    send_json_request_and_record(world, body, vec![]).await;
+}
+
 #[when(
     expr = "the caller sends an MCP tool call with a presentation of {int} credentials it issued itself, changed after it was signed"
 )]
@@ -1070,6 +1122,34 @@ async fn caller_sends_mcp_presentation_of_credential_naming_a_context(
         )
         .await;
     send_mcp_tool_call_with_presentation(world, presentation).await;
+}
+
+#[given(
+    expr = "the gateway has accepted a request with an identity binding presentation of a credential the caller issued itself that names the context {string}"
+)]
+async fn gateway_accepted_binding_presentation_of_credential_naming_a_context(
+    world: &mut SurfaceWorld,
+    context: String,
+) {
+    let receiver = access_point_origin(world).await;
+    let presentation = presentation_signer(world)
+        .present_own_credential_in_jcs_whose_subject_carries_addressed_to(
+            &receiver,
+            ("https://vocab.example/node", json!({ "@context": context })),
+        )
+        .await;
+    world.sent_presentation = Some(presentation.clone());
+    send_binding_presentation(world, presentation).await;
+    assert_first_presentation_accepted(world);
+}
+
+#[when("the caller sends that identity binding presentation again")]
+async fn caller_sends_binding_presentation_again(world: &mut SurfaceWorld) {
+    let presentation = world
+        .sent_presentation
+        .clone()
+        .expect("the caller must have sent a presentation");
+    send_binding_presentation(world, presentation).await;
 }
 
 /// Sends an A2A message carrying `presentation` as the caller's identity binding presentation.

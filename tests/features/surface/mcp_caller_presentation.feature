@@ -3,7 +3,8 @@ Feature: MCP caller presentation
   its proof's domain, and is accepted once. One that names another receiver, names none, or
   names a label the gateway reserves for its answers is refused, and so is one sent again,
   before the MCP server is called. A valid presentation whose credentials the gateway cannot pass
-  on after its own does not refuse the request, which goes on without a caller identity.
+  on after its own does not refuse the request, which goes on without a caller identity, but it is
+  still accepted only once.
 
   Background:
     Given MCP surface "alpha" targets MCP server "bravo"
@@ -50,3 +51,17 @@ Feature: MCP caller presentation
     Then the response status is 422
     And the response says only that the MCP identity presentation is invalid
     And MCP server "bravo" was not called
+
+  Scenario: A presentation whose credentials the gateway cannot pass on is accepted once
+    Given the gateway has accepted an MCP tool call with a presentation of 16 credentials the caller issued itself
+    When the caller sends that presentation again in an MCP tool call
+    Then the response status is 422
+    And the response says only that the MCP identity presentation is invalid
+    And MCP server "bravo" received exactly 1 request
+
+  Scenario: A presentation already accepted is refused beside one the gateway cannot pass on
+    Given the gateway has accepted an MCP tool call with a presentation of a credential the caller issued itself
+    When the caller sends that presentation again in an MCP tool call, beside an identity binding presentation of 16 credentials
+    Then the response status is 422
+    And the response says only that the MCP identity presentation is invalid
+    And MCP server "bravo" received exactly 1 request

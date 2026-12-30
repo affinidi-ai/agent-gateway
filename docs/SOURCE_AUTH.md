@@ -1902,8 +1902,11 @@ context.
 
 A request whose valid binding presentation cannot be passed on, for any of these reasons, goes on
 without a binding on every protocol, MCP included, and the audit log records the binding as
-`invalid` with the reason. On an MCP request that is so for an identity credential presentation too,
-since the gateway reads a binding from either.
+`invalid` with the reason. A presentation the gateway verified before finding that out counts as
+used all the same, so sent again it is refused like any other (see
+[Identity presentation receiver and single use](#identity-presentation-receiver-and-single-use)).
+On an MCP request all of this holds for an identity credential presentation too, since the gateway
+reads a binding from either.
 
 The receiver check has no exception for an issuer. A presentation from the peer's own issuer and
 one from an issuer the operator trusts for the connection (`trusted_issuer_dids`, see
@@ -1983,7 +1986,7 @@ be keyed (below). A presentation that fails verification for another reason (sig
 lifetime) leaves an A2A or AP2 request without a caller identity; an MCP Access Point refuses any
 failed verification of the presentation in its metadata with `422` ("Invalid MCP identity
 presentation") and a `request_rejected` record. A valid presentation whose credentials the gateway
-cannot pass on refuses no request (see above). Origins are
+cannot pass on does not refuse the request (see above), unless it was already used. Origins are
 compared after normalisation (lowercase scheme and host, no default port, one trailing dot dropped
 from the host; the `domain` the gateway signs for an http(s) destination is normalised the same
 way), so a gateway behind a proxy whose `external_urls` name another host or port than

@@ -3175,6 +3175,9 @@ async fn enrich_and_evaluate_surface_policies(
                     "GW2: Identity binding VP present but invalid: {}",
                     crate::audit::request_events::capped_identity_binding_detail(&e.to_string())
                 );
+                if let Some(used) = &e.cannot_pass_on {
+                    presented.add(used);
+                }
                 None
             }
         }
@@ -5755,7 +5758,7 @@ async fn process_charged_forward_request(
         crate::observability::record_caller_identity_on_current_span(identity);
     }
 
-    let mut mcp_verified_binding = None;
+    let mut mcp_presentations = crate::protocols::extensions::McpPresentations::default();
     let (mcp_metadata_context, mut mcp_classification) = if surface.channel_protocol() == crate::config::ChannelProtocol::Mcp {
         let http_policy = match fabric_receive_http_policy(&surface, mcp_versions, stream_request.is_some()) {
             Ok(policy) => policy,
@@ -5851,12 +5854,12 @@ async fn process_charged_forward_request(
             }
         };
         body_bytes = http_policy.cap_legacy_initialize(body_bytes, &classification, config_id, None);
-        mcp_verified_binding = match crate::protocols::extensions::verify_mcp_metadata_identity(
+        mcp_presentations = match crate::protocols::extensions::verify_mcp_metadata_identity(
             &body_bytes, GLOBAL_VC_ISSUER.get(), &audit_facts, Some(&peer_issuers),
             &crate::identity::ExpectedReceivers::dids([receiving_did]),
             crate::identity::ssi::vp_replay::FLOW_FABRIC_REQUEST,
         ).await {
-            Ok(binding) => binding,
+            Ok(presentations) => presentations,
             Err(error) => {
                 channel_warn!(config_id, "Invalid MCP identity presentation: {}", error);
                 crate::audit::request_events::request_rejected(
@@ -6121,10 +6124,8 @@ async fn process_charged_forward_request(
             _ => None,
         })
         .or(caller_synthesized_ext_rules.as_ref());
-    let mut presented = mcp_verified_binding
-        .as_ref()
-        .map(|binding| binding.presented.clone())
-        .unwrap_or_default();
+    let mcp_verified_binding = mcp_presentations.binding;
+    let mut presented = mcp_presentations.presented;
     let mut earlier_presentation = None;
     let (caller_identity, caller_issuer_did, caller_identity_verification) =
         match Box::pin(extract_caller_identity_inbound(

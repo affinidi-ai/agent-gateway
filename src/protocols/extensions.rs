@@ -49,18 +49,9 @@ pub struct BindingVpError {
     /// without a binding.
     pub refusal: Option<crate::identity::ssi::vp_replay::PresentationRefusal>,
     /// Set when the presentation is valid but carries credentials the gateway cannot pass on, which
-    /// leaves the request without a binding on every protocol.
-    pub cannot_pass_on: bool,
-}
-
-impl BindingVpError {
-    fn cannot_pass_on(detail: String) -> Self {
-        Self {
-            detail,
-            refusal: None,
-            cannot_pass_on: true,
-        }
-    }
+    /// leaves the request without a binding on every protocol: the proofs of the presentations
+    /// verified, which the request has still used.
+    pub cannot_pass_on: Option<crate::identity::ssi::vp_replay::Presented>,
 }
 
 impl From<String> for BindingVpError {
@@ -68,7 +59,7 @@ impl From<String> for BindingVpError {
         Self {
             detail,
             refusal: None,
-            cannot_pass_on: false,
+            cannot_pass_on: None,
         }
     }
 }
@@ -80,6 +71,15 @@ impl std::fmt::Display for BindingVpError {
     ) -> std::fmt::Result {
         f.write_str(&self.detail)
     }
+}
+
+/// What the identity presentations in an MCP request's metadata give once verified.
+#[derive(Clone, Debug, Default)]
+pub struct McpPresentations {
+    /// `None` when the request carries no presentation, or one the gateway cannot pass on.
+    pub binding: Option<crate::surface_context::IdentityBindingContext>,
+    /// The proofs of every presentation verified, whether or not it gives a binding.
+    pub presented: crate::identity::ssi::vp_replay::Presented,
 }
 
 /// Context for response extension inspection operations
@@ -1267,6 +1267,7 @@ pub async fn extract_identity_binding_vp(
         };
         let mut primary = None;
         let mut cannot_pass_on = None;
+        let mut presented = crate::identity::ssi::vp_replay::Presented::default();
         for key in [crate::config::MCP_AGENT_IDENTITY_BINDING_KEY, crate::config::MCP_AGENT_IDENTITY_CREDENTIAL_KEY] {
             let Some(extension) = metadata.get(key) else { continue };
             let vp_jwt = extension
@@ -1292,22 +1293,31 @@ pub async fn extract_identity_binding_vp(
                 flow,
             )
             .await;
-            let verified = match verified {
-                Err(error) if error.cannot_pass_on => {
-                    cannot_pass_on.get_or_insert(error);
-                    continue;
+            match verified {
+                Ok(Some(binding)) => {
+                    presented.add(&binding.presented);
+                    primary.get_or_insert(binding);
                 }
-                verified => verified?,
-            };
-            match (&mut primary, verified) {
-                (None, verified) => primary = verified,
-                (Some(primary), Some(verified)) => primary
-                    .presented
-                    .add(&verified.presented),
-                (Some(_), None) => {}
+                Ok(None) => {}
+                Err(BindingVpError {
+                    detail,
+                    cannot_pass_on: Some(used),
+                    ..
+                }) => {
+                    presented.add(&used);
+                    cannot_pass_on.get_or_insert(detail);
+                }
+                Err(error) => return Err(error),
             }
         }
-        return cannot_pass_on.map_or(Ok(primary), Err);
+        if let Some(detail) = cannot_pass_on {
+            return Err(BindingVpError {
+                detail,
+                refusal: None,
+                cannot_pass_on: Some(presented),
+            });
+        }
+        return Ok(primary.map(|binding| crate::surface_context::IdentityBindingContext { presented, ..binding }));
     }
     let Some(vp_jwt) = extract_identity_binding_vp_jwt(body_bytes, protocol) else {
         return Ok(None);
@@ -1335,7 +1345,7 @@ pub async fn extract_identity_binding_vp(
 /// Connection Point DID a fabric request was received on, or the Access
 /// Point's origins on a direct request; refusals are counted on `flow`. A valid
 /// VP whose credentials the gateway cannot pass on is recorded as refused and
-/// leaves the request without a binding.
+/// leaves the request without a binding, and its proofs are used all the same.
 pub async fn verify_mcp_metadata_identity(
     body: &[u8],
     issuer: Option<&Arc<crate::identity::VCIssuer>>,
@@ -1343,7 +1353,7 @@ pub async fn verify_mcp_metadata_identity(
     issuer_anchor: Option<&crate::gateways::types::PeerIssuers>,
     receivers: &crate::identity::ExpectedReceivers,
     flow: &'static str,
-) -> Result<Option<crate::surface_context::IdentityBindingContext>, BindingVpError> {
+) -> Result<McpPresentations, BindingVpError> {
     let selector = issuer
         .map(|issuer| crate::identity::IdentitySelector::new(&serde_json::json!({}), issuer.clone()).map(Arc::new))
         .transpose()
@@ -1364,8 +1374,18 @@ pub async fn verify_mcp_metadata_identity(
         &result,
     );
     match result {
-        Err(error) if error.cannot_pass_on => Ok(None),
-        result => result,
+        Ok(binding) => Ok(McpPresentations {
+            presented: binding
+                .as_ref()
+                .map(|binding| binding.presented.clone())
+                .unwrap_or_default(),
+            binding,
+        }),
+        Err(BindingVpError {
+            cannot_pass_on: Some(presented),
+            ..
+        }) => Ok(McpPresentations { binding: None, presented }),
+        Err(error) => Err(error),
     }
 }
 
@@ -1427,7 +1447,7 @@ async fn verify_identity_binding_presentation(
                     .downcast_ref::<crate::identity::VpDomainRefusal>()
                     .copied()
                     .map(Into::into),
-                cannot_pass_on: false,
+                cannot_pass_on: None,
             })
         }
     }
@@ -1452,7 +1472,7 @@ fn addressed_elsewhere(
 fn refuse_credentials_the_gateway_cannot_pass_on(
     credentials: &[serde_json::Value],
     channel_name: &str,
-) -> Result<(), BindingVpError> {
+) -> Result<(), String> {
     crate::identity::ssi::verifier::check_credentials_to_pass_on(credentials).map_err(|refusal| {
         warn!(
             channel = channel_name,
@@ -1460,7 +1480,7 @@ fn refuse_credentials_the_gateway_cannot_pass_on(
             error = %refusal,
             "Identity binding VP carries credentials the gateway cannot pass on"
         );
-        BindingVpError::cannot_pass_on(format!("Identity binding VP {refusal}"))
+        format!("Identity binding VP {refusal}")
     })
 }
 
@@ -1491,7 +1511,7 @@ pub async fn identity_binding_from_verified(
         return Err(BindingVpError {
             detail: format!("Identity binding VP verification failed: {refusal}"),
             refusal: Some(refusal.into()),
-            cannot_pass_on: false,
+            cannot_pass_on: None,
         });
     }
     let crate::identity::vc_issuer::VerifiedAgentPresentation {
@@ -1561,7 +1581,12 @@ pub async fn identity_binding_from_verified(
     // The gateway passes these credentials on in a presentation of its own, after its own
     // credential, which must stay within what a verifier accepts. The check is boxed because its
     // future is large enough to overflow the stack of a 2 MiB thread that serves a request.
-    refuse_credentials_the_gateway_cannot_pass_on(&inbound_credentials, channel_name)?;
+    let cannot_pass_on = |detail| BindingVpError {
+        detail,
+        refusal: None,
+        cannot_pass_on: Some(presented.clone()),
+    };
+    refuse_credentials_the_gateway_cannot_pass_on(&inbound_credentials, channel_name).map_err(cannot_pass_on)?;
     if let Err(refusal) =
         Box::pin(crate::identity::ssi::verifier::check_credentials_to_pass_on_are_bounded(&inbound_credentials)).await
     {
@@ -1570,7 +1595,7 @@ pub async fn identity_binding_from_verified(
             error = %refusal,
             "Identity binding VP carries credentials the gateway cannot pass on"
         );
-        return Err(BindingVpError::cannot_pass_on(format!(
+        return Err(cannot_pass_on(format!(
             "Identity binding VP carries credentials the gateway cannot pass on: {refusal:#}"
         )));
     }
@@ -1999,6 +2024,7 @@ mod tests {
             )
             .await
             .unwrap()
+            .binding
             .unwrap();
             assert!(verified.verified);
             assert_eq!(verified.agent_did, holder_did);
@@ -2090,6 +2116,7 @@ mod tests {
         )
         .await
         .unwrap()
+        .binding
         .unwrap();
 
         assert_eq!(binding.agent_did, holder_did);
@@ -2915,7 +2942,7 @@ mod tests {
                 raw_credentials,
                 domains: Vec::new(),
                 challenge: None,
-                replay_keys: Vec::new(),
+                replay_keys: vec![None],
             })
         }
     }
@@ -2941,7 +2968,7 @@ mod tests {
         claimed_did: &str,
         edit: impl Fn(&mut serde_json::Value),
         issuers: Option<&crate::gateways::types::PeerIssuers>,
-    ) -> Result<Option<crate::surface_context::IdentityBindingContext>, BindingVpError> {
+    ) -> Result<McpPresentations, BindingVpError> {
         let (issuer, _files) = crate::identity::test_helpers::test_vc_issuer().await;
         let metadata = presentations
             .iter()
@@ -2990,13 +3017,28 @@ mod tests {
                 let binding =
                     mcp_binding_of(Arc::new(AcceptsEverything), &[(key, count)], "did:example:alpha", edit, None).await;
 
-                assert!(matches!(binding, Ok(None)), "{what}: {:?}", binding.err());
+                let presentations = binding.unwrap_or_else(|error| panic!("{what}: {error}"));
+                assert!(
+                    presentations
+                        .binding
+                        .is_none(),
+                    "{what}"
+                );
+                assert_eq!(
+                    presentations.presented,
+                    crate::identity::ssi::vp_replay::Presented::new("did:example:alpha", vec![None]),
+                    "{what}: the presentation is used all the same"
+                );
             }
         }
 
         let binding =
             mcp_binding_of(Arc::new(AcceptsEverything), &[(BINDING_KEY, 15)], "did:example:alpha", |_| {}, None).await;
-        assert!(matches!(binding, Ok(Some(_))), "15 credentials are passed on: {:?}", binding.err());
+        assert!(
+            matches!(binding, Ok(McpPresentations { binding: Some(_), .. })),
+            "15 credentials are passed on: {:?}",
+            binding.err()
+        );
     }
 
     #[tokio::test]
@@ -3005,7 +3047,11 @@ mod tests {
             let binding =
                 mcp_binding_of(Arc::new(AcceptsEverything), &presentations, "did:example:alpha", |_| {}, None).await;
 
-            assert!(matches!(binding, Ok(None)), "{presentations:?}: {:?}", binding.err());
+            assert!(
+                matches!(binding, Ok(McpPresentations { binding: None, .. })),
+                "{presentations:?}: {:?}",
+                binding.err()
+            );
         }
     }
 

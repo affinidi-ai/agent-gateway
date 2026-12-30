@@ -52,3 +52,9 @@ Feature: Credentials an identity binding presentation passes on
     When the caller sends a request with an identity binding presentation signed in eddsa-jcs-2022 of a credential it issued itself that names the context "https://issuer.example/contexts/employee/v1"
     Then the response status is 200
     And the identity presentation in the response carries 1 credential
+
+  Scenario: A verified binding presentation whose credential is not passed on is accepted once
+    Given the gateway has accepted a request with an identity binding presentation of a credential the caller issued itself that names the context "https://issuer.example/contexts/employee/v1"
+    When the caller sends that identity binding presentation again
+    Then the response status is 422
+    And managed agent "bravo" received exactly 1 request

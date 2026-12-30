@@ -3117,7 +3117,7 @@ async fn proxy_charged_request(
         return Ok(response);
     }
 
-    let (mcp_metadata_context, validated_mcp_session_id, mcp_verified_binding, mut mcp_classification) =
+    let (mcp_metadata_context, validated_mcp_session_id, mcp_presentations, mut mcp_classification) =
         if let Some(policy) = &mcp_http
             && method == Method::POST
         {
@@ -3215,7 +3215,7 @@ async fn proxy_charged_request(
                 }
             };
             body_bytes = policy.cap_legacy_initialize(body_bytes, &classification, config_id, None);
-            let binding = crate::protocols::extensions::verify_mcp_metadata_identity(
+            let presentations = crate::protocols::extensions::verify_mcp_metadata_identity(
                 &body_bytes,
                 state.vc_issuer.as_ref(),
                 &audit_facts,
@@ -3245,7 +3245,7 @@ async fn proxy_charged_request(
             } else {
                 None
             };
-            (mcp_metadata_context, session_id, binding, Some(classification))
+            (mcp_metadata_context, session_id, presentations, Some(classification))
         } else {
             (
                 crate::mcp::meta::McpMetadataContext::legacy(
@@ -3254,7 +3254,7 @@ async fn proxy_charged_request(
                         .mcp_legacy_metadata_output,
                 ),
                 None,
-                None,
+                crate::protocols::extensions::McpPresentations::default(),
                 None,
             )
         };
@@ -4304,7 +4304,7 @@ async fn proxy_charged_request(
                     source_auth_context: source_auth_context.clone(),
                     payment_context: payment_context.clone(),
                     mcp_metadata_context,
-                    mcp_verified_binding: mcp_verified_binding.clone(),
+                    mcp_presentations: mcp_presentations.clone(),
                     mcp_classification: mcp_classification.as_ref(),
                     subscription_lifetime: None,
                     mcp_continuations: mcp_continuations.clone(),
@@ -4578,7 +4578,7 @@ async fn proxy_charged_request(
                 source_auth_context: source_auth_context.clone(),
                 payment_context,
                 mcp_metadata_context,
-                mcp_verified_binding,
+                mcp_presentations,
                 mcp_classification: mcp_classification.as_ref(),
                 subscription_lifetime,
                 mcp_continuations,
@@ -5004,7 +5004,7 @@ async fn proxy_charged_request(
                     policy_input: &policy_input,
                     mcp_context: mcp_context.as_ref(),
                     payment: payment.as_ref(),
-                    mcp_binding: mcp_verified_binding.as_ref(),
+                    mcp_presented: &mcp_presentations.presented,
                 },
             )
             .await;
@@ -5095,7 +5095,7 @@ async fn proxy_charged_request(
                     policy_input: &policy_input,
                     mcp_context: mcp_context.as_ref(),
                     payment: payment.as_ref(),
-                    mcp_binding: mcp_verified_binding.as_ref(),
+                    mcp_presented: &mcp_presentations.presented,
                 },
             )
             .await;
@@ -5227,7 +5227,7 @@ async fn proxy_charged_request(
                     policy_input: &policy_input,
                     mcp_context: mcp_context.as_ref(),
                     payment: payment.as_ref(),
-                    mcp_binding: mcp_verified_binding.as_ref(),
+                    mcp_presented: &mcp_presentations.presented,
                 },
             )
             .await
@@ -5836,7 +5836,8 @@ async fn proxy_charged_request(
         .channel_protocol()
         == crate::config::ChannelProtocol::Mcp
     {
-        Ok(mcp_verified_binding)
+        presented.add(&mcp_presentations.presented);
+        Ok(mcp_presentations.binding)
     } else {
         let result = crate::protocols::extensions::extract_identity_binding_vp(
             &body_bytes,
@@ -5868,6 +5869,9 @@ async fn proxy_charged_request(
                 error = %crate::audit::request_events::capped_identity_binding_detail(&e.to_string()),
                 "Identity binding VP present but invalid"
             );
+            if let Some(used) = &e.cannot_pass_on {
+                presented.add(used);
+            }
             None // Continue without binding context — OPA can decide
         }
     };
@@ -12202,7 +12206,7 @@ struct FabricSend<'a> {
     source_auth_context: Option<crate::surface_context::SourceAuthContext>,
     payment_context: Option<crate::surface_context::PaymentContext>,
     mcp_metadata_context: crate::mcp::meta::McpMetadataContext,
-    mcp_verified_binding: Option<crate::surface_context::IdentityBindingContext>,
+    mcp_presentations: crate::protocols::extensions::McpPresentations,
     mcp_classification: Option<&'a crate::mcp::request_validation::McpRequestClassification>,
     subscription_lifetime: Option<crate::mcp::subscriptions::SubscriptionLifetime>,
     mcp_continuations: Option<Arc<crate::mcp::continuations::config::ContinuationRuntime>>,
@@ -12256,7 +12260,7 @@ async fn handle_fabric_request_inner(
         source_auth_context,
         payment_context,
         mcp_metadata_context,
-        mcp_verified_binding,
+        mcp_presentations,
         mcp_classification,
         mut subscription_lifetime,
         mcp_continuations,
@@ -12408,12 +12412,13 @@ async fn handle_fabric_request_inner(
     // This is the HTTP-facing path: the request has no authenticated fabric
     // sender (`x-affinidi-fabric-gateway-did` is a caller-writable header, not
     // an anchor), so the issuer is exposed to OPA instead of being pinned.
+    let mut presented = mcp_presentations.presented;
     let binding_result = if state
         .surface
         .channel_protocol()
         == crate::config::ChannelProtocol::Mcp
     {
-        Ok(mcp_verified_binding)
+        Ok(mcp_presentations.binding)
     } else {
         let result = crate::protocols::extensions::extract_identity_binding_vp(
             &body_bytes,
@@ -12459,13 +12464,15 @@ async fn handle_fabric_request_inner(
                 "Identity binding VP present but invalid error={}",
                 crate::audit::request_events::capped_identity_binding_detail(&e.to_string())
             );
+            if let Some(used) = &e.cannot_pass_on {
+                presented.add(used);
+            }
             None
         }
     };
-    let mut presented = identity_binding
-        .as_ref()
-        .map(|binding| binding.presented.clone())
-        .unwrap_or_default();
+    if let Some(binding) = &identity_binding {
+        presented.add(&binding.presented);
+    }
 
     // ── Inbound identity resolution — fabric path ────────────────────────
     //
@@ -17098,8 +17105,8 @@ struct McpProxyRequest<'a> {
     policy_input: &'a crate::surface_context::PolicyInput,
     mcp_context: Option<&'a crate::surface_context::McpContext>,
     payment: Option<&'a agent_pay_gate::Intake>,
-    /// The verified MCP identity presentations the request carries.
-    mcp_binding: Option<&'a crate::surface_context::IdentityBindingContext>,
+    /// The proofs of the verified MCP identity presentations the request carries.
+    mcp_presented: &'a crate::identity::ssi::vp_replay::Presented,
 }
 
 /// Handle MCP request through an MCP proxy backend
@@ -17147,7 +17154,7 @@ async fn handle_mcp_proxy_request_inner(
         policy_input,
         mcp_context,
         payment,
-        mcp_binding,
+        mcp_presented,
     } = request;
 
     let config_id = state
@@ -17417,16 +17424,13 @@ async fn handle_mcp_proxy_request_inner(
     }
     let executed = match prepared {
         Ok(prepared) => {
-            let presented = mcp_binding
-                .map(|binding| binding.presented.clone())
-                .unwrap_or_default();
             let inbound_payment = InboundPayment {
                 intake: payment,
                 identity: authenticated_identity,
                 identity_binding: policy_input
                     .identity_binding
                     .as_ref(),
-                presented: &presented,
+                presented: mcp_presented,
                 trace_id: &trace_id,
                 onward,
                 source_addr,
@@ -29722,7 +29726,7 @@ mod fabric_send_tests {
                 source_auth_context: None,
                 payment_context: None,
                 mcp_metadata_context: crate::mcp::meta::McpMetadataContext::default(),
-                mcp_verified_binding: None,
+                mcp_presentations: Default::default(),
                 mcp_classification: None,
                 subscription_lifetime: None,
                 mcp_continuations: None,
@@ -29810,7 +29814,7 @@ mod fabric_send_tests {
                 source_auth_context: None,
                 payment_context: None,
                 mcp_metadata_context: crate::mcp::meta::McpMetadataContext::default(),
-                mcp_verified_binding: None,
+                mcp_presentations: Default::default(),
                 mcp_classification: None,
                 subscription_lifetime: None,
                 mcp_continuations: None,
@@ -29925,7 +29929,7 @@ mod fabric_send_tests {
                 source_auth_context: None,
                 payment_context: None,
                 mcp_metadata_context: crate::mcp::meta::McpMetadataContext::default(),
-                mcp_verified_binding: None,
+                mcp_presentations: Default::default(),
                 mcp_classification: None,
                 subscription_lifetime: None,
                 mcp_continuations: None,
@@ -31470,7 +31474,7 @@ mod fabric_send_tests {
                 source_auth_context: None,
                 payment_context: None,
                 mcp_metadata_context: crate::mcp::meta::McpMetadataContext::default(),
-                mcp_verified_binding: None,
+                mcp_presentations: Default::default(),
                 mcp_classification: None,
                 subscription_lifetime: None,
                 mcp_continuations: None,
@@ -31547,7 +31551,7 @@ mod fabric_send_tests {
                 source_auth_context: None,
                 payment_context: None,
                 mcp_metadata_context: crate::mcp::meta::McpMetadataContext::default(),
-                mcp_verified_binding: None,
+                mcp_presentations: Default::default(),
                 mcp_classification: None,
                 subscription_lifetime: None,
                 mcp_continuations: None,
@@ -31612,7 +31616,7 @@ mod fabric_send_tests {
                 source_auth_context: None,
                 payment_context: None,
                 mcp_metadata_context: crate::mcp::meta::McpMetadataContext::default(),
-                mcp_verified_binding: None,
+                mcp_presentations: Default::default(),
                 mcp_classification: None,
                 subscription_lifetime: None,
                 mcp_continuations: None,
@@ -31788,7 +31792,7 @@ mod fabric_send_tests {
                 source_auth_context: None,
                 payment_context: None,
                 mcp_metadata_context: crate::mcp::meta::McpMetadataContext::default(),
-                mcp_verified_binding: None,
+                mcp_presentations: Default::default(),
                 mcp_classification: None,
                 subscription_lifetime: None,
                 mcp_continuations: None,
@@ -31884,7 +31888,7 @@ mod fabric_send_tests {
                 source_auth_context: None,
                 payment_context: None,
                 mcp_metadata_context: crate::mcp::meta::McpMetadataContext::default(),
-                mcp_verified_binding: None,
+                mcp_presentations: Default::default(),
                 mcp_classification: None,
                 subscription_lifetime: None,
                 mcp_continuations: None,
@@ -31947,7 +31951,7 @@ mod fabric_send_tests {
                 source_auth_context: None,
                 payment_context: None,
                 mcp_metadata_context: crate::mcp::meta::McpMetadataContext::default(),
-                mcp_verified_binding: None,
+                mcp_presentations: Default::default(),
                 mcp_classification: None,
                 subscription_lifetime: None,
                 mcp_continuations: None,
@@ -32060,7 +32064,7 @@ mod fabric_send_tests {
                 source_auth_context: None,
                 payment_context: None,
                 mcp_metadata_context: crate::mcp::meta::McpMetadataContext::default(),
-                mcp_verified_binding: None,
+                mcp_presentations: Default::default(),
                 mcp_classification: None,
                 subscription_lifetime: None,
                 mcp_continuations: None,
@@ -33586,7 +33590,7 @@ mod fabric_send_tests {
                 source_auth_context: None,
                 payment_context: None,
                 mcp_metadata_context: crate::mcp::meta::McpMetadataContext::default(),
-                mcp_verified_binding: None,
+                mcp_presentations: Default::default(),
                 mcp_classification: None,
                 subscription_lifetime: None,
                 mcp_continuations: None,
@@ -33775,7 +33779,7 @@ mod fabric_send_tests {
                     }),
                     payment_context: None,
                     mcp_metadata_context: crate::mcp::meta::McpMetadataContext::default(),
-                    mcp_verified_binding: None,
+                    mcp_presentations: Default::default(),
                     mcp_classification: None,
                     subscription_lifetime: None,
                     mcp_continuations: None,
