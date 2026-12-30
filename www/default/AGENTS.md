@@ -2035,7 +2035,9 @@ with **Add** (`workload-issuer-editor-resource-input`, `-add-resource-button`).
 `EditWorkloadIssuerPage/workloadIssuerForm.ts` turns the form into the request body and refuses
 the mistakes the gateway would refuse before sending it; the gateway's own refusal, such as the
 `409` for an issuer another registration already accepts, shows in
-`workload-issuer-editor-error` with its status, and the page stays.
+`workload-issuer-editor-error` with its status, and the page stays. An editor whose issuer
+can't be read shows only that error, with **Retry** and **Back to workload issuers**, and no
+form.
 
 ## Credential Tokens and Delegated Access tabs
 

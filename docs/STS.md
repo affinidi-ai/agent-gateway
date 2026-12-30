@@ -367,10 +367,12 @@ A `jwt-bearer` request at the MCP issuer is checked as a grant when its assertio
 the assertion is not typed as an ID-JAG, since redeeming an ID-JAG always authenticates a client.
 The checks run in this order:
 
-1. **Issuer.** The grant's `iss`, compared exactly, and the registration's required claim, when
-   it has one, pick the one workload issuer the grant belongs to. A grant no registration
-   accepts, or that two accept, is `invalid_grant`. A grant whose header has no `typ`, or `typ:
-   JWT`, is accepted only from a workload issuer with `accept_untyped_grants`, and one typed as
+1. **Issuer.** `resource` must be a canonical https URL (`invalid_target`). The
+   grant's `iss`, compared exactly, the registration's required claim, when it has one, and a
+   `resource` its `allowed_resources` lists pick the one workload issuer the grant belongs to. A
+   grant no registration accepts, or that two accept, is `invalid_grant`; one whose issuer is
+   registered but with no registration listing the `resource` is `invalid_target`. A grant
+   whose header has no `typ`, or `typ: JWT`, is accepted only from a workload issuer with `accept_untyped_grants`, and one typed as
    any other kind of token never is (`invalid_grant`).
 2. **Signature.** Only the keys that workload issuer lists verify the grant (its `jwks_source`,
    static or a fetched `jwks_uri`, through the JWT verifier caller authentication uses, with its
@@ -378,9 +380,8 @@ The checks run in this order:
    one-item array; it needs `sub`, `jti`, `iat` (no more than 60 seconds ahead) and an `exp` no
    further away than `sts.id_jag_max_lifetime_secs` (900 seconds by default). The verified
    grant must still carry the required claim.
-3. **Resource.** `resource` must be a canonical https URL the workload issuer's
-   `allowed_resources` lists (`invalid_target`), and a tenant's workload issuer cannot reach a
-   resource another tenant serves, the same check STS clients get.
+3. **Resource.** A tenant's workload issuer cannot reach a resource another tenant serves
+   (`invalid_target`), the same check STS clients get.
 4. **Scope.** A requested `scope` must be within the grant's `scope`, when it has one, and the
    workload issuer's `allowed_scopes` (`invalid_scope`). Without one, the token gets the grant's
    scopes the issuer allows, or every scope the issuer allows when the grant has none.

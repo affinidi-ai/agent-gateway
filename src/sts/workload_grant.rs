@@ -375,9 +375,12 @@ pub fn bound_subject(
 
 /// The `jti` a redemption is recorded under, beside the grant's `iss`. It is
 /// built from the grant alone, so a grant is spent whichever registration
-/// matched it, and agents sharing an issuer don't share `jti` values.
+/// matched it, and agents sharing an issuer don't share `jti` values. It is
+/// hashed because the replay store caps the length of a recorded `jti`.
 fn redemption_id(agent: &GrantedAgent) -> String {
-    json!([agent.subject, agent.jti]).to_string()
+    use sha2::{Digest, Sha256};
+
+    hex::encode(Sha256::digest(json!([agent.subject, agent.jti]).to_string()))
 }
 
 /// The scopes an issued token carries: those requested, which must all be in
@@ -1227,6 +1230,19 @@ mod tests {
                 .await
                 .unwrap_or_else(|e| panic!("{agent}: {e:?}"));
         }
+    }
+
+    #[tokio::test]
+    async fn a_grant_with_the_longest_sub_and_jti_is_redeemed_once() {
+        let (state, _dir) = state_with(vec![workload_issuer()], Arc::new(Recording(Default::default()))).await;
+        let mut grant = live_grant();
+        grant["sub"] = json!("s".repeat(MAX_SUBJECT_LEN));
+        grant["jti"] = json!("\"".repeat(MAX_JTI_LEN));
+        let request = form(&signed(&grant), Some(RESOURCE), None);
+        exchange(&state, &HeaderMap::new(), &request)
+            .await
+            .expect("first redemption");
+        assert!(matches!(exchange(&state, &HeaderMap::new(), &request).await, Err(StsError::InvalidGrant(_))));
     }
 
     /// Counts its signatures, and fails the first while `fails_first` is set.
