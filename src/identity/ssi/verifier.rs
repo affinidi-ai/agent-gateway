@@ -413,17 +413,16 @@ fn proofs_of(
     Ok(proofs)
 }
 
-/// The DID that controls a proof, taken from its `verificationMethod`.
+/// The DID that controls a proof, taken from its `verificationMethod`. One with a query is refused:
+/// a key is named by its signer's DID and a fragment.
 fn proof_controller(proof: &Value) -> Result<String> {
     let vm = proof
         .get("verificationMethod")
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("proof has no verificationMethod"))?;
-    let did = DIDURL::new(vm.as_bytes())
-        .map_err(|_| anyhow::anyhow!("invalid proof verificationMethod {}", vm))?
-        .did()
-        .to_string();
-    Ok(did)
+    let url = DIDURL::new(vm.as_bytes()).map_err(|_| anyhow::anyhow!("invalid proof verificationMethod {}", vm))?;
+    anyhow::ensure!(url.query().is_none(), "proof names its key with a query");
+    Ok(url.did().to_string())
 }
 
 /// `document` with its `proof` member removed.
@@ -1687,6 +1686,34 @@ mod tests {
             .expect("a VP whose proof key is not the holder's must be rejected");
 
         assert!(err.contains("does not belong to holder"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_proof_key_named_with_a_query_is_refused() {
+        let f = fixture().await;
+        let name_with_query = |document: &mut Value| {
+            let key = &mut document["proof"]["verificationMethod"];
+            *key = json!(
+                key.as_str()
+                    .unwrap()
+                    .replacen('#', "?versionId=1#", 1)
+            );
+        };
+        let mut presentation = present(&f.holder_key, &f.holder_did, vec![issue_vc(&f, &f.holder_did).await]).await;
+        name_with_query(&mut presentation);
+        let mut credential = issue_vc(&f, &f.holder_did).await;
+        name_with_query(&mut credential);
+        let of_credential = present(&f.holder_key, &f.holder_did, vec![credential]).await;
+
+        for (what, vp) in [("VP", presentation), ("VC[0]", of_credential)] {
+            let refusal = verify(&f, &vp)
+                .await
+                .err()
+                .expect("a query is refused");
+
+            assert!(refusal.starts_with(what), "{refusal}");
+            assert!(refusal.contains("names its key with a query"), "{refusal}");
+        }
     }
 
     fn two_key_peer_did(key: &JWK) -> String {

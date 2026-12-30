@@ -1,0 +1,13 @@
+branch: fix/signer-did-checks
+changes:
+  added: []
+  changed: []
+  fixed: []
+  removed: []
+  security:
+    - timestamp: '2026-12-30T14:00:00Z'
+      title: Refuse a proof that names its key with a query
+      description: >-
+        A proof's verificationMethod names a key by its signer's DID and a
+        fragment. The gateway now refuses a presentation, or a credential in
+        one, whose proof adds a query to that name, which no key needs.

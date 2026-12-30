@@ -1833,6 +1833,9 @@ clock. A proof with `expires` but no `created` is bounded only by its `expires`,
 in the last 7 minutes before it expires. The gateway mints its own presentations with `created`
 and a 5 minute lifetime.
 
+A proof names its key by the signer's DID and the key's fragment. One whose `verificationMethod` has
+a query, such as `did:web:agent.example?versionId=1#key-1`, is refused like a bad signature.
+
 The receiver check has no exception for an issuer. A presentation from the peer's own issuer and
 one from an issuer the operator trusts for the connection (`trusted_issuer_dids`, see
 [`FABRIC.md`](FABRIC.md#peer-issuer-dids)) must both name the receiving Connection Point DID, and
