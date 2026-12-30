@@ -1633,7 +1633,7 @@ mod live_tests {
                 // The shared helper, so this stays a command the CLI accepts:
                 // `import-did` takes no `--capabilities` and spells contexts
                 // singular, so the form printed here could never be run.
-                crate::vta::onboarding::grant_command_with_provisioning(&auth_did, &parent),
+                crate::vta::onboarding::grant_command_with_provisioning(&auth_did, &parent, Default::default()),
             ),
         };
         eprintln!("LIVE_CHAIN_AGENT did={} context={}", agent.did, agent.context_id);
@@ -1866,7 +1866,7 @@ mod live_tests {
                 "could not authenticate as the published connection DID.\n\n\
                  If this is a permission error, grant it once on the VTA:\n\n  {}\n\n\
                  If it is an authentication error, the VTA could not resolve http://{addr}/vta-auth/{CONN_ID}/did.jsonl\n\n{e:?}",
-                crate::vta::onboarding::grant_command_with_provisioning(&did, &parent),
+                crate::vta::onboarding::grant_command_with_provisioning(&did, &parent, Default::default()),
             ),
         };
 

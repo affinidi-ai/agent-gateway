@@ -28,15 +28,33 @@ export const PairStep: React.FC<PairStepProps> = ({ payload, error, onReissue })
   }
 
   const expired = isPayloadExpired(payload.expires_at);
+  // The gateway asks for these only when it creates did:webvh contexts.
+  const setsContextDids = payload.grant_command.includes('context-did-create');
   return (
     <div>
       <p>
-        Run this once with <code>pnm</code> 0.58.0 or later, against your own VTA at 0.79.0 or
-        later. It grants this gateway the <strong>{payload.requested_role}</strong> role in{' '}
-        <strong>{payload.context_id ?? 'one context'}</strong> with four capabilities:{' '}
-        <code>context-create</code>, <code>key-mint</code>, <code>sign-jws</code> and{' '}
-        <code>sign-document</code>. It does <strong>not</strong> grant administration.
+        Run this once with <code>pnm</code>{' '}
+        {setsContextDids ? 'later than 0.91.0' : '0.58.0 or later'}, against your own VTA{' '}
+        {setsContextDids ? 'later than 0.112.0' : 'at 0.79.0 or later'}. It grants this gateway the{' '}
+        <strong>{payload.requested_role}</strong> role in{' '}
+        <strong>{payload.context_id ?? 'one context'}</strong> with{' '}
+        {setsContextDids ? 'six' : 'four'} capabilities: <code>context-create</code>,{' '}
+        <code>key-mint</code>, <code>sign-jws</code>
+        {setsContextDids ? ', ' : ' and '}
+        <code>sign-document</code>
+        {setsContextDids && (
+          <>
+            , <code>service-owner</code> and <code>context-did-create</code>
+          </>
+        )}
+        . It does <strong>not</strong> grant the administrator role.
       </p>
+      {setsContextDids && (
+        <p>
+          The last two let the gateway give its contexts a <code>did:webvh</code> and manage the
+          contexts and access entries beneath its own.
+        </p>
+      )}
       <div className="d-flex align-items-start gap-2 mb-3">
         <pre className="flex-grow-1 mb-0 p-3 bg-light rounded small">
           <code>{payload.grant_command}</code>

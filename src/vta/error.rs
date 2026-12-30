@@ -31,6 +31,10 @@ pub enum VtaError {
     /// cryptosuite it does not have, so this says both. `body` is for logs
     /// only.
     MlDsa87SignInRefused { status: u16, body: String },
+    /// The VTA refused to make the `did:webvh` it was asked to create a
+    /// context's DID. `hint` says what to change; `detail` adds the VTA's answer
+    /// and is for logs only.
+    ContextDidRefused { hint: String, detail: String },
 }
 
 impl fmt::Display for VtaError {
@@ -66,6 +70,7 @@ impl fmt::Display for VtaError {
                 "VTA refused the ML-DSA-87 sign-in (HTTP {status}): this VTA may not support ML-DSA-87 control keys \
                  (mldsa87-jcs-2024), or has not granted this control DID; the gateway does not fall back to Ed25519"
             ),
+            Self::ContextDidRefused { hint, .. } => write!(f, "{hint}"),
         }
     }
 }
@@ -84,6 +89,7 @@ impl VtaError {
             | Self::Config(d)
             | Self::KeyNotFound(d)
             | Self::QuotaExceeded(d) => d,
+            Self::ContextDidRefused { detail, .. } => detail,
             Self::Http { body, .. } | Self::MlDsa87SignInRefused { body, .. } => body,
         }
     }

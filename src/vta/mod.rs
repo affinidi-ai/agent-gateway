@@ -169,7 +169,7 @@ pub async fn select_signing_backends(
         control_did = %control_key.did(),
         "VTA connector enabled — grant this gateway with: {}",
         if config.auto_provision_contexts {
-            onboarding::grant_command_with_provisioning(control_key.did(), context_id)
+            onboarding::grant_command_with_provisioning(control_key.did(), context_id, config.context_did_method)
         } else {
             onboarding::grant_command(control_key.did(), context_id)
         }

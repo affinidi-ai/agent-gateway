@@ -129,6 +129,8 @@ To recover **without losing any signing keys**:
    pnm acl create --did <that ID> --role initiator --contexts <context> \
      --capabilities context-create,key-mint,sign-jws,sign-document --label agent-gateway
    ```
+   With `context_did_method = "did_webvh"`, use the command the Gateway prints instead: it also
+   names `service-owner` and `context-did-create`.
 3. Start the Gateway.
 
 ## Rotating a `did:webvh` control key

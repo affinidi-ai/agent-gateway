@@ -100,7 +100,7 @@ async fn save_signing_through(
     save_surface(world, &surface).await;
 }
 
-fn connection_id(
+pub(crate) fn connection_id(
     world: &SurfaceWorld,
     name: &str,
 ) -> String {

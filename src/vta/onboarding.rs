@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::error::VtaError;
+use crate::config::vta::ContextDidMethod;
 
 /// The oldest trust agent release the gateway works with: the first that can
 /// grant `context-create`. Every release from it on serves `keys/list/0.2`.
@@ -38,6 +39,14 @@ pub const GRANT_ROLE: &str = "initiator";
 /// creates contexts and keys, and signs JWTs and documents. The raw `sign`
 /// capability is not among them because no gateway code path calls `keys/sign`.
 pub const GRANT_CAPABILITIES: [&str; 4] = ["context-create", "key-mint", "sign-jws", "sign-document"];
+
+/// The further capabilities a gateway needs where `[vta] context_did_method` is
+/// `did_webvh`: a trust agent lets only an administrator, or a service holding
+/// both of these, make a `did:webvh` a context's DID. `pnm` 0.91.0 and VTA
+/// 0.112.0 do not know them and refuse a grant that names them, so a `did_key`
+/// gateway is never asked for them. It could not use them either: a context
+/// created by a holder of `service-owner` takes no `did:key` from it.
+pub const WEBVH_CONTEXT_CAPABILITIES: [&str; 2] = ["service-owner", "context-did-create"];
 
 /// The exact one-consent-step grant command the customer runs against their VTA
 /// to authorize the gateway's control DID with a **sign/issue-only** role scoped
@@ -91,14 +100,24 @@ pub fn grant_command(
 /// runtime. `sign-jws` covers tokens and the issuer attestation;
 /// `sign-document` covers the agent-identity credential. A gateway paired
 /// before `sign-document` existed has to be granted again.
+///
+/// With `did_webvh` contexts it adds [`WEBVH_CONTEXT_CAPABILITIES`]: the gateway
+/// may then give a context that has no DID, at or beneath the one named here, a
+/// `did:webvh` the trust agent creates, and may grant the same to an entry
+/// beneath its own context. Neither is the administrator role or `key-export`.
 pub fn grant_command_with_provisioning(
     control_did: &str,
     context_id: &str,
+    context_did_method: ContextDidMethod,
 ) -> String {
+    let mut capabilities = GRANT_CAPABILITIES.to_vec();
+    if context_did_method == ContextDidMethod::DidWebvh {
+        capabilities.extend(WEBVH_CONTEXT_CAPABILITIES);
+    }
     format!(
         "pnm acl create --did {control_did} --role {GRANT_ROLE} --contexts {context_id} \
          --capabilities {} --label agent-gateway",
-        GRANT_CAPABILITIES.join(",")
+        capabilities.join(",")
     )
 }
 
@@ -379,9 +398,21 @@ mod tests {
 
     #[test]
     fn the_provisioning_grant_command_names_exactly_the_granted_capabilities() {
-        let command = grant_command_with_provisioning("did:key:z6MkGw", "gateway");
+        let command = grant_command_with_provisioning("did:key:z6MkGw", "gateway", ContextDidMethod::DidKey);
         assert!(command.contains("--capabilities context-create,key-mint,sign-jws,sign-document "), "{command}");
         assert!(!command.contains(",sign,"), "raw sign is not granted: {command}");
+    }
+
+    #[test]
+    fn a_did_webvh_gateway_is_also_granted_what_setting_a_context_did_needs() {
+        let command = grant_command_with_provisioning("did:key:z6MkGw", "gateway", ContextDidMethod::DidWebvh);
+        assert!(
+            command.contains(
+                "--capabilities context-create,key-mint,sign-jws,sign-document,service-owner,context-did-create "
+            ),
+            "{command}"
+        );
+        assert!(command.contains("--role initiator "), "never an administrator: {command}");
     }
 
     #[test]
@@ -408,7 +439,7 @@ mod tests {
     /// inside it — a working instruction that produced a broken deployment.
     #[test]
     fn the_provisioning_grant_can_actually_provision() {
-        let command = grant_command_with_provisioning("did:key:zGateway", "acme");
+        let command = grant_command_with_provisioning("did:key:zGateway", "acme", ContextDidMethod::DidKey);
         assert!(
             command.starts_with("pnm acl create "),
             "the operator grants from `pnm`; `vta` is the trust agent's own server binary: {command}"
@@ -429,7 +460,7 @@ mod tests {
     /// role. Asserted so nobody "simplifies" it by dropping the list.
     #[test]
     fn the_provisioning_grant_names_its_capabilities_to_stay_narrow() {
-        let command = grant_command_with_provisioning("did:key:zGateway", "acme");
+        let command = grant_command_with_provisioning("did:key:zGateway", "acme", ContextDidMethod::DidKey);
         assert!(command.contains("--capabilities"), "without an explicit list the whole role is conferred: {command}");
     }
 
