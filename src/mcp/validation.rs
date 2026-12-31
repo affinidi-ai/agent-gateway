@@ -214,7 +214,6 @@ async fn inject_vp_into_mcp(
     // flat `identityFields` shape. Any VCs from the verified inbound
     // agentIdentity binding VP are flattened in so the receiver sees the
     // request-side provenance alongside the response-side serverIdentity.
-    let chain_len = inbound_chained_vcs.len();
     let vp_jwt = vc_issuer
         .create_agent_identity_presentation_chained(
             agent_did,
@@ -230,12 +229,7 @@ async fn inject_vp_into_mcp(
             let context = format!("Failed to create identity presentation: {e}");
             e.context(context)
         })?;
-    info!(
-        channel = channel_name,
-        did = agent_did,
-        chained_vcs = chain_len,
-        "Created identity credential VP for backend agent MCP message"
-    );
+    info!(channel = channel_name, did = agent_did, "Created identity credential VP for backend agent MCP message");
 
     let extension_uri = crate::config::AFFINIDI_AGENT_IDENTITY_CREDENTIAL_EXTENSION;
     super::meta::insert_gateway_metadata(

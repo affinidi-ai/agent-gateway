@@ -434,7 +434,7 @@ async fn verify_fabric_credential(
                 crate::identity::ssi::vp_replay::FLOW_FABRIC_ANSWER,
                 &e,
             );
-            format!("VP verification failed for server agent identity: {e}")
+            format!("VP verification failed for server agent identity: {e:#}")
         })?;
     let Some(issuer_did) = verified.issuer_did else {
         warn!(channel = channel_name, "✗ Fabric: response VP carries no credential");

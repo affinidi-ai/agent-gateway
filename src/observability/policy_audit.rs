@@ -119,6 +119,8 @@ pub struct RequestScope {
     /// trace headers, set once its entry point resolved it. Its span is the
     /// request's id.
     trace: std::sync::OnceLock<crate::proxy::trace::RequestTrace>,
+    /// How many presentations sent with the request have been taken for verification.
+    presentations: std::sync::atomic::AtomicUsize,
 }
 
 impl RequestScope {
@@ -128,6 +130,7 @@ impl RequestScope {
             id,
             variant: std::sync::OnceLock::new(),
             trace: std::sync::OnceLock::new(),
+            presentations: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -140,6 +143,7 @@ impl RequestScope {
                 .to_string(),
             variant: std::sync::OnceLock::new(),
             trace: std::sync::OnceLock::from(trace),
+            presentations: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -151,6 +155,19 @@ impl RequestScope {
                 .to_string(),
         )
     }
+}
+
+/// Counts one more presentation sent with the request being served, returning how many that makes,
+/// or `None` outside a request.
+pub fn count_request_presentation() -> Option<usize> {
+    REQUEST
+        .try_with(|scope| {
+            scope
+                .presentations
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                + 1
+        })
+        .ok()
 }
 
 /// The id of the request being served, when an entry point scoped one.

@@ -742,9 +742,14 @@ pub async fn inspect_message_extensions(
     // Once a presented VP has been rejected, no identity is computed from the
     // other extensions of this request, whatever order they arrive in.
     let mut presentation_rejected = false;
+    let mut inspected = std::collections::HashSet::new();
 
     for extension in extensions_array {
         if let Some(extension_uri) = extension.as_str() {
+            // A URI listed again names the same payload, which has been inspected.
+            if !inspected.insert(extension_uri) {
+                continue;
+            }
             debug!(channel = ctx.channel_name, extension = extension_uri, "Checking extension");
 
             if ctx
@@ -1139,7 +1144,7 @@ async fn resolve_inbound_credential_identity(
         Err(e) => {
             warn!(
                 channel = channel_name,
-                error = %crate::audit::request_events::capped_identity_binding_detail(&e.to_string()),
+                error = %crate::audit::request_events::capped_identity_binding_detail(&format!("{e:#}")),
                 "✗ A2A inbound VP verification failed; request carries no caller identity"
             );
             CredentialResolution::Rejected
@@ -1354,7 +1359,7 @@ async fn verify_identity_binding_presentation(
 
     let vc_issuer = selector.get_vc_issuer();
     match vc_issuer
-        .verify_agent_presentation_full(vp_jwt)
+        .verify_agent_presentation_for_receivers(vp_jwt, receivers)
         .await
     {
         Ok(verified) => {
@@ -1372,7 +1377,7 @@ async fn verify_identity_binding_presentation(
         Err(e) => {
             warn!(
                 channel = channel_name,
-                error = %crate::audit::request_events::capped_identity_binding_detail(&e.to_string()),
+                error = %crate::audit::request_events::capped_identity_binding_detail(&format!("{e:#}")),
                 "Identity binding VP verification FAILED"
             );
             if *receivers != crate::identity::ExpectedReceivers::Unchecked {
@@ -1755,14 +1760,9 @@ mod tests {
         );
     }
 
-    /// The status inspection refuses `body` with, if any, on a surface whose
-    /// rules require `cloudProvider` to be `local`, watching both agent
-    /// identity extensions.
-    async fn inspected(
-        body: serde_json::Value,
-        verified_presentation: bool,
-    ) -> Option<axum::http::StatusCode> {
-        let config: crate::config::GatewayConfig = serde_json::from_value(serde_json::json!({
+    /// A gateway that inspects extensions, watching both agent identity ones.
+    fn inspection_config() -> crate::config::GatewayConfig {
+        serde_json::from_value(serde_json::json!({
             "tls": {"cert_path": "unused.pem", "key_path": "unused-key.pem"},
             "integration": {"variable_pattern": "\\$\\{([^}]+)\\}", "custom_variable_prefix": "_", "types": [],
                 "categories": []},
@@ -1771,7 +1771,17 @@ mod tests {
                 crate::config::AFFINIDI_AGENT_IDENTITY_CREDENTIAL_EXTENSION
             ]}
         }))
-        .unwrap();
+        .unwrap()
+    }
+
+    /// The status inspection refuses `body` with, if any, on a surface whose
+    /// rules require `cloudProvider` to be `local`, watching both agent
+    /// identity extensions.
+    async fn inspected(
+        body: serde_json::Value,
+        verified_presentation: bool,
+    ) -> Option<axum::http::StatusCode> {
+        let config = inspection_config();
         let surface: crate::config::agent_surface::AgentSurface = serde_json::from_value(serde_json::json!({
             "name": "a-party",
             "access_point": { "listen_address": "http://localhost:8700", "route": "/agents/a", "protocol": "a2a" },
@@ -1991,6 +2001,33 @@ mod tests {
         assert_eq!(binding.agent_did, holder_did);
         assert_eq!(binding.gateway_did, issuer_did);
         assert!(!binding.verified);
+    }
+
+    #[tokio::test]
+    async fn a_binding_of_more_credentials_than_the_gateway_passes_on_is_kept() {
+        let signed =
+            crate::identity::test_helpers::signed_agent_presentation_of_credentials_bound_to(16, "https://gw2.example")
+                .await;
+
+        let binding = super::verify_mcp_metadata_identity(
+            mcp_body_with_presentation(&signed.presentation, &signed.holder_did).as_bytes(),
+            Some(&signed.issuer),
+            &test_facts(),
+            None,
+            &crate::identity::ExpectedReceivers::Unchecked,
+            FLOW_ACCESS_POINT,
+        )
+        .await
+        .unwrap()
+        .expect("policy sees the binding");
+
+        assert_eq!(binding.agent_did, signed.holder_did);
+        assert_eq!(
+            binding
+                .inbound_credentials
+                .len(),
+            16
+        );
     }
 
     #[tokio::test]
@@ -2447,6 +2484,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_binding_presentation_naming_another_receiver_is_refused_before_it_is_verified() {
+        use crate::config::{AFFINIDI_AGENT_IDENTITY_BINDING_EXTENSION, ChannelProtocol};
+        let signed = crate::identity::test_helpers::signed_agent_presentation_bound_to("https://other.example").await;
+        let (issuer, _files) = crate::identity::test_helpers::test_vc_issuer().await;
+        let issuer = Arc::new(issuer.with_verifier(Arc::new(crate::identity::test_helpers::NeverVerifies)));
+        let selector = Some(Arc::new(crate::identity::IdentitySelector::new(&json!({}), issuer).unwrap()));
+        let body = json!({"params": {"message": {"metadata": {
+            AFFINIDI_AGENT_IDENTITY_BINDING_EXTENSION: {"verifiablePresentation": signed.presentation.to_string()}
+        }}}})
+        .to_string();
+
+        let error = extract_identity_binding_vp(
+            body.as_bytes(),
+            &ChannelProtocol::A2a,
+            &selector,
+            "test",
+            None,
+            &ExpectedReceivers::origins([ACCESS_POINT_ORIGIN]),
+            FLOW_ACCESS_POINT,
+        )
+        .await
+        .expect_err("the binding is refused");
+
+        assert!(error.refusal.is_some(), "{error}");
+    }
+
+    #[tokio::test]
     async fn a_binding_presentation_naming_another_receiver_is_a_receiver_refusal() {
         use crate::config::{AFFINIDI_AGENT_IDENTITY_BINDING_EXTENSION, ChannelProtocol};
         let receivers = ExpectedReceivers::origins([ACCESS_POINT_ORIGIN]);
@@ -2492,6 +2556,103 @@ mod tests {
         assert_eq!(binding.agent_did, signed.holder_did);
     }
 
+    /// Counts the presentations it is asked to verify, and accepts none.
+    #[derive(Default)]
+    struct CountsVerifications(std::sync::atomic::AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl crate::identity::ssi::verifier::Verifier for CountsVerifications {
+        async fn verify_vp(
+            &self,
+            _presentation: &serde_json::Value,
+        ) -> anyhow::Result<crate::identity::ssi::verifier::VpVerificationResult> {
+            self.0
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            anyhow::bail!("not verified")
+        }
+    }
+
+    async fn counting_selector()
+    -> (Arc<CountsVerifications>, Option<Arc<crate::identity::IdentitySelector>>, tempfile::TempDir) {
+        let verifier = Arc::new(CountsVerifications::default());
+        let (issuer, files) = crate::identity::test_helpers::test_vc_issuer().await;
+        let selector =
+            crate::identity::IdentitySelector::new(&json!({}), Arc::new(issuer.with_verifier(verifier.clone())))
+                .unwrap();
+        (verifier, Some(Arc::new(selector)), files)
+    }
+
+    #[tokio::test]
+    async fn a_presentation_whose_extension_is_listed_many_times_is_verified_once() {
+        let (verifier, selector, _files) = counting_selector().await;
+        let uri = crate::config::AFFINIDI_AGENT_IDENTITY_CREDENTIAL_EXTENSION;
+        let config = inspection_config();
+        let surface: crate::config::agent_surface::AgentSurface = serde_json::from_value(json!({
+            "name": "a-party",
+            "access_point": { "listen_address": "http://localhost:8700", "route": "/agents/a", "protocol": "a2a" },
+            "target": { "endpoint": "https://agent.example" }
+        }))
+        .unwrap();
+        let context = crate::protocols::extensions::ExtensionInspectionContext {
+            config: &config,
+            channel_name: "a-party",
+            surface: &surface,
+            rules_engine: &None,
+            identity_selector: &selector,
+            source_authenticated: false,
+            metrics_store: &None,
+            ws_state: &None,
+            receivers: &ExpectedReceivers::Unchecked,
+        };
+        let body = json!({"params": {"message": {
+            "extensions": vec![uri; 50],
+            "metadata": { uri: { "verifiablePresentation": "{}" } }
+        }}})
+        .to_string();
+
+        let inspected = crate::protocols::extensions::inspect_message_extensions(body.as_bytes(), &context).await;
+
+        assert!(inspected.is_ok_and(|identity| identity.is_none()));
+        assert_eq!(
+            verifier
+                .0
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn one_request_has_at_most_two_presentations_verified() {
+        use crate::observability::policy_audit::{RequestScope, in_request};
+        let (verifier, selector, _files) = counting_selector().await;
+        let present = |number: usize| {
+            let extension = json!({ "verifiablePresentation": json!({ "id": number }).to_string() });
+            let selector = selector.clone();
+            async move {
+                resolve_inbound_credential_identity(&extension, &selector, "test", &ExpectedReceivers::Unchecked).await
+            }
+        };
+        let verified = || {
+            verifier
+                .0
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+
+        let (last, logs) = warnings_logged_by(in_request(RequestScope::fresh(), async {
+            for number in 0..4 {
+                present(number).await;
+            }
+            present(4).await
+        }))
+        .await;
+        assert!(matches!(last, CredentialResolution::Rejected), "{last:?}");
+        assert_eq!(verified(), 2, "every presentation after the second is refused unread");
+        assert!(logs.contains("more than 2 presentations"), "{logs}");
+
+        in_request(RequestScope::fresh(), present(5)).await;
+        assert_eq!(verified(), 3, "another request starts its own count");
+    }
+
     #[tokio::test]
     async fn credential_identity_did_only_yields_no_identity() {
         let ext = json!({ "did": "did:web:agent.example" });
@@ -2526,6 +2687,91 @@ mod tests {
             ),
             "an unverifiable presentation must not fall back to the did claim"
         );
+    }
+
+    /// Writes what the gateway logs into a buffer a test reads.
+    struct CapturedLogs(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLogs {
+        fn write(
+            &mut self,
+            bytes: &[u8],
+        ) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap()
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// What `work` returns and the warnings logged while it runs.
+    async fn warnings_logged_by<T>(work: impl std::future::Future<Output = T>) -> (T, String) {
+        let buffer = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let writer = buffer.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || CapturedLogs(writer.clone()))
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        let output = work.await;
+        drop(guard);
+        let logs = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
+        (output, logs)
+    }
+
+    /// A presentation the gateway refuses before checking any signature: it carries more credentials
+    /// than a presentation may.
+    fn presentation_of_too_many_credentials() -> String {
+        json!({ "holder": "did:web:agent.example", "verifiableCredential": vec![json!({}); 17] }).to_string()
+    }
+
+    async fn selector_for_tests() -> (Arc<crate::identity::IdentitySelector>, tempfile::TempDir) {
+        let (issuer, dir) = crate::identity::test_helpers::test_vc_issuer().await;
+        let selector =
+            Arc::new(crate::identity::IdentitySelector::new(&json!({ "type": "object" }), Arc::new(issuer)).unwrap());
+        (selector, dir)
+    }
+
+    #[tokio::test]
+    async fn a_refused_credential_presentation_is_logged_with_why_it_was_refused() {
+        let (selector, _dir) = selector_for_tests().await;
+        let ext = json!({ "verifiablePresentation": presentation_of_too_many_credentials() });
+
+        let (resolution, logs) = warnings_logged_by(resolve_inbound_credential_identity(
+            &ext,
+            &Some(selector),
+            "test-channel",
+            &ExpectedReceivers::Unchecked,
+        ))
+        .await;
+
+        assert!(matches!(resolution, CredentialResolution::Rejected));
+        assert!(logs.contains("VP carries more than 16 credentials"), "{logs}");
+    }
+
+    #[tokio::test]
+    async fn a_refused_binding_presentation_is_logged_with_why_it_was_refused() {
+        let (selector, _dir) = selector_for_tests().await;
+
+        let (outcome, logs) = warnings_logged_by(verify_identity_binding_presentation(
+            &json!({ "holder": "did:web:agent.example", "verifiableCredential": [] }).to_string(),
+            None,
+            &Some(selector),
+            "test-channel",
+            None,
+            &ExpectedReceivers::Unchecked,
+            FLOW_ACCESS_POINT,
+        ))
+        .await;
+
+        assert!(outcome.is_err());
+        assert!(logs.contains("VP has no credentials"), "{logs}");
     }
 
     #[tokio::test]

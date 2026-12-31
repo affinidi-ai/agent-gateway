@@ -1824,14 +1824,103 @@ sender's DID, and otherwise sends the answer without one.
 At an Access Point a presentation whose `domain` names no receiver it expects refuses the request
 with `422` `Invalid identity presentation` (`Invalid MCP identity presentation` on an MCP
 surface), and at the token exchange with `invalid_grant` `VP subject_token does not name this
-gateway as its receiver`.
+gateway as its receiver`. The receiver is read from the proofs before any signature is checked, so
+a presentation addressed elsewhere is refused without being verified, whether or not its
+signatures hold. A Fabric answer's receiver is still checked after verification.
 
 A presentation's proof may expire at most 5 minutes after it is verified, plus 2 minutes of
 clock skew. A proof with both `created` and `expires` may span at most 5 minutes plus 2 minutes
 of clock skew between them. No proof may be created more than 2 minutes ahead of the gateway's
 clock. A proof with `expires` but no `created` is bounded only by its `expires`, so it is accepted
 in the last 7 minutes before it expires. The gateway mints its own presentations with `created`
-and a 5 minute lifetime.
+and a 5 minute lifetime. A credential's proof may live as long as its issuer chose, but a
+presentation is refused when a credential proof's `expires` has passed or its `created` is more
+than 2 minutes ahead of the gateway's clock, before any signature is checked. On any proof the
+gateway reads `expiration`, the name an older security context gives the expiry, as it reads
+`expires`. A `created` or expiry on any proof that is not a date written as text is refused the same
+way. The proof of a presentation or credential signed in an RDF-canonicalised format may hold plain
+terms only: one with a member written as an IRI, a compact IRI or a JSON-LD keyword is refused,
+other than an `@context` at the top of a presentation's proof.
+
+A presentation may take at most 256 KiB, both as sent and written as compact JSON, and carry at most
+16 credentials, each with at most 4 proofs and 8 `credentialStatus` entries. One that is larger or carries more is
+refused before any of its credentials is resolved or verified, like a bad signature. A presentation
+of one ordinary credential takes 1 to 13 KB, depending on the signature format.
+
+The gateway verifies at most two of the presentations sent with one request, its identity credential
+and its identity binding, and refuses a further one unread, so the limits in this section also bound
+what a whole request can cost. An extension a message lists more than once in `extensions` is read once.
+
+No text in a proof of a presentation or credential, nor in a DID document the gateway fetches to
+verify one, may be longer than 8 KiB, whatever member holds it. Every signature and key decoded to verify a
+presentation is in one of the two, and decoding base58 takes time in proportion to the square of its
+length. A presentation with a longer one is refused before anything in it is decoded. An ML-DSA-87
+signature takes about 6,320 characters and its public key about 3,550.
+
+A proof whose `verificationMethod` has a query, such as `did:web:agent.example?versionId=1#key-1`, is
+refused before the DID is resolved: the query would set options of that resolution, which are not the
+sender's to choose. A presentation that a library verifying it fails on is refused like a bad
+signature. One such value is a number written with an exponent and no decimal point (`1e3`) in a
+document signed in an RDF-canonicalised format; one in a JCS format may hold it.
+
+Before it canonicalises a presentation or credential signed in an RDF-canonicalised format
+(`eddsa-rdfc-2022` and the other `ssi` formats; not the JCS ones), the gateway runs the same
+canonicalisation on each graph `ssi` builds for it, counting its steps: the document without its
+proofs, which for a presentation holds its credentials, once for each proof `ssi` checks, and each
+proof's configuration on its own. Every graph of the presentation and its credentials is counted
+before any DID is resolved or signature checked. A document `ssi` canonicalises must name each
+JSON-LD context it uses by its URL; one that defines a context of its own, at any depth, is refused
+before it is expanded, and so is one that names a context the gateway does not carry or more than 128
+contexts in all. The gateway carries its own credential contexts and the W3C credentials, security,
+data integrity, multikey, Ed25519 2020, JWS 2020, status list 2021 and DID contexts, and never fetches one. A value
+under a term the gateway's own contexts declare a JSON literal
+(`"@type": "@json"`, such as `identityFields` or a workload binding's caller `fields`) is data that
+is signed as written, so an `@context` key inside it is not a context and is accepted. That holds
+only for a term every one of the gateway's contexts that defines it declares a JSON literal.
+
+Only proof formats verified by this canonicalisation are left to `ssi`, on a presentation and on
+each credential in it: `eddsa-rdfc-2022`, `eddsa-2022`, `ecdsa-rdfc-2019`, `Ed25519Signature2018`,
+`Ed25519Signature2020`, `EcdsaSecp256k1Signature2019`, `EcdsaSecp256r1Signature2019`,
+`JsonWebSignature2020` and `RsaSignature2018`. A document with a proof in any other format that is
+not one of the JCS ones the gateway verifies itself, such as `ecdsa-sd-2023` or EIP-712, fails
+verification before it is parsed or expanded. The formats a presentation is admitted in are fewer
+(see below).
+
+Canonicalisation tells apart blank nodes that look alike by trying the orderings of their relations,
+so its work grows with the factorial of how many there are, and its work also grows with the size
+of what it hashes. A step is one statement or 64 bytes hashed. One presentation,
+its credentials included, may take 10,000 steps; one that would take more is refused before `ssi`
+canonicalises it, like a bad signature. A presentation the gateway signs takes about 100, and one
+with 16 delegation credentials for different providers about 3,000. Credentials that share a nested object of
+many properties cost more: 2 delegation credentials for one provider with the same 3 scopes, or 8
+with the same 2, exceed the budget. Canonicalisation may go at most 32 levels deep. A document
+that names a blank node with the `_:c14n` prefix is refused too.
+
+The statements of each graph are measured before `ssi` builds them, as the length of their N-Quads
+lines, so a small document whose statements repeat a long IRI or literal is refused without taking
+the memory they would. One presentation's statements, its credentials included, may take 1 MiB, and
+the statements of one proof's configuration 16 KiB, counted once for each time `ssi` reads them as
+the steps are. A presentation the gateway signs takes about 6 KB, and one with 16 delegation
+credentials about 95 KB. Statements may nest at most 256 levels deep, each nested node, graph or
+entry of a JSON-LD list being one level. A document with a key longer than 1,024 bytes, or whose
+objects and arrays nest more than 16 levels deep, outside a JSON literal, is refused before it is
+expanded, since expansion copies a value once for each level it is nested under. Real
+presentations and credentials nest about 3 to 7 levels. One presentation, its credentials
+included, may hold at most 2,048 values (objects, arrays, texts, numbers, booleans and nulls) outside a
+JSON literal, since expansion may process a context for each. In a presentation signed in a JCS format,
+which is not expanded itself, the credentials signed in an RDF-canonicalised format share that limit
+and the one on contexts. A presentation of one credential holds
+about 30, and one of 16 credentials under 1,000.
+
+The gateway may add the credentials of a verified identity binding after its own credential, in the
+presentation it signs for the peer gateway it forwards to or for the answer. When it signs with a key
+it holds, it signs in `eddsa-rdfc-2022` and so canonicalises every credential it adds, including ones
+signed in a JCS format that it did not canonicalise to verify them. Whoever holds the key, it first
+checks that presentation against the limits above on size, contents and work, whatever format each
+credential is signed in. When it is over one, holds a context the gateway does not carry, or cannot be
+signed, the gateway logs why and signs a presentation of its own credential alone. The binding still
+counts here: policy sees it, and its presentation is used. The gateway's own credential is the same
+with or without the others.
 
 The receiver check has no exception for an issuer. A presentation from the peer's own issuer and
 one from an issuer the operator trusts for the connection (`trusted_issuer_dids`, see
@@ -1940,7 +2029,7 @@ an unknown type or algorithm, and a proof that carries both `proofValue` and `jw
 the format is counted as `suite`. It is a
 `422` at an Access Point and on a Fabric request, a `502` on a Fabric answer and `invalid_grant`
 at the token exchange. The presentations this gateway signs are in an accepted format. A fetched
-agent card's presentation is not claimed, so its format is not checked.
+agent card's presentation is not claimed, so it may be in any format verification accepts.
 
 A record lives 5 minutes plus 2 x 120 seconds. A request that verifies the same presentation twice
 makes one claim. A request that stops for consent ends before the claim.

@@ -1,0 +1,61 @@
+branch: fix/bound-presentation-verification-work
+changes:
+  added: []
+  changed:
+    - timestamp: '2026-12-15T22:00:00Z'
+      title: Say why a presentation was refused in the log and the VP Audit Log
+      description: >-
+        An Access Point's warning, and the VP Audit Log record of a refused
+        identity presentation on a Fabric answer, now carry the reason a
+        presentation was refused, so one refused for its size or shape no
+        longer looks like a forged one.
+  fixed: []
+  removed: []
+  security:
+    - timestamp: '2026-12-30T12:00:00Z'
+      title: ⭐ Bound the work and memory of verifying a presentation
+      description: >-
+        A presentation is now refused before any signature is checked when it
+        takes more than 256 KiB, carries more than 16 credentials, or would
+        take more work or memory to canonicalise than the gateway allows. A
+        credential in it may carry at most 4 proofs and 8 status entries.
+        Limits also apply to its nesting, its values, the JSON-LD contexts it
+        names and the length of its keys and signatures. The gateway verifies
+        at most two presentations sent with one request, and refuses one that
+        a library verifying it fails on. A presentation of one ordinary
+        credential is far below every limit.
+    - timestamp: '2026-12-30T11:00:00Z'
+      title: ⭐ Accept only known JSON-LD contexts and proof formats
+      description: >-
+        A presentation or credential the gateway expands may name only the
+        contexts the gateway carries, its own and the W3C ones it needs, and
+        may not define one itself. A proof in a format whose verification work
+        is not bounded, such as ecdsa-sd-2023 or EIP-712, is refused, and so is
+        a proof that names its key by a DID URL with a query.
+    - timestamp: '2026-12-30T10:00:00Z'
+      title: Check the dates of every proof in a presentation
+      description: >-
+        A presentation is refused when the proof of a credential in it has
+        expired or is created more than 2 minutes ahead of the gateway's clock.
+        The expiry of any proof is read as expires or as expiration, the name
+        an older security context gives it. A proof date that is not written as
+        text is refused, where it used to be skipped, and so is a proof with a
+        member that is not a plain term on a presentation signed in an
+        RDF-canonicalised format.
+    - timestamp: '2026-12-30T09:00:00Z'
+      title: Refuse a misaddressed presentation before verifying it
+      description: >-
+        The receivers a presentation names are now checked before its
+        signatures, DIDs and credentials at an Access Point, at the token
+        exchange and on a Fabric request. A misaddressed presentation is
+        refused as such even when its signature does not verify, where it used
+        to continue without a caller identity.
+    - timestamp: '2026-12-30T08:00:00Z'
+      title: Pass on an identity binding's credentials only when they fit
+      description: >-
+        The gateway passes on the credentials of a caller's identity binding in
+        a presentation of its own. It now checks that presentation against the
+        limits a verifier applies before signing it. When the credentials do
+        not fit, it logs why and signs a presentation of its own credential
+        alone. The request is served and policy still sees the binding.
+  breaking: []

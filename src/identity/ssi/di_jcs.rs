@@ -131,12 +131,9 @@ impl GatewayVmResolver {
             .next()
             .filter(|d| !d.is_empty())
             .ok_or_else(|| anyhow::anyhow!("verification method has no DID: {vm}"))?;
-        let resolved = self
-            .did_cache
-            .resolve(did)
-            .await
-            .map_err(|e| anyhow::anyhow!("resolve {did}: {e}"))?;
-        let doc = serde_json::to_value(&resolved.doc).context("serialize DID document")?;
+        let doc = super::decodable_text::resolve_signer_document(&self.did_cache, did)
+            .await?
+            .document;
         if !relationship_lists(&doc, purpose, vm) {
             anyhow::bail!("DID document for {did} does not list {vm} under {purpose}");
         }

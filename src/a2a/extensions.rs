@@ -883,7 +883,6 @@ pub async fn inject_vp_into_a2a_response(
     // to legacy `identityFields`. Any VCs from the verified inbound
     // agentIdentity binding VP are flattened in so the receiver sees the
     // request-side provenance alongside the response-side serverIdentity.
-    let chain_len = inbound_chained_vcs.len();
     let vp_jwt = vc_issuer
         .create_agent_identity_presentation_chained(
             agent_did,
@@ -899,12 +898,7 @@ pub async fn inject_vp_into_a2a_response(
             let context = format!("Failed to create identity presentation: {e}");
             e.context(context)
         })?;
-    info!(
-        channel = channel_name,
-        did = agent_did,
-        chained_vcs = chain_len,
-        "Created serverIdentity VP for backend agent A2A response"
-    );
+    info!(channel = channel_name, did = agent_did, "Created serverIdentity VP for backend agent A2A response");
 
     inject_credential_into_response_json(&mut response_json, &vp_jwt, agent_did, channel_name)?;
 

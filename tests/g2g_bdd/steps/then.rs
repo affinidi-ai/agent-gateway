@@ -1100,6 +1100,9 @@ fn audited_identity_binding_failure(reason: &str) -> (&'static str, Option<&'sta
             ("invalid", Some("the presentation names another receiver"))
         }
         "its identity presentation names no receiver" => ("invalid", Some("the presentation names no receiver")),
+        "its identity presentation would take more work to canonicalise than the gateway allows" => {
+            ("invalid", Some("would take more work to canonicalise than the gateway allows"))
+        }
         "its issuer is not trusted on that connection" => ("untrusted", None),
         other => panic!("no audited outcome for the identity binding failure '{other}'"),
     }
