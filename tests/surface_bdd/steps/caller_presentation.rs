@@ -877,13 +877,22 @@ async fn caller_sends_presentation_naming_its_key_with_a_query(
     send_presentation(world, presentation, vec![]).await;
 }
 
+/// How long the gateway takes to answer the request `send` makes, failing the scenario when no answer comes
+/// within a minute, so one that never comes does not hang the run.
+pub(crate) async fn answer_time(send: impl Future<Output = ()>) -> std::time::Duration {
+    let sent = std::time::Instant::now();
+    tokio::time::timeout(std::time::Duration::from_secs(60), send)
+        .await
+        .expect("the gateway answers the presentation within a minute");
+    sent.elapsed()
+}
+
 async fn send_timed_presentation(
     world: &mut SurfaceWorld,
     presentation: Value,
 ) {
-    let sent = std::time::Instant::now();
-    send_presentation(world, presentation, vec![]).await;
-    world.presentation_answer_time = Some(sent.elapsed());
+    let answered = answer_time(send_presentation(world, presentation, vec![])).await;
+    world.presentation_answer_time = Some(answered);
 }
 
 #[when(
@@ -900,9 +909,8 @@ async fn caller_sends_presentation_listing_its_extension_many_times(
         .await;
     let mut message = message_with_presentation(signer.did(), &presentation);
     message["params"]["message"]["extensions"] = json!(vec![AGENT_IDENTITY_CREDENTIAL_URI; times]);
-    let sent = std::time::Instant::now();
-    send_json_request_and_record(world, message, vec![]).await;
-    world.presentation_answer_time = Some(sent.elapsed());
+    let answered = answer_time(send_json_request_and_record(world, message, vec![])).await;
+    world.presentation_answer_time = Some(answered);
 }
 
 #[when(expr = "the caller sends a request with a presentation larger than {int} KiB, of a credential it issued itself")]
@@ -1024,9 +1032,8 @@ async fn caller_sends_binding_presentation_of_credential_with_indistinguishable_
             ("https://vocab.example/nodes", indistinguishable_blank_nodes(count)),
         )
         .await;
-    let sent = std::time::Instant::now();
-    send_binding_presentation(world, presentation).await;
-    world.presentation_answer_time = Some(sent.elapsed());
+    let answered = answer_time(send_binding_presentation(world, presentation)).await;
+    world.presentation_answer_time = Some(answered);
 }
 
 #[when(expr = "the caller sends an MCP tool call with a presentation of {int} credentials it issued itself")]

@@ -831,9 +831,10 @@ async fn exchange_presentation_with_blank_nodes_told_apart_by_its_proof(
         .present_own_credential_addressed_to(&receiver)
         .await;
     crate::bdd_support::presentation_signer::add_blank_nodes_only_its_proof_tells_apart(&mut presentation, count);
-    let sent = std::time::Instant::now();
-    exchange_presentation(world, &agent, &presentation, &audience).await;
-    world.presentation_answer_time = Some(sent.elapsed());
+    let answered =
+        crate::steps::caller_presentation::answer_time(exchange_presentation(world, &agent, &presentation, &audience))
+            .await;
+    world.presentation_answer_time = Some(answered);
 }
 
 #[when(expr = "agent {string} exchanges the identity assertion for a token scoped to audience {string}")]
