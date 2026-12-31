@@ -37,16 +37,13 @@ pub const PUBLISHED_CONTEXTS: [(&str, &str); 3] = [
 const VERIFY_ONLY_CONTEXTS: [(&str, &str); 2] =
     [(CTX_AGENT_IDENTITY_V1_URL, CTX_AGENT_IDENTITY_V1), (CTX_DELEGATION_V1_URL, CTX_DELEGATION_V1)];
 
-/// The credentials context, which [`JsonLiteralTerms`] treats as defining none of the gateway's
-/// JSON literal terms.
-const CREDENTIALS_V2_URL: &str = "https://www.w3.org/ns/credentials/v2";
-
 /// The contexts of other specifications the gateway expands, from the copies `ssi` ships: the
 /// credentials, security, data integrity, status list and DID contexts and those of the signature suites
 /// `ssi` verifies. `ssi` ships others, some of them over 100 KB, which a caller could name many
-/// times to make expansion slow; the gateway carries none of them.
+/// times to make expansion slow; the gateway carries none of them. None defines a term
+/// [`JsonLiteralTerms`] holds.
 const STANDARD_CONTEXTS: [(&str, &str); 11] = [
-    (CREDENTIALS_V2_URL, ssi_contexts::CREDENTIALS_V2),
+    ("https://www.w3.org/ns/credentials/v2", ssi_contexts::CREDENTIALS_V2),
     ("https://www.w3.org/2018/credentials/v1", ssi_contexts::CREDENTIALS_V1),
     ("https://w3id.org/security/v1", ssi_contexts::SECURITY_V1),
     ("https://w3id.org/security/v2", ssi_contexts::SECURITY_V2),
@@ -65,12 +62,6 @@ fn carried_contexts() -> impl Iterator<Item = &'static (&'static str, &'static s
         .iter()
         .chain(VERIFY_ONLY_CONTEXTS.iter())
         .chain(STANDARD_CONTEXTS.iter())
-}
-
-/// Whether the gateway carries the context at `url`, so expanding a document that names it uses
-/// only the terms the gateway knows.
-pub(crate) fn carries_context(url: &str) -> bool {
-    carried_contexts().any(|(carried, _)| *carried == url)
 }
 
 /// Calls `read` with each term the carried contexts define, scoped contexts included, and its definition.
@@ -229,7 +220,11 @@ pub(crate) fn json_literal_terms(url: &str) -> Option<&'static JsonLiteralTerms>
         contexts
             .iter()
             .map(|(url, context)| (*url, json_literal_terms_of(context, &definitions, 0)))
-            .chain([(CREDENTIALS_V2_URL, JsonLiteralTerms::new())])
+            .chain(
+                STANDARD_CONTEXTS
+                    .iter()
+                    .map(|(url, _)| (*url, JsonLiteralTerms::new())),
+            )
             .collect()
     });
     TERMS.get(url)
@@ -284,11 +279,11 @@ mod tests {
             .chain(STANDARD_CONTEXTS.iter())
         {
             assert!(load(url).await, "{url} is carried");
-            assert!(carries_context(url), "{url} is carried");
+            assert!(json_literal_terms(url).is_some(), "{url} is carried");
         }
         for url in ["https://w3id.org/traceability/v1", "https://schema.org/", "https://w3id.org/vaccination/v1"] {
             assert!(!load(url).await, "{url} is not carried");
-            assert!(!carries_context(url), "{url} is not carried");
+            assert!(json_literal_terms(url).is_none(), "{url} is not carried");
         }
     }
 
@@ -467,38 +462,33 @@ mod tests {
             .collect()
     }
 
-    #[tokio::test]
-    async fn the_credentials_context_defines_none_of_the_json_literal_terms() {
-        use ssi_json_ld::Loader;
-        let env = create_signature_environment(None)
-            .await
-            .expect("signature environment");
-        let iri = ssi_json_ld::iref::IriBuf::new(CREDENTIALS_V2_URL.to_string()).expect("an IRI");
-        let document = env
-            .json_ld_loader
-            .load(&iri)
-            .await
-            .expect("the credentials context is built in")
-            .into_document()
-            .to_string();
-        let context: serde_json::Value = serde_json::from_str(&document).expect("JSON");
-        let mut defined = TermDefinitions::new();
-        collect_definitions(
-            context["@context"]
-                .as_object()
-                .expect("one object"),
-            &mut defined,
-        );
-
+    #[test]
+    fn the_standard_contexts_define_none_of_the_json_literal_terms() {
         let json_literal_terms: Vec<String> = PUBLISHED_CONTEXTS
             .iter()
             .chain(VERIFY_ONLY_CONTEXTS.iter())
             .flat_map(|(url, _)| terms_at_any_depth(json_literal_terms(url).expect("built in")))
             .collect();
-
         assert!(json_literal_terms.contains(&"identityFields".to_string()));
-        for term in json_literal_terms {
-            assert!(!defined.contains_key(&term), "the credentials context defines {term}");
+
+        for (url, document) in STANDARD_CONTEXTS {
+            let document: serde_json::Value = serde_json::from_str(document).expect("JSON");
+            let contexts = match &document["@context"] {
+                serde_json::Value::Array(contexts) => contexts.iter().collect(),
+                context => vec![context],
+            };
+            let mut defined = TermDefinitions::new();
+            for context in contexts
+                .into_iter()
+                .filter_map(serde_json::Value::as_object)
+            {
+                collect_definitions(context, &mut defined);
+            }
+
+            assert!(!defined.is_empty(), "{url} defines terms");
+            for term in &json_literal_terms {
+                assert!(!defined.contains_key(term), "{url} defines {term}");
+            }
         }
     }
 
@@ -509,7 +499,7 @@ mod tests {
 
         assert_eq!(identity.get("identityFields"), Some(&TermValue::JsonLiteral));
         assert_eq!(delegation_v1.get("delegatedBy"), None, "the delegation context makes it a node");
-        assert_eq!(json_literal_terms("https://w3id.org/security/data-integrity/v2"), None);
+        assert_eq!(json_literal_terms("https://context.example/v1"), None, "not carried");
     }
 
     /// `scripts/check-published-contexts.sh` compares each published context with the file at its

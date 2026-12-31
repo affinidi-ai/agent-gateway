@@ -1876,8 +1876,7 @@ data integrity, multikey, Ed25519 2020, JWS 2020, status list 2021 and DID conte
 under a term the gateway's own contexts declare a JSON literal
 (`"@type": "@json"`, such as `identityFields` or a workload binding's caller `fields`) is data that
 is signed as written, so an `@context` key inside it is not a context and is accepted. That holds
-only for a term every one of the gateway's contexts that defines it declares a JSON literal, and
-not below a context the gateway does not carry, whose terms it cannot know.
+only for a term every one of the gateway's contexts that defines it declares a JSON literal.
 
 Only proof formats verified by this canonicalisation are left to `ssi`, on a presentation and on
 each credential in it: `eddsa-rdfc-2022`, `eddsa-2022`, `ecdsa-rdfc-2019`, `Ed25519Signature2018`,

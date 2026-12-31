@@ -633,18 +633,17 @@ fn names_its_contexts_only(json: &Value) -> bool {
 /// values than are left of `allowance`, a key longer than [`MAX_EXPANDED_KEY_BYTES`], or nesting
 /// deeper than [`MAX_EXPANDED_DEPTH`]. What it reads is taken from `allowance`. A value
 /// under a term that the contexts `json` names declare a JSON literal (`"@type": "@json"`) is data
-/// JSON-LD does not expand, so nothing inside it counts. Below a context the gateway does not carry,
-/// whose terms are unknown, no value counts as data.
+/// JSON-LD does not expand, so nothing inside it counts.
 fn unexpandable(
     json: &Value,
     allowance: &mut ExpansionAllowance,
 ) -> Option<Unexpandable> {
-    unexpandable_under(json, Some(&super::context::JsonLiteralTerms::new()), allowance, MAX_EXPANDED_DEPTH)
+    unexpandable_under(json, &super::context::JsonLiteralTerms::new(), allowance, MAX_EXPANDED_DEPTH)
 }
 
 fn unexpandable_under(
     json: &Value,
-    literal_terms: Option<&super::context::JsonLiteralTerms>,
+    literal_terms: &super::context::JsonLiteralTerms,
     left: &mut ExpansionAllowance,
     levels_left: usize,
 ) -> Option<Unexpandable> {
@@ -661,7 +660,7 @@ fn unexpandable_under(
     };
     match json {
         Value::Object(object) => {
-            let mut active = literal_terms.map(std::borrow::Cow::Borrowed);
+            let mut active = std::borrow::Cow::Borrowed(literal_terms);
             if let Some(contexts) = object.get("@context") {
                 let urls = match contexts {
                     Value::String(url) => vec![url.as_str()],
@@ -682,22 +681,13 @@ fn unexpandable_under(
                     return Some(Unexpandable::TooManyContexts);
                 };
                 left.contexts = contexts;
-                if !urls
-                    .iter()
-                    .all(|url| super::context::carries_context(url))
-                {
-                    return Some(Unexpandable::UnknownContext);
-                }
                 for url in urls {
-                    active = match (active, super::context::json_literal_terms(url)) {
-                        (Some(mut terms), Some(named)) => {
-                            terms
-                                .to_mut()
-                                .extend(named.clone());
-                            Some(terms)
-                        }
-                        _ => None,
+                    let Some(named) = super::context::json_literal_terms(url) else {
+                        return Some(Unexpandable::UnknownContext);
                     };
+                    active
+                        .to_mut()
+                        .extend(named.clone());
                 }
             }
             object
@@ -707,17 +697,14 @@ fn unexpandable_under(
                     if key.len() > MAX_EXPANDED_KEY_BYTES {
                         return Some(Unexpandable::LongKey);
                     }
-                    let Some(active) = active.as_deref() else {
-                        return unexpandable_under(value, None, left, levels_left);
-                    };
                     match active.get(key) {
                         Some(TermValue::JsonLiteral) => None,
                         Some(TermValue::Scoped(scoped)) => {
-                            let mut inner = active.clone();
+                            let mut inner = active.clone().into_owned();
                             inner.extend(scoped.clone());
-                            unexpandable_under(value, Some(&inner), left, levels_left)
+                            unexpandable_under(value, &inner, left, levels_left)
                         }
-                        None => unexpandable_under(value, Some(active), left, levels_left),
+                        None => unexpandable_under(value, &active, left, levels_left),
                     }
                 })
         }
@@ -3484,21 +3471,6 @@ mod tests {
     }
 
     #[test]
-    fn a_context_under_a_json_term_counts_below_a_context_the_gateway_does_not_carry() {
-        let inline = json!({ "@context": { "term": "https://vocab.example/term" } });
-        let identity = crate::identity::ssi::context::CTX_AGENT_IDENTITY_URL;
-
-        assert!(!names_its_contexts_only(&json!({
-            "@context": ["https://www.w3.org/ns/credentials/v2", identity, "https://w3id.org/security/data-integrity/v2"],
-            "identityFields": inline,
-        })));
-        assert!(!names_its_contexts_only(&json!({
-            "@context": ["https://w3id.org/security/data-integrity/v2"],
-            "credentialSubject": { "@context": identity, "identityFields": inline },
-        })));
-    }
-
-    #[test]
     fn receivers_are_not_read_from_more_proofs_than_a_presentation_may_carry() {
         let proof = json!({ "domain": "https://gateway.example" });
         let naming = |proofs: usize| presentation_domains(&json!({ "proof": vec![proof.clone(); proofs] }));
@@ -3609,6 +3581,20 @@ mod tests {
         });
 
         assert_eq!(unexpandable(&credential, &mut { EXPANSION_ALLOWANCE }), None);
+    }
+
+    #[test]
+    fn json_literal_data_is_not_counted_wherever_a_standard_context_is_named() {
+        let identity = crate::identity::ssi::context::CTX_AGENT_IDENTITY_URL;
+        let integrity = "https://w3id.org/security/data-integrity/v2";
+        for contexts in [[integrity, identity], [identity, integrity]] {
+            let credential = json!({
+                "@context": contexts,
+                "credentialSubject": { "identityFields": nested_in("claim", 60) },
+            });
+
+            assert_eq!(unexpandable(&credential, &mut { EXPANSION_ALLOWANCE }), None, "{contexts:?}");
+        }
     }
 
     #[tokio::test]
