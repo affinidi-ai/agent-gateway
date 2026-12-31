@@ -16,6 +16,28 @@ pub struct OutboundSurfaceState {
     pub identity_rules_engine: Option<Arc<crate::proxy::RulesEngine>>,
     /// Identity selector with compiled JSON schema (for schema validation and x-identity field extraction).
     pub identity_selector: Option<Arc<crate::identity::IdentitySelector>>,
+    /// The surface's identity engines did not compile: a Transit Point that
+    /// relies on them refuses its requests.
+    pub identity_unavailable: bool,
+}
+
+impl OutboundSurfaceState {
+    /// `engines` is `None` when they could not be compiled.
+    pub fn new(
+        surface: Arc<crate::config::agent_surface::AgentSurface>,
+        engines: Option<crate::proxy::CompiledIdentityEngines>,
+    ) -> Self {
+        let identity_unavailable = engines.is_none();
+        let (identity_rules_engine, identity_selector) = engines
+            .map(|engines| (engines.rules_engine, engines.selector))
+            .unwrap_or_default();
+        Self {
+            surface,
+            identity_rules_engine,
+            identity_selector,
+            identity_unavailable,
+        }
+    }
 }
 
 /// Application state passed to every outbound request handler.

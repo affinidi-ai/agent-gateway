@@ -29,6 +29,7 @@ import { extensionValidationDefinition } from './extension-validation/definition
 import { extensionRulesDefinition } from './extension-rules/definition';
 import { targetVariantDefinition } from './target-variant/definition';
 import { callerAuthDefinition } from './caller-auth/definition';
+import { gatewayTokensDefinition } from './gateway-tokens/definition';
 import { credentialDelegationDefinition } from './credential-delegation/definition';
 import { workloadBindingDefinition } from './workload-binding/definition';
 import { mcpToolGatingDefinition } from './mcp-tool-gating/definition';
@@ -65,6 +66,7 @@ registry.register(extensionValidationDefinition);
 registry.register(extensionRulesDefinition);
 registry.register(targetVariantDefinition);
 registry.register(callerAuthDefinition);
+registry.register(gatewayTokensDefinition);
 registry.register(credentialDelegationDefinition);
 registry.register(workloadBindingDefinition);
 

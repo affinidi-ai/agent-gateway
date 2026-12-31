@@ -339,6 +339,148 @@ Per-connection controls:
 CRUD is `/v1/sts/clients` (admin-only, RBAC `StsClientsView/Edit/Delete` in
 `src/rbac/mod.rs`) via `create_sts_client_router`.
 
+## Workload Authorization Grants
+
+The MCP issuer (`sts.mcp_issuer`, see
+[MCP Resource Authorization](MCP_METADATA.md#mcp-resource-authorization)) also accepts
+Workload Authorization Grants (`draft-carleton-workload-authz-grant-02`, an exploratory
+individual draft), in `src/sts/workload_grant.rs`. An agent platform, the workload issuer,
+signs a short-lived JWT whose JOSE `typ` is `oauth-wag+jwt` naming one of its agents in `sub`. The
+agent posts it to the MCP issuer's token endpoint with
+`grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`, the grant in `assertion` and the
+MCP Access Point in `resource`, and authenticates no client: a grant sent with a client secret
+or an `Authorization` header is refused with `invalid_request`, and a `client_id` alone is
+ignored. `/oauth2/token` does not accept grants. While grants are turned on, the MCP issuer's metadata lists
+`urn:ietf:params:oauth:grant-profile:wag` in `authorization_grant_profiles_supported`.
+
+Grants are turned on by the `workload_authorization_grants` feature flag (Settings › Admin ›
+Feature Flags), default off and read from the system settings on every request
+(`grants_enabled`). While it is off, the token endpoint routes every `jwt-bearer` request as it
+did before grants existed (a grant, with no client authentication, is `401 invalid_client`), the
+MCP issuer's metadata does not list the grant profile, and the tokens already issued for grants
+reach no surface, so turning it off acts at once. Workload issuers stay stored, and the
+`/v1/sts/workload-issuers` API keeps working, so registrations can be prepared before the flag is
+turned on.
+
+A `jwt-bearer` request at the MCP issuer is checked as a grant when its assertion's `typ` is
+`oauth-wag+jwt`, compared as a media type, and also when the request authenticates no client and
+the assertion is not typed as an ID-JAG, since redeeming an ID-JAG always authenticates a client.
+The checks run in this order:
+
+1. **Issuer.** `resource` must be a canonical https URL (`invalid_target`). The grant's `iss`,
+   compared exactly, the registration's required claim, when it has one, and a `resource` its
+   `allowed_resources` lists pick the one workload issuer the grant belongs to. A tenant's
+   workload issuer is left out once another tenant serves the `resource`.
+2. **Signature.** Only the keys that workload issuer lists verify the grant (its `jwks_source`,
+   static or a fetched `jwks_uri`, through the JWT verifier caller authentication uses, with its
+   60 second leeway on `exp` and `nbf`), and its `aud` must be the MCP issuer alone, as a string
+   or a one-item array.
+3. **Type and claims.** A grant whose header has no `typ`, or `typ: JWT`, is accepted only from a
+   workload issuer with `accept_untyped_grants`, and one typed as any other kind of token never
+   is. It needs `sub`, `jti`, `iat` (no more than 60 seconds ahead) and an `exp` no further away
+   than `sts.id_jag_max_lifetime_secs` (900 seconds by default), and must still carry the
+   required claim.
+
+Until the signature is verified, every refusal the registrations decide is the same
+`invalid_grant`: an unregistered issuer, a claim or `resource` no registration accepts, two that
+accept it, and a signature, `aud`, `exp` or `nbf` that fails. So a caller without a grant the
+platform signed cannot learn which platforms are registered from the answer, though response
+times can differ. The log says which it was.
+
+4. **Scope.** A requested `scope` must be within the grant's `scope`, when it has one, and the
+   workload issuer's `allowed_scopes` (`invalid_scope`). Without one, the token gets the grant's
+   scopes the issuer allows, or every scope the issuer allows when the grant has none.
+5. **Policy.** The gateway policy decides, as for every issuance, with `input.sts.grant` set to
+   `workload_authorization_grant`, `input.sts.client_id` `null`, and
+   `input.sts.workload` holding the workload issuer's `issuer_id`, the grant's `iss` and `sub`,
+   and its `claims` without `nickname`, which never decides access. A deny is `invalid_grant`
+   with the policy's `deny_reason`, since there is no client to be unauthorized.
+6. **Once.** A grant already recorded as redeemed is `invalid_grant`, read before a token is
+   signed, so a replay costs no signature. That read only saves a signature: a store that cannot
+   be read (a DynamoDB table without `dynamodb:GetItem`, for example) logs a warning and leaves
+   the decision to the record below. The token is then signed, and only once it is the
+   grant recorded as redeemed under its `iss`, `sub` and `jti`, so it is spent whichever
+   registration matched it, in the MCP replay store
+   (`sts.mcp_replay`), in its own namespace (`workload-grant`, or the `StsWorkloadGrant` item
+   type on DynamoDB), until 60 seconds after its `exp`. That record is atomic: of two
+   redemptions at once, one gets the token and the other `invalid_grant`, its signed token
+   discarded. A grant refused earlier, or whose token could not be signed (a trust agent that
+   cannot be reached, for example), is not recorded and can be presented again. A record that
+   fails is `server_error`, and no token is returned.
+
+The issued `at+jwt` names the MCP issuer as `iss` and the resource as `aud`. Its `sub` is
+`urn:affinidi:mcp:workload:` and the SHA-256 of the JCS array `[tenant, iss, sub, claim]`, where
+`tenant` is the workload issuer's owning tenant and `claim` is `[name, value]` of its required
+claim, each `null` when it has none. No user subject has that prefix (a user's is
+`urn:affinidi:mcp:subject:`), so whoever registers a workload issuer cannot sign a grant that
+reaches a user's consents or delegated credentials, even for the issuer and `sub` of that user's
+identity provider. Agents of two tenants, or of two platforms sharing one issuer, never share a
+subject, and an issuer deleted and registered again by the same tenant names its agents as before.
+It carries the grant's own `iss` and `sub` in `workload`, and
+`workload_issuer_id` in place of `connection_id`: an MCP Access Point accepts the token only
+while that workload issuer exists and its tenant may reach the Access Point, as for an STS
+client's token (see [Tenant check of STS tokens](SOURCE_AUTH.md#tenant-check-of-sts-tokens)).
+It has no `client_id` and no `act`. An MCP Access Point whose inbound identity is `from_jwt_claim`
+with `claim: "sub"` gives each agent a DID of its own from that subject (see
+[`from_jwt_claim`](SOURCE_AUTH.md#from_jwt_claim)). Its lifetime is the STS default (300 seconds), capped by the
+workload issuer's `max_ttl_secs` and the STS maximum, and is not cut to the grant's `exp`: a
+grant may live 45 seconds and its agent still needs a usable token. No refresh token is issued.
+
+Each refusal's `error_description` says who must act, except a gateway policy deny, which carries
+the policy's own reason; no `error_uri` is sent. The gateway logs
+each refusal at `info` (`sts_audit`) with the error and the grant's unverified `iss`, `sub` and
+`jti`, never the grant.
+
+A grant names no client, so the token endpoint throttle counts it by source alone, and only
+while `failed_attempts_only` is `false`. A refused grant is not a failed client authentication: a
+grant's signature cannot be guessed as a client secret can, and a platform's agents often reach
+the gateway from a few shared addresses, so counting refusals would let one agent lock the
+others out.
+
+### Workload issuers
+
+A workload issuer (`src/sts/workload_issuers.rs`) is one registered agent platform, stored in
+`<storage_base>/sts_workload_issuers` and managed through `/v1/sts/workload-issuers` with the
+`workload_issuers.*` permissions (see [`RBAC.md`](RBAC.md#workload-issuers)):
+
+```json
+{
+  "name": "Claude Managed Agents",
+  "issuer": "https://identity.anthropic.com/issuers/iss_abc",
+  "jwks_source": { "type": "remote", "jwks_uri": "https://identity.anthropic.com/issuers/iss_abc/jwks.json" },
+  "allowed_resources": ["https://gateway.example/mcp/alpha"],
+  "allowed_scopes": ["tickets:read"],
+  "max_ttl_secs": 300
+}
+```
+
+- `issuer` is a canonical https URL; `jwks_source` is `static` with at least one key, or
+  `remote` with an https `jwks_uri`, vetted on save as a JWT verification strategy's is.
+- `required_claim` (`{ "name": "tenant", "value": "org_1" }`) picks out one customer of an
+  issuer several share, such as Claude Tag's `https://identity.anthropic.com/agents`; without
+  it, every grant the issuer signs is accepted. It cannot name `iss`, `sub`, `aud`, `exp`,
+  `iat`, `nbf`, `jti`, `scope` or `nickname`.
+- `accept_untyped_grants` (default `false`) accepts this issuer's grants whose header has no
+  `typ` or `typ: JWT`, for a platform that does not type its grants as the draft requires, such
+  as Claude Tag, whose documentation names no `typ`. Explicit typing stops a token the platform
+  signed for another purpose from being presented as a grant; without it, the grant's `aud`,
+  which must name this MCP issuer alone, does that job, along with single use and a limit on the
+  grant's whole lifetime: an untyped grant whose `exp` is more than
+  `sts.id_jag_max_lifetime_secs` after its `iat` is refused. A `typ` that is not a string counts
+  as another kind of token and is refused.
+  Turn it on only for a platform whose issuer signs nothing but agent tokens.
+- `allowed_resources` lists 1 to 64 canonical https resources; a tenant's workload issuer cannot
+  list one another tenant serves. `allowed_scopes` lists up to 128 scopes.
+- Two workload issuers that could accept the same token request cannot both be saved (`409`).
+  One whose tenant can no longer reach the shared resource does not count.
+  One issuer URL may be registered more than once when the registrations list no resource in
+  common, or every one of them requires the same claim with a different value. A request is
+  matched by the grant's issuer, its required claim and the `resource` asked for, so tenants
+  register a shared platform for their own resources without seeing each other. Registrations
+  that share a resource, such as one no tenant owns, still need the claim.
+- A workload issuer has no secret, and nothing authenticates as it. Deleting it refuses its
+  agents' grants at once and the tokens already issued for them wherever they are presented.
+
 ## Token-endpoint throttle
 
 In `src/sts/throttle.rs`: `POST /oauth2/token` is rate-limited per client id from
@@ -398,7 +540,13 @@ reference (required — a tag-filtered dropdown of Secrets-store entries,
 defaulting to those tagged `sts` with a toggle to show all, reusing the shared
 `SecretSelector`), allowed audiences/scopes/subject-token-types,
 `allowed_subject_audiences`, the TTL cap, and the ID-JAG / impersonation toggles.
-The dashboard's permission gating depends on `GET /v1/permissions` enumerating
+The same page's **Workload Issuers** tab lists the workload issuers and opens an editor for
+one (`/workload-issuers/new`, `/workload-issuers/:id`), gated by the `workload_issuers.*`
+permissions and shown only while the `workload_authorization_grants` feature flag is on; it offers as resources the ones the surfaces' MCP Access Points and Transit Points
+declare. The Surface Builder's **Gateway Tokens (STS/WAG)** element protects an MCP Access Point
+with the MCP issuer (`mcp_http.authorization`): its resource is the URL an STS client's
+`allowed_audiences` or a workload issuer's `allowed_resources` lists, its panel shows which of
+them may get a token, and the arrow it docks on takes it or a Caller Context, not both. The dashboard's permission gating depends on `GET /v1/permissions` enumerating
 `sts_clients.view/edit/delete` (in `src/auth_manager/permissions.rs`) — a new
 `Feature` must be added there as well as to the RBAC defaults, or the tab stays
 hidden even for administrators.
@@ -423,3 +571,8 @@ fail-closed-client assertions; steps in `tests/surface_bdd/steps/sts.rs`).
   grant type.
 - **No dashboard editor for `trust_check_list`.** A client's `trust_check_list`
   is configured via the JSON API only.
+- **Workload issuers cannot be moved to another tenant,** and have no Trust Check list. Delete
+  one and create it again under the other tenant: the tokens issued for the old record stop
+  being accepted, and its agents get new ones from their next grant.
+- **A workload issuer's keys come from a static key set or a `jwks_uri`.** The gateway does not
+  find them through the issuer's own metadata; give the `jwks_uri` that metadata names.

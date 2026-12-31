@@ -111,6 +111,9 @@ pub struct SurfaceConfigBuilder {
     /// `sts.id_jag_max_lifetime_secs` in `gateway.json`: the longest remaining lifetime an
     /// ID-JAG presented for redemption may have.
     pub sts_id_jag_max_lifetime_secs: Option<u64>,
+    /// `sts.mcp_issuer` in `gateway.json`, with the inbound listener published at
+    /// [`PROTECTED_RESOURCE_PUBLIC_ORIGIN`], the https origin the issuer must use.
+    pub mcp_issuer: bool,
     pub didwebvh_identity: Option<DidWebVhIdentityFixture>,
     pub caller_trust_check_list: Vec<serde_json::Value>,
     pub trust_recorder_entries: Vec<serde_json::Value>,
@@ -405,6 +408,7 @@ impl Default for SurfaceConfigBuilder {
             transit_token_max_lifetime_secs: None,
             didauth_requests_per_minute: None,
             sts_id_jag_max_lifetime_secs: None,
+            mcp_issuer: false,
             didwebvh_identity: None,
             caller_trust_check_list: Vec::new(),
             trust_recorder_entries: Vec::new(),
@@ -602,6 +606,7 @@ pub struct SurfaceTransitPointConfig {
     /// The managed agent's identity is the DID of the API key the Transit
     /// Point's caller presented (`from_api_key` with no `api_key_id`).
     pub identity_from_caller_api_key: bool,
+    pub managed_identity_schema_invalid: bool,
     /// The managed agent's identity is the DID of this claim of the JWT the
     /// Transit Point's caller presented (`from_jwt_claim`).
     pub identity_from_jwt_claim: Option<String>,
@@ -653,6 +658,7 @@ impl SurfaceTransitPointConfig {
             per_caller_rate_limit_per_minute: None,
             inject_vp: false,
             identity_from_caller_api_key: false,
+            managed_identity_schema_invalid: false,
             identity_from_jwt_claim: None,
             identity_from_caller_certificate: false,
             bound_caller_claims: Vec::new(),

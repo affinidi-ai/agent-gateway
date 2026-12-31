@@ -132,6 +132,9 @@ def gateway_config(args: argparse.Namespace, inbound: str, outbound: str) -> dic
         'connection_points_did': gateway['routes']['connection_points_did'],
         'api': gateway['routes']['api'],
     }
+    # The example's MCP issuer names one of the listeners replaced above, so the gateway
+    # would refuse it; the suite needs no MCP issuer.
+    gateway.get('sts', {}).pop('mcp_issuer', None)
     return gateway
 
 

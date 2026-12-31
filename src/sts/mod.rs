@@ -11,6 +11,8 @@
 //! - [`token_exchange`] — pure RFC 8693 validation, `act` chain, claim building.
 //! - [`id_jag`] — ID-JAG issue + redeem (`draft-ietf-oauth-identity-assertion-authz-grant`).
 //! - [`handlers`] — axum token endpoint, discovery, JWKS.
+//! - [`workload_grant`] — Workload Authorization Grant redemption at the MCP issuer.
+//! - [`workload_issuers`] — the registered issuers of those grants, and their store.
 
 pub mod admin;
 pub mod client;
@@ -27,3 +29,6 @@ pub mod token_exchange;
 pub mod token_origin;
 pub mod trust_check;
 pub mod types;
+pub mod workload_grant;
+pub mod workload_issuer_admin;
+pub mod workload_issuers;

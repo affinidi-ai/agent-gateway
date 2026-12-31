@@ -118,15 +118,36 @@ pub struct GatewayStsTokenOrigins {
     vc_issuer: Arc<crate::identity::VCIssuer>,
     mcp_issuer: Option<String>,
     clients: Option<Arc<dyn crate::sts::store::StsClientStorage>>,
+    workload_issuers: Option<Arc<dyn crate::sts::workload_issuers::WorkloadIssuerStorage>>,
+    workload_grants: fn() -> bool,
 }
 
 impl GatewayStsTokenOrigins {
+    /// These origins with grants read as turned on or off by `enabled`.
+    #[cfg(test)]
+    fn with_workload_grants(
+        self,
+        enabled: fn() -> bool,
+    ) -> Self {
+        Self {
+            workload_grants: enabled,
+            ..self
+        }
+    }
+
     pub fn new(
         vc_issuer: Arc<crate::identity::VCIssuer>,
         mcp_issuer: Option<String>,
         clients: Option<Arc<dyn crate::sts::store::StsClientStorage>>,
+        workload_issuers: Option<Arc<dyn crate::sts::workload_issuers::WorkloadIssuerStorage>>,
     ) -> Self {
-        Self { vc_issuer, mcp_issuer, clients }
+        Self {
+            vc_issuer,
+            mcp_issuer,
+            clients,
+            workload_issuers,
+            workload_grants: crate::sts::workload_grant::grants_enabled,
+        }
     }
 }
 
@@ -150,6 +171,21 @@ impl StsTokenOrigins for GatewayStsTokenOrigins {
                 == issuer;
         if !ours {
             return Ok(TokenOrigin::Elsewhere);
+        }
+        if claims
+            .get(CONNECTION_ID_CLAIM)
+            .is_none()
+            && claims
+                .get(crate::sts::workload_grant::WORKLOAD_ISSUER_ID_CLAIM)
+                .is_some()
+        {
+            if !(self.workload_grants)() {
+                return Ok(TokenOrigin::UnknownConnection);
+            }
+            let Some(issuers) = &self.workload_issuers else {
+                anyhow::bail!("the workload issuer store is unavailable");
+            };
+            return workload_issuer_origin(issuers.as_ref(), claims).await;
         }
         let Some(clients) = &self.clients else {
             anyhow::bail!("the STS managed connection store is unavailable");
@@ -180,10 +216,66 @@ async fn connection_origin(
     )
 }
 
+/// The origin of a token issued for a workload authorization grant: the
+/// tenant of the workload issuer it names, while that issuer exists.
+async fn workload_issuer_origin(
+    issuers: &dyn crate::sts::workload_issuers::WorkloadIssuerStorage,
+    claims: &Value,
+) -> anyhow::Result<TokenOrigin> {
+    let Some(id) = claims
+        .get(crate::sts::workload_grant::WORKLOAD_ISSUER_ID_CLAIM)
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+    else {
+        return Ok(TokenOrigin::UnknownConnection);
+    };
+    Ok(match issuers.get(id).await? {
+        Some(issuer) => TokenOrigin::Connection { tenant_id: issuer.tenant_id },
+        None => TokenOrigin::UnknownConnection,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn a_workload_grants_token_reaches_what_its_workload_issuer_reaches() {
+        use crate::sts::workload_grant::WORKLOAD_ISSUER_ID_CLAIM;
+        use crate::sts::workload_issuers::{FileSystemWorkloadIssuerStore, WorkloadIssuerStorage};
+
+        let temp = tempfile::tempdir().unwrap();
+        let store = FileSystemWorkloadIssuerStore::new(temp.path().join("wi"))
+            .await
+            .unwrap();
+        let tenant_issuer = store
+            .create(crate::sts::workload_issuers::WorkloadIssuer {
+                id: String::new(),
+                tenant_id: Some("tenant-a".into()),
+                ..crate::sts::workload_issuers::tests::workload_issuer()
+            })
+            .await
+            .unwrap();
+        let origin = |id: &str| {
+            let store = &store;
+            let claims = json!({ WORKLOAD_ISSUER_ID_CLAIM: id });
+            async move {
+                workload_issuer_origin(store, &claims)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(origin(&tenant_issuer.id).await, connection(Some("tenant-a")));
+        assert_eq!(origin("gone").await, TokenOrigin::UnknownConnection);
+        assert_eq!(origin("").await, TokenOrigin::UnknownConnection);
+
+        store
+            .delete(&tenant_issuer.id)
+            .await
+            .unwrap();
+        assert_eq!(origin(&tenant_issuer.id).await, TokenOrigin::UnknownConnection);
+    }
 
     fn connection(tenant: Option<&str>) -> TokenOrigin {
         TokenOrigin::Connection {
@@ -317,7 +409,7 @@ mod tests {
             .unwrap();
         let mcp_issuer = "https://gw.example/api/oauth2/mcp";
         let (clients, ids) = store_with(&[("alpha", Some("tenant-a"))]).await;
-        let origins = GatewayStsTokenOrigins::new(vc_issuer, Some(mcp_issuer.to_string()), Some(clients));
+        let origins = GatewayStsTokenOrigins::new(vc_issuer, Some(mcp_issuer.to_string()), Some(clients), None);
         for issuer in [gateway_did.as_str(), mcp_issuer] {
             assert_eq!(
                 origins
@@ -341,6 +433,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_grants_token_reaches_no_surface_once_grants_are_turned_off() {
+        use crate::sts::workload_grant::WORKLOAD_ISSUER_ID_CLAIM;
+        use crate::sts::workload_issuers::{FileSystemWorkloadIssuerStore, WorkloadIssuerStorage};
+
+        let (vc_issuer, _dir) = crate::identity::test_helpers::test_vc_issuer().await;
+        let temp = tempfile::tempdir().unwrap();
+        let store = FileSystemWorkloadIssuerStore::new(temp.path().join("wi"))
+            .await
+            .unwrap();
+        let issuer = store
+            .create(crate::sts::workload_issuers::WorkloadIssuer {
+                id: String::new(),
+                ..crate::sts::workload_issuers::tests::workload_issuer()
+            })
+            .await
+            .unwrap();
+        let mcp_issuer = "https://gw.example/api/oauth2/mcp";
+        let claims = json!({"iss": mcp_issuer, WORKLOAD_ISSUER_ID_CLAIM: issuer.id});
+        let origins =
+            GatewayStsTokenOrigins::new(Arc::new(vc_issuer), Some(mcp_issuer.to_string()), None, Some(Arc::new(store)));
+
+        let on = origins.with_workload_grants(|| true);
+        assert_eq!(
+            on.origin(&claims)
+                .await
+                .unwrap(),
+            connection(None)
+        );
+        let off = on.with_workload_grants(|| false);
+        assert_eq!(
+            off.origin(&claims)
+                .await
+                .unwrap(),
+            TokenOrigin::UnknownConnection
+        );
+    }
+
+    #[tokio::test]
     async fn without_a_connection_store_only_tokens_of_other_issuers_have_an_origin() {
         let (vc_issuer, _dir) = crate::identity::test_helpers::test_vc_issuer().await;
         let vc_issuer = Arc::new(vc_issuer);
@@ -349,7 +479,7 @@ mod tests {
             .await
             .unwrap();
         let mcp_issuer = "https://gw.example/api/oauth2/mcp";
-        let origins = GatewayStsTokenOrigins::new(vc_issuer, Some(mcp_issuer.to_string()), None);
+        let origins = GatewayStsTokenOrigins::new(vc_issuer, Some(mcp_issuer.to_string()), None, None);
         for issuer in [gateway_did.as_str(), mcp_issuer] {
             let error = origins
                 .origin(&json!({"iss": issuer, "client_id": "alpha"}))

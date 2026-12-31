@@ -90,3 +90,20 @@ test('hides Payments from callers without payments.view, even with agent-pay on'
 
   expect(screen.queryByTestId('nav-payments')).not.toBeInTheDocument();
 });
+
+test('shows Credentials to a workload-issuers-only caller only while the grants flag is on', () => {
+  mockPermissions = { 'workload_issuers.view': true };
+
+  mockFlags = { workload_authorization_grants: true };
+  const { unmount } = render(
+    <MemoryRouter>
+      <Sidebar />
+    </MemoryRouter>
+  );
+  expect(screen.getByTestId('nav-credentials')).toHaveAttribute('href', '/credentials');
+  unmount();
+
+  mockFlags = {};
+  renderSidebar();
+  expect(screen.queryByTestId('nav-credentials')).not.toBeInTheDocument();
+});

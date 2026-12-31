@@ -1,7 +1,12 @@
 import React from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { useApp } from '../context/AppContext';
-import { agentPayEnabled, connectionsPermissions } from '../utils/featureFlags';
+import {
+  agentPayEnabled,
+  connectionsPermissions,
+  credentialsPermissions,
+  workloadGrantsEnabled,
+} from '../utils/featureFlags';
 import { usePermissions } from '../context/PermissionsContext';
 import { runNavGuard } from '../utils/navGuard';
 const Sidebar: React.FC = () => {
@@ -54,11 +59,7 @@ const Sidebar: React.FC = () => {
       label: 'Credentials',
       icon: 'fa-id-card',
       path: '/credentials',
-      permissionsAny: [
-        'settings.view',
-        'credential_providers.view',
-        'delegation_vault.view',
-      ] as const,
+      permissionsAny: credentialsPermissions(workloadGrantsEnabled(state.settings)),
     },
     {
       id: 'policies',

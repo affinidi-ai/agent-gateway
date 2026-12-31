@@ -457,6 +457,7 @@ const SPA_RESERVED_TOP_LEVEL: &[&str] = &[
     "tasks",
     "trust-registries",
     "users",
+    "workload-issuers",
     "x402payments",
 ];
 

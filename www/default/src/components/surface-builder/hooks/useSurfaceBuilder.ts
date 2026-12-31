@@ -347,6 +347,7 @@ export function useSurfaceBuilder<T extends SurfaceBuilderState>(
     getBaseSurface?: () => BaseSurfaceView | undefined;
   }
 ) {
+  const getBaseSurface = options?.getBaseSurface;
   const {
     state,
     set: setState,
@@ -429,6 +430,10 @@ export function useSurfaceBuilder<T extends SurfaceBuilderState>(
   const handleDrop = useCallback(
     (type: SurfaceNodeType, context?: DropContext) => {
       const def = registry.get(type);
+      if (def?.baseViewOnly && getBaseSurface?.()) {
+        showToast('error', def.baseViewOnly);
+        return;
+      }
       const dropTarget = def?.dropMode ?? 'canvas';
       const defaultConfig = defaultConfigFor(type);
 
@@ -542,7 +547,7 @@ export function useSurfaceBuilder<T extends SurfaceBuilderState>(
         context?.onCreated?.(id);
       }
     },
-    [setState, commit]
+    [setState, commit, getBaseSurface]
   );
 
   const handleNodeClick = useCallback(
@@ -653,10 +658,16 @@ export function useSurfaceBuilder<T extends SurfaceBuilderState>(
       if (drops.length === 0) return [];
       const createdIds: string[] = [];
       const errors: string[] = [];
+      const inVariantView = !!getBaseSurface?.();
       setState(prev => {
         let nodes = prev.nodes;
         let lastSelected: string | null = prev.selectedNodeId;
         for (const d of drops) {
+          const refusal = inVariantView ? registry.get(d.type)?.baseViewOnly : undefined;
+          if (refusal) {
+            errors.push(refusal);
+            continue;
+          }
           const attempt = attemptEdgeDrop(nodes, d.type, {
             edgeSourceId: d.ctx.edgeSourceId,
             edgeTargetId: d.ctx.edgeTargetId,
@@ -686,11 +697,17 @@ export function useSurfaceBuilder<T extends SurfaceBuilderState>(
       for (const reason of errors) showToast('error', reason);
       return createdIds;
     },
-    [setState, commit]
+    [setState, commit, getBaseSurface]
   );
 
   const handleNodeRemove = useCallback(
     (nodeId: string) => {
+      const type = stateRef.current.nodes.find(n => n.id === nodeId)?.type;
+      const refusal = type ? registry.get(type)?.baseViewOnly : undefined;
+      if (refusal && getBaseSurface?.()) {
+        showToast('error', refusal);
+        return;
+      }
       setState(prev => {
         const removedNode = prev.nodes.find(n => n.id === nodeId);
         if (!removedNode) return prev;
@@ -763,7 +780,7 @@ export function useSurfaceBuilder<T extends SurfaceBuilderState>(
       });
       commit();
     },
-    [setState, commit]
+    [setState, commit, getBaseSurface]
   );
 
   const handleCloseConfig = useCallback(() => {

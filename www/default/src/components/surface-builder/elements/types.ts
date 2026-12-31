@@ -431,6 +431,12 @@ export interface NodeDefinition {
   deletable?: boolean;
 
   /**
+   * Set for a surface-wide setting only the base view edits: a variant view
+   * refuses adding or removing the element with this message.
+   */
+  baseViewOnly?: string;
+
+  /**
    * Initial config object stamped onto a freshly-dropped node. Defaults to
    * `{}`. Override when an element needs a sensible starting state (e.g.
    * `target` ships with a placeholder endpoint, `identity` ships with an

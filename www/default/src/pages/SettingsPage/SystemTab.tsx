@@ -463,6 +463,28 @@ const SystemTab: React.FC<SystemTabProps> = ({
                   featureFlags={featureFlags}
                   updateSettings={updateSettings}
                 />
+                <FeatureFlagRow
+                  flag="workload_authorization_grants"
+                  // Default off when unset — must be explicit `true` to turn on.
+                  checked={featureFlags.workload_authorization_grants === true}
+                  disabled={isSubmitting}
+                  description={
+                    <>
+                      Accepts Workload Authorization Grants, the short-lived credentials agent
+                      platforms such as Claude Managed Agents sign for their agents, at the
+                      gateway&apos;s MCP issuer, and shows the <code>Workload Issuers</code> tab
+                      under <code>Credentials</code>. Experimental: the grant is an early IETF
+                      draft. While off, the gateway refuses grants and the tokens already issued for
+                      them; registered workload issuers are kept.
+                    </>
+                  }
+                  onChangeMessages={{
+                    on: 'Workload Authorization Grants turned on.',
+                    off: 'Workload Authorization Grants turned off.',
+                  }}
+                  featureFlags={featureFlags}
+                  updateSettings={updateSettings}
+                />
               </tbody>
             </table>
           </div>

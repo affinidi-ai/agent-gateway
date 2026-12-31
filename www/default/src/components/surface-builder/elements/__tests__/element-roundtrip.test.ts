@@ -80,6 +80,13 @@ interface Case {
 
 const cases: Case[] = [
   {
+    type: 'gateway-tokens',
+    config: { resource: 'https://gw.example/api', scopes: ['tools'] },
+    slotId: 'request:gateway-tokens',
+    payloadPath: 'mcp_http.authorization',
+    expectedSlice: { resource: 'https://gw.example/api', scopes: ['tools'] },
+  },
+  {
     type: 'rate-limit',
     config: { requests: '100', window_secs: '60' },
     payloadPath: 'access_point.rate_limit',

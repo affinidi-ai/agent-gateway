@@ -1976,6 +1976,14 @@ fn transit_point_configured_strip_or_preserve_mapped_headers(
     };
 }
 
+#[given(expr = "transit point {string} has a managed-agent identity schema that cannot be compiled")]
+fn transit_point_has_an_identity_schema_that_cannot_be_compiled(
+    world: &mut SurfaceWorld,
+    transit_point: String,
+) {
+    transit_point_config_mut(world, &transit_point).managed_identity_schema_invalid = true;
+}
+
 #[given(
     expr = "transit point {string} derives outbound managed-agent identity from mapped A2A metadata fields {string} and {string}"
 )]

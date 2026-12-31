@@ -85,6 +85,8 @@ impl McpReplay {
         })
     }
 
+    /// Records the redemption of an ID-JAG at the MCP issuer: `true` the first
+    /// time, `false` on a replay.
     pub async fn record_unique(
         &self,
         profile_issuer: &str,
@@ -94,6 +96,69 @@ impl McpReplay {
         now: u64,
         max_lifetime_secs: u64,
     ) -> Result<bool, StsError> {
+        self.record(McpGrant::IdJag, profile_issuer, grant_issuer, jti, expiry, now, max_lifetime_secs)
+            .await
+    }
+
+    /// Records the redemption of a workload authorization grant at the MCP
+    /// issuer: `true` the first time, `false` on a replay.
+    pub async fn record_workload_grant(
+        &self,
+        profile_issuer: &str,
+        grant_issuer: &str,
+        jti: &str,
+        expiry: u64,
+        now: u64,
+        max_lifetime_secs: u64,
+    ) -> Result<bool, StsError> {
+        self.record(McpGrant::Workload, profile_issuer, grant_issuer, jti, expiry, now, max_lifetime_secs)
+            .await
+    }
+
+    /// Whether a workload authorization grant is already recorded as redeemed,
+    /// read without recording it, so a replay is refused before a token is
+    /// signed. [`Self::record_workload_grant`] stays the authoritative check,
+    /// against two redemptions at once and when this read fails: a store that
+    /// cannot be read (a DynamoDB table without `GetItem`) answers `false`.
+    pub async fn workload_grant_redeemed(
+        &self,
+        profile_issuer: &str,
+        grant_issuer: &str,
+        jti: &str,
+        now: u64,
+    ) -> Result<bool, StsError> {
+        let (namespace, item_type, name) = McpGrant::Workload.record();
+        let digest = binding_digest(&(profile_issuer, grant_issuer, jti))?;
+        let redeemed = match self {
+            Self::Embedded(store) => store
+                .is_recorded(namespace, &digest, now)
+                .await
+                .map_err(|error| error.to_string()),
+            Self::Dynamodb { client, table } => {
+                crate::storage::single_use::dynamodb_record_expiry(client, table, item_type, &digest)
+                    .await
+                    .map(|expiry| expiry.is_some_and(|expiry| expiry > now))
+                    .map_err(|error| error.to_string())
+            }
+        };
+        Ok(redeemed.unwrap_or_else(|error| {
+            tracing::warn!(%error, "Could not read whether an {name} was redeemed; recording it decides");
+            false
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn record(
+        &self,
+        grant: McpGrant,
+        profile_issuer: &str,
+        grant_issuer: &str,
+        jti: &str,
+        expiry: u64,
+        now: u64,
+        max_lifetime_secs: u64,
+    ) -> Result<bool, StsError> {
+        let (namespace, item_type, name) = grant.record();
         if profile_issuer.is_empty()
             || profile_issuer.len() > 4096
             || grant_issuer.is_empty()
@@ -104,25 +169,40 @@ impl McpReplay {
                 .checked_sub(now)
                 .is_none_or(|ttl| ttl == 0 || ttl > max_lifetime_secs)
         {
-            return Err(StsError::InvalidGrant("MCP ID-JAG identity or lifetime is invalid".into()));
+            return Err(StsError::InvalidGrant(format!("{name} identity or lifetime is invalid")));
         }
         let digest = binding_digest(&(profile_issuer, grant_issuer, jti))?;
-        match self {
+        let recorded = match self {
             Self::Embedded(store) => store
-                .record_unique(Namespace::McpIdJag, &digest, expiry, now)
+                .record_unique(namespace, &digest, expiry, now)
                 .await
-                .map_err(|error| {
-                    tracing::error!(%error, "Failed to record an MCP ID-JAG redemption");
-                    StsError::ServerError("MCP replay storage unavailable".into())
-                }),
+                .map_err(|error| error.to_string()),
             Self::Dynamodb { client, table } => {
-                crate::storage::single_use::dynamodb_record_unique(client, table, "StsMcpReplay", &digest, expiry, now)
+                crate::storage::single_use::dynamodb_record_unique(client, table, item_type, &digest, expiry, now)
                     .await
-                    .map_err(|error| {
-                        tracing::error!(%error, "Failed to record an MCP ID-JAG redemption");
-                        StsError::ServerError("MCP replay storage unavailable".into())
-                    })
+                    .map_err(|error| error.to_string())
             }
+        };
+        recorded.map_err(|error| {
+            tracing::error!(%error, "Failed to record the redemption of an {name}");
+            StsError::ServerError("MCP replay storage unavailable".into())
+        })
+    }
+}
+
+/// The grants the MCP issuer redeems once.
+#[derive(Debug, Clone, Copy)]
+enum McpGrant {
+    IdJag,
+    Workload,
+}
+
+impl McpGrant {
+    /// Its single-use namespace, its DynamoDB item type and its name in logs.
+    fn record(self) -> (Namespace, &'static str, &'static str) {
+        match self {
+            Self::IdJag => (Namespace::McpIdJag, "StsMcpReplay", "MCP ID-JAG"),
+            Self::Workload => (Namespace::WorkloadGrant, "StsWorkloadGrant", "workload authorization grant"),
         }
     }
 }
@@ -160,6 +240,49 @@ mod tests {
     const PROFILE: &str = "https://gateway.example/oauth2/mcp";
 
     #[tokio::test]
+    async fn a_workload_grant_reads_as_redeemed_only_once_recorded() {
+        let replay = McpReplay::Embedded(Arc::new(SingleUseStore::in_memory()));
+        let redeemed =
+            |jti: &'static str, now: u64| replay.workload_grant_redeemed(PROFILE, "https://platform.example", jti, now);
+        assert!(
+            !redeemed("grant", 10)
+                .await
+                .unwrap(),
+            "nothing is recorded yet"
+        );
+        assert!(
+            replay
+                .record_workload_grant(PROFILE, "https://platform.example", "grant", 100, 10, 900)
+                .await
+                .unwrap()
+        );
+        assert!(
+            redeemed("grant", 10)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !redeemed("other", 10)
+                .await
+                .unwrap(),
+            "another grant is not"
+        );
+        assert!(
+            !redeemed("grant", 100)
+                .await
+                .unwrap(),
+            "an expired record no longer counts"
+        );
+        assert!(
+            replay
+                .record_unique(PROFILE, "https://platform.example", "grant", 100, 10, 900)
+                .await
+                .unwrap(),
+            "an ID-JAG with the same jti is another record"
+        );
+    }
+
+    #[tokio::test]
     async fn mcp_replay_is_issuer_scoped_atomic_and_lifetime_capped() {
         let replay = Arc::new(McpReplay::Embedded(Arc::new(SingleUseStore::in_memory())));
         let (first, second) = tokio::join!(
@@ -194,6 +317,31 @@ mod tests {
             "the configured cap, not a fixed one, bounds the lifetime"
         );
         assert!(McpReplay::new(&McpReplayConfig::Dynamodb { table: "replays".into() }, None).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_store_that_cannot_be_read_is_no_redemption_and_still_refuses_to_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let open =
+            || SingleUseStore::open(&crate::storage::single_use::SingleUseStoreConfig::Disk {}, dir.path(), None, 10);
+        let _holder = open().await.unwrap();
+        let replay = McpReplay::Embedded(Arc::new(open().await.unwrap()));
+        assert!(
+            matches!(
+                replay
+                    .workload_grant_redeemed(PROFILE, "https://platform.example", "grant", 10)
+                    .await,
+                Ok(false)
+            ),
+            "a read that fails leaves the decision to the record"
+        );
+        assert!(
+            replay
+                .record_workload_grant(PROFILE, "https://platform.example", "grant", 100, 10, 900)
+                .await
+                .is_err(),
+            "the record still fails closed"
+        );
     }
 
     #[tokio::test]

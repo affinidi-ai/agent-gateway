@@ -1475,29 +1475,18 @@ impl SurfaceTaskManager {
                 let outbound_surface = channel_surface
                     .resolve_variant(None)
                     .unwrap_or_else(|_| channel_surface.clone());
-                // Recompile identity engines (lenient — log errors but don't fail reload).
                 let outbound_engines = crate::proxy::compile_identity_engines_from_surface(&outbound_surface, self.vc_issuer.as_ref())
-                    .map_err(|e| {
+                    .inspect_err(|e| {
                         error!(channel = %surface_name, error = %e, "Failed to compile outbound identity engines on reload");
-                        e
                     })
-                    .unwrap_or(crate::proxy::CompiledIdentityEngines {
-                        rules_engine: None,
-                        selector: None,
-                        protected_rules_engine: None,
-                        protected_selector: None,
-                        external_rules_engine: None,
-                        external_selector: None,
-                    });
+                    .ok();
 
                 let mut cs = shared_state
                     .write()
                     .expect("outbound channel_state lock poisoned");
                 // Store the raw surface, as startup does: resolving a variant
                 // clears the catalog, and `$alias` Transit routing needs it.
-                cs.surface = Arc::new(channel_surface.clone());
-                cs.identity_rules_engine = outbound_engines.rules_engine;
-                cs.identity_selector = outbound_engines.selector;
+                *cs = crate::state::OutboundSurfaceState::new(Arc::new(channel_surface.clone()), outbound_engines);
                 drop(cs);
                 info!(
                     surface = %surface_name,

@@ -3,6 +3,7 @@ import type { AgentSurface } from '../../api';
 import type { Protocol, SurfaceSigning } from './elements/types';
 import type { AccessPointNotice } from './elements/access-point/readiness';
 import type { ApiKeyStatuses } from './elements/identity/apiKeyStatus';
+import type { TokenSources } from './elements/gateway-tokens/useTokenSources';
 
 export type DidwebvhInjectionMode = 'header' | 'signed_header' | 'protocol_native';
 
@@ -83,6 +84,8 @@ export interface SurfaceMetaValue {
   authorityDids?: ReadonlySet<string> | null;
   /** Ids of the elements on the canvas that differ from the saved surface; marked on the canvas. */
   changedNodeIds?: readonly string[];
+  /** The MCP issuer and who can get a token from it, read while a Gateway Tokens element is on the canvas. */
+  tokenSources?: TokenSources;
   /** Aliases of the variants whose own http(s) Target has no Response authentication; set in the base view only. */
   variantsWithoutResponseAuth?: readonly string[];
   /** Gives those variants the base's Response authentication `value`, without saving. */

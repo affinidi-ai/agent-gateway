@@ -143,6 +143,11 @@ callers, whatever the method's audiences. While the managed connections cannot b
 when their store failed to open at startup, a token of either issuer fails as an internal error.
 Tokens of any other issuer are not checked.
 
+A token the MCP issuer issued for a Workload Authorization Grant names no connection: it names the
+workload issuer whose grant it was in `workload_issuer_id`, and is checked the same way against
+that workload issuer's tenant, while it exists (see
+[`STS.md`](STS.md#workload-authorization-grants)).
+
 The MCP Resource Server ([`mcp_http.authorization`](MCP_METADATA.md)) runs the same check on the
 resource tokens it verifies, on a surface's Access Point and Transit Points, over Fabric, and on an
 MCP Proxy against the proxy's tenant. A refused token gets the `invalid_token` challenge, and a token
@@ -207,7 +212,8 @@ Creating or saving a surface, and each of its enabled variants as resolved, refu
 - a `from_jwt_claim` identity on the protected or external slot unless `jwt_bearer` is the only
   method; a Transit Point's own `from_jwt_claim` is held to that Transit Point's `source_auth`
   instead (see [Transit Point identity from its caller](#transit-point-identity-from-its-caller));
-- an inbound `from_jwt_claim` identity with no `jwt_bearer` method, and an inbound
+- an inbound `from_jwt_claim` identity with neither a `jwt_bearer` method nor
+  `mcp_http.authorization`, and an inbound
   `from_api_key` identity with no `api_key` or `api_key_provider` method;
 - on an Access Point that publishes protected resource metadata, a JWT bearer method other
   than the primary: the discovery audience and challenge belong to the primary method.
@@ -258,7 +264,7 @@ these callers apart by
 request body sets the caller there.
 
 A stored surface whose inbound `from_jwt_claim` or `from_api_key` identity has no method of its
-kind, which a save refuses, refuses its verified callers as earlier releases did (`500`) rather
+kind (nor, for `from_jwt_claim`, `mcp_http.authorization`), which a save refuses, refuses its verified callers as earlier releases did (`500`) rather
 than serving them without an identity. Earlier releases made one exception, a request whose body
 carried an identity presentation or `x-identity` fields, which they served under that identity;
 it is refused too now. A caller whose credential failed is handled as before:
@@ -298,8 +304,8 @@ certificates), so it can be rebuilt. An active node's load persists the correcti
 storage ([`fall_back_to_first_source_auth_methods`](../src/surfaces/store.rs)); a standby
 node, a storage event and a DynamoDB-sourced surface are corrected in memory only. A stored
 `from_jwt_claim` identity on the protected or external slot without `jwt_bearer` as its only
-method, and an inbound `from_jwt_claim` or `from_api_key` identity with no method of its kind to
-read, are logged as a warning at startup, which says their verified callers are refused until the
+method, and an inbound `from_jwt_claim` or `from_api_key` identity with no method of its kind (nor,
+for `from_jwt_claim`, `mcp_http.authorization`) to read, are logged as a warning at startup, which says their verified callers are refused until the
 surface is fixed, and refused on the next save, and so is a Transit Point `from_jwt_claim` whose
 `source_auth` is not `jwt_bearer`.
 
@@ -1764,7 +1770,7 @@ with no sign-in backend neither route is served, so both answer `404`.
 | `from_api_key` | On the other slots, a stored API key named by `api_key_id`. On the inbound slot, the API key the caller presents; see [below](#from_api_key-on-the-inbound-slot). On a Transit Point without `api_key_id`, the API key the Transit Point's caller presents; see [Transit Point identity from its caller](#transit-point-identity-from-its-caller). | `unverified`, except an API Key Provider key the caller presents, on the inbound slot or a Transit Point: `source_auth` |
 | `from_mtls` | A stored certificate named by `certificate_id`. On a Transit Point without `certificate_id`, the client certificate the Transit Point's caller presented; see [Transit Point identity from its caller](#transit-point-identity-from-its-caller). | `unverified`, except a Transit Point caller's client certificate: `source_auth` |
 | `static` | A fixed `did`, for test fixtures and stub agents | `unverified` |
-| `from_jwt_claim` | A claim on a JWT already verified by source auth: the Access Point's, or on a Transit Point's own identity, the Transit Point's; see [Transit Point identity from its caller](#transit-point-identity-from-its-caller) | `source_auth` |
+| `from_jwt_claim` | A claim on a JWT already verified by source auth: the Access Point's, including the resource token of its `mcp_http.authorization`, or on a Transit Point's own identity, the Transit Point's; see [Transit Point identity from its caller](#transit-point-identity-from-its-caller) | `source_auth` |
 
 `from_jwt_claim`, inbound `from_api_key`, and a Transit Point's `from_api_key` without
 `api_key_id` or `from_mtls` without `certificate_id` are request-bound. The other modes read a stored
@@ -1774,6 +1780,10 @@ request-bound but still `unverified`, because every holder of the secret shares 
 identity presentation reports `vp` or `vp_unanchored` regardless of the configured mode, except
 on a direct request to an inbound `from_api_key` surface, where the key's DID replaces it; see
 [`POLICY.md`](POLICY.md#caller-identity-verification-in-policy-input).
+
+A Transit Point whose identity schema or rules do not compile, whether its own `managed_identity`
+or the surface's identity it inherits, refuses every request with `503` rather than forwarding it
+without the check. The reason is logged, not sent.
 
 ### Who an identity presentation is for
 
@@ -2723,7 +2733,12 @@ the entire surface, so neither its Access Point nor its Transit Points are serve
 ### `from_jwt_claim`
 
 Requires a `jwt_bearer` source auth method on the same surface, so the token is cryptographically
-verified before the DID is derived. On a direct or fabric-routed Access Point, a caller whose
+verified before the DID is derived. On the inbound slot of an MCP Access Point,
+`mcp_http.authorization` does instead: the resource token the gateway's MCP issuer issued is the
+verified JWT read. Such a token names its caller in `sub`, one value per agent of a workload
+issuer (see [Workload Authorization Grants](STS.md#workload-authorization-grants)) or per user an
+STS client acts for, so `claim: "sub"` gives each of them a DID of its own. The protected and
+external slots still need `jwt_bearer` as the only method. On a direct or fabric-routed Access Point, a caller whose
 credential is missing or invalid, for any method, is refused with `401` before the target is
 called; a caller verified by another method, such as an API key, is served with no identity (see
 [Several methods on one Access Point](#several-methods-on-one-access-point)). A token caller's
