@@ -984,14 +984,21 @@ async fn ensure_proof_purpose(
 /// The most bytes a presentation may take written as JSON. The gateway's own take 1 to 13 KB.
 const MAX_PRESENTATION_BYTES: usize = 256 * 1024;
 
+/// Reads the presentation `text` holds, refusing one longer than [`MAX_PRESENTATION_BYTES`] before
+/// parsing it.
+pub(crate) fn parse_presentation(text: &str) -> Result<Value> {
+    ensure_within_presentation_size(text.len() <= MAX_PRESENTATION_BYTES)?;
+    serde_json::from_str(text).context("Failed to parse VP as JSON")
+}
+
 /// Refuses a presentation larger than [`MAX_PRESENTATION_BYTES`] written as JSON, before any of its
 /// work: expanding and canonicalising a document takes time and memory in proportion to its size.
 fn check_presentation_size(presentation: &Value) -> Result<()> {
-    anyhow::ensure!(
-        written_within(presentation, MAX_PRESENTATION_BYTES),
-        "VP is larger than the {} KiB the gateway verifies",
-        MAX_PRESENTATION_BYTES / 1024
-    );
+    ensure_within_presentation_size(written_within(presentation, MAX_PRESENTATION_BYTES))
+}
+
+fn ensure_within_presentation_size(within: bool) -> Result<()> {
+    anyhow::ensure!(within, "VP is larger than the {} KiB the gateway verifies", MAX_PRESENTATION_BYTES / 1024);
     Ok(())
 }
 

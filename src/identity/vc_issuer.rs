@@ -121,7 +121,7 @@ fn refuse_unless_addressed_to(
 /// different receivers fail with their [`crate::identity::VpDomainRefusal`]. `None` when the
 /// receivers cannot be read, which verifying the presentation then reports.
 fn named_receivers(vp_input: &str) -> Result<Option<Vec<String>>> {
-    let Ok(presentation) = serde_json::from_str::<serde_json::Value>(vp_input) else {
+    let Ok(presentation) = crate::identity::ssi::verifier::parse_presentation(vp_input) else {
         return Ok(None);
     };
     match crate::identity::ssi::verifier::presentation_domains(&presentation) {
@@ -3248,7 +3248,7 @@ impl VCIssuer {
         &self,
         vp_input: &str,
     ) -> Result<VerifiedAgentPresentation> {
-        let vp: serde_json::Value = serde_json::from_str(vp_input).context("Failed to parse VP as JSON")?;
+        let vp = crate::identity::ssi::verifier::parse_presentation(vp_input)?;
 
         let result = self
             .verifier
@@ -7541,6 +7541,39 @@ mod tests {
             .expect_err("refused");
 
         assert!(error.is::<crate::identity::VpDomainRefusal>(), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn a_presentation_larger_than_the_limit_is_refused_before_it_is_parsed() {
+        let (issuer, _files) = crate::identity::test_helpers::test_vc_issuer().await;
+        let not_json = "x".repeat(256 * 1024 + 1);
+        let ours = crate::identity::ExpectedReceivers::dids(["did:web:receiver.example"]);
+
+        let refusals = [
+            issuer
+                .verify_agent_presentation_for_receivers(&not_json, &ours)
+                .await,
+            issuer
+                .verify_agent_presentation_unaddressed(&not_json)
+                .await,
+        ];
+
+        for refusal in refusals {
+            let refusal = format!("{:#}", refusal.expect_err("refused"));
+            assert!(refusal.contains("larger than the 256 KiB the gateway verifies"), "{refusal}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_presentation_of_the_largest_size_is_parsed() {
+        let (issuer, _files) = crate::identity::test_helpers::test_vc_issuer().await;
+
+        let refusal = issuer
+            .verify_agent_presentation_unaddressed(&"x".repeat(256 * 1024))
+            .await
+            .expect_err("not JSON");
+
+        assert!(format!("{refusal:#}").contains("Failed to parse VP as JSON"), "{refusal:#}");
     }
 
     #[tokio::test]

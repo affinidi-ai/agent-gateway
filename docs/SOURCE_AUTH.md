@@ -1842,8 +1842,8 @@ way. The proof of a presentation or credential signed in an RDF-canonicalised fo
 terms only: one with a member written as an IRI, a compact IRI or a JSON-LD keyword is refused,
 other than an `@context` at the top of a presentation's proof.
 
-A presentation may take at most 256 KiB written as JSON, and carry at most 16 credentials, each
-with at most 4 proofs and 8 `credentialStatus` entries. One that is larger or carries more is
+A presentation may take at most 256 KiB, both as sent and written as compact JSON, and carry at most
+16 credentials, each with at most 4 proofs and 8 `credentialStatus` entries. One that is larger or carries more is
 refused before any of its credentials is resolved or verified, like a bad signature. A presentation
 of one ordinary credential takes 1 to 13 KB, depending on the signature format.
 
