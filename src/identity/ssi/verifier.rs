@@ -1467,6 +1467,7 @@ impl LocalVerifier {
             };
             for proof in proofs {
                 verify_vc_proof_dates(proof, &what)?;
+                proof_controller(proof).with_context(|| format!("{what} proof binding failed"))?;
             }
         }
 
@@ -1484,6 +1485,7 @@ impl LocalVerifier {
         super::vp_replay::check_proof_count(proofs.len())?;
         for proof in &proofs {
             verify_vp_proof_lifetime(proof).map_err(|error| VpLifetimeRefusal(format!("{error:#}")))?;
+            proof_controller(proof).context("VP proof binding failed")?;
         }
         let replay_keys = proofs
             .iter()
@@ -3119,6 +3121,41 @@ mod tests {
         let refusal = check_presentation_size(&over_limit).expect_err("over the limit");
 
         assert!(format!("{refusal:#}").contains("larger than the 256 KiB the gateway verifies"), "{refusal:#}");
+    }
+
+    #[tokio::test]
+    async fn verify_vp_refuses_a_key_named_with_a_query_before_any_signature_is_checked() {
+        for of_presentation in [true, false] {
+            let (mut vp, _) = mint_vp().await;
+            let valid = first_proof_mut(&mut vp).clone();
+            let with_query = |proof: &mut Value| {
+                let key = proof["verificationMethod"]
+                    .as_str()
+                    .expect("the proof names its key")
+                    .replacen('#', "?versionId=1#", 1);
+                proof["verificationMethod"] = json!(key);
+            };
+            let mut unverifiable = valid.clone();
+            unverifiable["proofValue"] = json!("z1111");
+            if of_presentation {
+                let mut queried = valid;
+                with_query(&mut queried);
+                vp["proof"] = json!([unverifiable, queried]);
+            } else {
+                vp["proof"] = unverifiable;
+                with_query(first_proof_mut(first_vc_mut(&mut vp)));
+            }
+
+            let refusal = local_verifier()
+                .await
+                .verify_vp(&vp)
+                .await
+                .err()
+                .map(|error| format!("{error:#}"))
+                .expect("refused");
+
+            assert!(refusal.contains("names its key with a query"), "{of_presentation}: {refusal}");
+        }
     }
 
     #[tokio::test]
