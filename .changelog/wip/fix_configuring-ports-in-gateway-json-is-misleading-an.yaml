@@ -1,0 +1,33 @@
+branch: fix/configuring-ports-in-gateway-json-is-misleading-an
+changes:
+  added: []
+  changed:
+    - timestamp: '2027-01-01T00:00:00Z'
+      title: Warn at startup when a localhost external URL misses its listener's port
+      description: >-
+        Startup now logs a WARN for each listener external URL on localhost, a
+        *.localhost name or a loopback address whose port or scheme differs from
+        its listener's port and protocol, naming it by listener id and position,
+        never its value. Changing a listener's port without its external URLs
+        used to leave the gateway advertising an address nothing answers on. The
+        configuration reference now explains that a listener's port is only
+        what it binds and that surfaces find their listener by external URL.
+  fixed:
+    - timestamp: '2027-01-01T00:00:00Z'
+      title: Refuse a listener protocol other than http or https in gateway.json
+      description: >-
+        A listener whose protocol was neither http nor https, such as a typo,
+        was silently served as plain HTTP. The gateway now refuses to load such
+        a gateway.json and names the listener; http and https are accepted in
+        any case, as before.
+    - timestamp: '2027-01-01T00:00:00Z'
+      title: Keep the management API on the same ports after a configuration reload
+      description: >-
+        At startup the management API, onboarding, DID documents and delegation
+        vault are served only on the port of the first inbound http listener and
+        of the first inbound https listener. A reload used to add them to every
+        other inbound port of the same protocol as well. A reload now keeps them
+        on the same two ports as startup.
+  removed: []
+  security: []
+  breaking: []

@@ -689,6 +689,13 @@ pub(crate) fn is_loopback_did_domain(domain: &str) -> bool {
     did_domain_host_is(domain, is_loopback_host)
 }
 
+/// Whether a URL's host is on this machine only: `localhost`, a `*.localhost`
+/// name, or a loopback or unspecified address.
+pub(crate) fn is_loopback_url(url: &Url) -> bool {
+    url.host()
+        .is_some_and(|host| is_loopback_host(&host))
+}
+
 /// Whether a DID domain's host is a `localhost` or `*.localhost` name, where a
 /// did:webvh is fetched over HTTP ([`did_webvh_fetch_scheme`]) but a did:web over
 /// HTTPS. The gateway's own did:webvh needs `did.domain` on its HTTP listener, so a

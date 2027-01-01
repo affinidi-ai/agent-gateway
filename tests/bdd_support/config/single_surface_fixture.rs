@@ -123,6 +123,8 @@ pub struct SurfaceConfigBuilder {
     /// The outbound listener is also published at [`PROTECTED_RESOURCE_PUBLIC_ORIGIN`], the
     /// https origin a Transit Point's `mcp_http.authorization` resource must use.
     pub outbound_public_origin: bool,
+    /// `gateway.json` lists a second inbound http listener after the others.
+    pub second_inbound_http_listener: bool,
     /// The outbound listener serves https and asks each caller for a client certificate.
     pub outbound_client_certificates: Option<OutboundClientCertificatesFixture>,
     pub a2a_settings: Option<serde_json::Value>,
@@ -375,6 +377,7 @@ impl Default for SurfaceConfigBuilder {
             a2a_proxy_without_local_dial: false,
             protected_resource: None,
             outbound_public_origin: false,
+            second_inbound_http_listener: false,
             outbound_client_certificates: None,
             custom_metadata: None,
             credential_delegation: None,

@@ -686,6 +686,8 @@ pub struct ScenarioInfra {
     pub identity_provider: Option<OidcProvider>,
     pub gateway_port: u16,
     pub outbound_port: u16,
+    /// The port of the second inbound http Listener, when the scenario configures one.
+    pub second_inbound_port: Option<u16>,
     /// How the gateway exited at startup, for a scenario whose gateway refuses to start.
     pub startup_exit: Option<std::process::ExitStatus>,
 }

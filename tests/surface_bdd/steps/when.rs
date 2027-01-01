@@ -329,6 +329,15 @@ async fn start_gateway_if_needed(world: &mut SurfaceWorld) {
     } else {
         (0, None)
     };
+    let (second_inbound_port, mut second_inbound_port_reservation) = if world
+        .surface_config
+        .second_inbound_http_listener
+    {
+        let (port, reservation) = config::reserve_free_port("gateway second inbound port");
+        (Some(port), Some(reservation))
+    } else {
+        (None, None)
+    };
     let temp_dir = create_project_temp_dir("surface-bdd-").expect("create surface temp dir");
 
     let transit_point_uses_jwt = world
@@ -421,6 +430,9 @@ async fn start_gateway_if_needed(world: &mut SurfaceWorld) {
             jwks_files.as_ref(),
         );
     }
+    if let Some(port) = second_inbound_port {
+        config::single_surface_writer::add_second_inbound_http_listener(temp_dir.path(), port);
+    }
 
     if world.gateway_did_without_assertion_multikey {
         crate::steps::gateway_did::seed_gateway_did_without_assertion_multikey(
@@ -473,6 +485,9 @@ async fn start_gateway_if_needed(world: &mut SurfaceWorld) {
         .join("config.toml");
     port_reservation.release_listener();
     if let Some(reservation) = &mut outbound_port_reservation {
+        reservation.release_listener();
+    }
+    if let Some(reservation) = &mut second_inbound_port_reservation {
         reservation.release_listener();
     }
     let mut gateway_env = if oauth_endpoint_allowlist.is_empty() {
@@ -590,6 +605,15 @@ async fn start_gateway_if_needed(world: &mut SurfaceWorld) {
             .unwrap_or_else(|error| panic!("outbound listener did not become ready on port {outbound_port}: {error}"));
     }
     drop(outbound_port_reservation);
+    if let Some(port) = second_inbound_port
+        && startup_exit.is_none()
+    {
+        gateway
+            .wait_for_secondary_port(port, std::time::Duration::from_secs(15))
+            .await
+            .unwrap_or_else(|error| panic!("second inbound listener did not become ready on port {port}: {error}"));
+    }
+    drop(second_inbound_port_reservation);
 
     world.infra = Some(ScenarioInfra {
         _unreadable_key_folders: unreadable_key_folders,
@@ -604,6 +628,7 @@ async fn start_gateway_if_needed(world: &mut SurfaceWorld) {
         identity_provider,
         gateway_port,
         outbound_port,
+        second_inbound_port,
         startup_exit,
     });
 }
