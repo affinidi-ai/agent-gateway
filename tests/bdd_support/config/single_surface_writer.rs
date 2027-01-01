@@ -1016,6 +1016,28 @@ pub fn set_signing_key_algorithm(
     });
 }
 
+/// Appends to `gateway.json` a second inbound http listener on `port`, after the listeners
+/// the harness writes, so the first inbound http listener is still the first.
+pub fn add_second_inbound_http_listener(
+    base_dir: &Path,
+    port: u16,
+) {
+    edit_gateway_json(base_dir, |gateway| {
+        gateway["listeners"]
+            .as_array_mut()
+            .expect("gateway.json listeners")
+            .push(serde_json::json!({
+                "id": "second-inbound-http",
+                "name": "Second inbound HTTP listener",
+                "bind_address": "127.0.0.1",
+                "port": port,
+                "protocol": "http",
+                "external_urls": [format!("http://127.0.0.1:{port}")],
+                "listener_type": "inbound"
+            }));
+    });
+}
+
 fn edit_gateway_json(
     base_dir: &Path,
     edit: impl FnOnce(&mut serde_json::Value),

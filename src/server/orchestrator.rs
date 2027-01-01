@@ -1016,6 +1016,7 @@ pub async fn run_axum_proxy(
     }
     crate::config::network::warn_about_unparsed_external_urls(&network_config.listeners);
     crate::config::network::warn_about_missing_inbound_external_urls(&network_config.listeners);
+    crate::config::network::warn_about_loopback_external_url_mismatches(&network_config.listeners);
 
     network_config
         .sts
@@ -4343,19 +4344,8 @@ pub async fn run_axum_proxy(
         let mut vault_http_router: Option<axum::Router> = None;
         let mut vault_https_router: Option<axum::Router> = None;
 
-        // Determine which ports to merge the Identity API router into based on network_config listeners
-        // Use the first inbound HTTP/HTTPS listeners from gateway.json
-        let identity_api_http_port = network_config
-            .listeners
-            .iter()
-            .find(|l| l.protocol.to_lowercase() == "http" && l.listener_type == "inbound")
-            .map(|l| l.port);
-
-        let identity_api_https_port = network_config
-            .listeners
-            .iter()
-            .find(|l| l.protocol.to_lowercase() == "https" && l.listener_type == "inbound")
-            .map(|l| l.port);
+        let identity_api_http_port = network_config.management_port("http");
+        let identity_api_https_port = network_config.management_port("https");
 
         if let Some(http_port) = identity_api_http_port {
             info!("Identity API HTTP router will be merged into port {} listener", http_port);

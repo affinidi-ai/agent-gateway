@@ -293,6 +293,8 @@ pub struct Listener {
 
 const LISTENER_TYPES: [&str; 2] = ["inbound", "outbound"];
 
+const LISTENER_PROTOCOLS: [&str; 2] = ["http", "https"];
+
 /// The IP address of a listener `bind_address`: an IPv4 or IPv6 address, the
 /// IPv6 one optionally in brackets (`[::1]`). Host names are not accepted.
 pub(crate) fn parse_bind_address(bind_address: &str) -> Result<std::net::IpAddr, std::net::AddrParseError> {
@@ -469,6 +471,20 @@ impl NetworkConfig {
             }
         }
         ports
+    }
+
+    /// The port of the first inbound listener whose `protocol` is `protocol`
+    /// (`http` or `https`), in `listeners` order. The management API,
+    /// onboarding, DID documents and delegation vault of that protocol are
+    /// served on this port and on no other.
+    pub fn management_port(
+        &self,
+        protocol: &str,
+    ) -> Option<u16> {
+        self.listeners
+            .iter()
+            .find(|l| l.listener_type == "inbound" && l.protocol.eq_ignore_ascii_case(protocol))
+            .map(|l| l.port)
     }
 
     /// Get listener by port
@@ -771,6 +787,17 @@ fn validate_listener_set(listeners: &[Listener]) -> anyhow::Result<()> {
                 LISTENER_TYPES.join(", ")
             );
         }
+        if !LISTENER_PROTOCOLS
+            .iter()
+            .any(|protocol| l.protocol.eq_ignore_ascii_case(protocol))
+        {
+            anyhow::bail!(
+                "Invalid network config: listener '{}' protocol '{}' is not one of {}",
+                l.id,
+                l.protocol,
+                LISTENER_PROTOCOLS.join(", ")
+            );
+        }
     }
 
     let mut sockets: HashSet<(std::net::IpAddr, u16)> = HashSet::new();
@@ -812,6 +839,41 @@ pub(crate) fn warn_about_unparsed_external_urls(listeners: &[Listener]) {
                 listener = %l.id,
                 external_url_index = index,
                 "Listener external URL has no host that parses, so no listener shares /outbound through it"
+            );
+        }
+    }
+}
+
+/// Warns about each listener external URL on this machine (`localhost`, a
+/// `*.localhost` name or a loopback address) whose port or scheme is not its
+/// listener's: unless something on the machine forwards it, the URL answers on
+/// another port than the listener binds, or speaks the other protocol. Names the URL by its listener and position, never its value, which may
+/// hold a credential. Listeners change only on a restart, so startup calls
+/// this once.
+pub(crate) fn warn_about_loopback_external_url_mismatches(listeners: &[Listener]) {
+    for l in listeners {
+        for (index, url) in l
+            .external_urls
+            .iter()
+            .enumerate()
+            .filter_map(|(index, url)| Url::parse(url).ok().map(|url| (index, url)))
+            .filter(|(_, url)| crate::url_validation::is_loopback_url(url))
+        {
+            let url_port = url.port_or_known_default();
+            let scheme_differs = !url
+                .scheme()
+                .eq_ignore_ascii_case(&l.protocol);
+            if url_port == Some(l.port) && !scheme_differs {
+                continue;
+            }
+            tracing::warn!(
+                listener = %l.id,
+                external_url_index = index,
+                external_url_scheme = url.scheme(),
+                external_url_port = url_port,
+                listener_protocol = %l.protocol,
+                listener_port = l.port,
+                "Listener external URL on this machine names another port or scheme than its listener; it reaches the listener only through a forward such as a container port mapping"
             );
         }
     }
@@ -916,6 +978,116 @@ mod listener_validation_tests {
 
         let text = logs.text();
         assert!(!text.contains("No inbound listener lists external_urls"), "{text}");
+    }
+
+    fn network_with(listeners: Vec<Listener>) -> NetworkConfig {
+        let mut config: NetworkConfig = serde_json::from_value(serde_json::json!({
+            "did": {"domain": "gw.example.com"},
+            "webauthn": {"rp_id": "gw.example.com", "external_origin": "https://gw.example.com"},
+            "integration": {"types": [], "categories": []},
+            "listeners": [],
+            "routes": {}
+        }))
+        .expect("minimal network config");
+        config.listeners = listeners;
+        config
+    }
+
+    #[test]
+    fn the_management_port_is_the_first_inbound_listener_of_its_protocol() {
+        let mut outbound_https = listener("out", "0.0.0.0", 9443);
+        outbound_https.listener_type = "outbound".to_string();
+        outbound_https.protocol = "https".to_string();
+        let mut first_https = listener("https-a", "0.0.0.0", 8443);
+        first_https.protocol = "HTTPS".to_string();
+        let mut second_https = listener("https-b", "0.0.0.0", 8444);
+        second_https.protocol = "https".to_string();
+        let config = network_with(vec![
+            outbound_https,
+            listener("http-a", "0.0.0.0", 8080),
+            first_https,
+            listener("http-b", "0.0.0.0", 8081),
+            second_https,
+        ]);
+
+        assert_eq!(config.management_port("http"), Some(8080));
+        assert_eq!(config.management_port("https"), Some(8443));
+    }
+
+    #[test]
+    fn no_inbound_listener_of_a_protocol_has_no_management_port() {
+        let mut outbound_http = listener("out", "0.0.0.0", 9000);
+        outbound_http.listener_type = "outbound".to_string();
+        let config = network_with(vec![outbound_http]);
+
+        assert_eq!(config.management_port("http"), None);
+        assert_eq!(config.management_port("https"), None);
+    }
+
+    const LOOPBACK_MISMATCH: &str = "Listener external URL on this machine names another port or scheme";
+
+    #[test]
+    fn a_loopback_external_url_on_another_port_or_scheme_warns_by_position() {
+        let logs = crate::component_tests::helpers::formatted_logs::FormattedLogs::capture();
+        let mut inbound = listener("inbound-http", "0.0.0.0", 8081);
+        inbound.external_urls = vec![
+            "http://localhost:8081".into(),
+            "http://secret-user:secret-pass@localhost:8080".into(),
+            "https://127.0.0.1:8081".into(),
+            "http://[::1]".into(),
+        ];
+
+        warn_about_loopback_external_url_mismatches(&[inbound]);
+
+        let text = logs.text();
+        let warnings: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains(LOOPBACK_MISMATCH))
+            .collect();
+        assert_eq!(warnings.len(), 3, "{text}");
+        assert!(warnings[0].contains("external_url_index=1"), "{}", warnings[0]);
+        assert!(warnings[0].contains("external_url_port=8080"), "{}", warnings[0]);
+        assert!(warnings[0].contains("listener_port=8081"), "{}", warnings[0]);
+        assert!(warnings[1].contains("external_url_index=2"), "{}", warnings[1]);
+        assert!(warnings[1].contains("external_url_scheme=\"https\""), "{}", warnings[1]);
+        assert!(warnings[2].contains("external_url_index=3"), "{}", warnings[2]);
+        assert!(warnings[2].contains("external_url_port=80"), "{}", warnings[2]);
+        assert!(!text.contains("secret-pass"), "a log holds the URL: {text}");
+    }
+
+    #[test]
+    fn a_matching_loopback_or_a_public_external_url_does_not_warn() {
+        let logs = crate::component_tests::helpers::formatted_logs::FormattedLogs::capture();
+        let mut https = listener("inbound-https", "0.0.0.0", 8443);
+        https.protocol = "HTTPS".to_string();
+        https.external_urls = vec![
+            "https://localhost:8443".into(),
+            "https://gw.example.com".into(),
+            "http://gw.example.com:9999".into(),
+        ];
+
+        warn_about_loopback_external_url_mismatches(&[https]);
+
+        let text = logs.text();
+        assert!(!text.contains(LOOPBACK_MISMATCH), "{text}");
+    }
+
+    #[test]
+    fn a_protocol_other_than_http_or_https_is_rejected() {
+        for protocol in ["tls", "", "htps", "tcp"] {
+            let mut l = listener("a", "0.0.0.0", 8080);
+            l.protocol = protocol.to_string();
+            let err = validate_listener_set(&[l])
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(&format!("listener 'a' protocol '{protocol}' is not one of http, https")),
+                "{protocol}: {err}"
+            );
+        }
+        let mut upper = listener("b", "0.0.0.0", 8443);
+        upper.protocol = "HTTPS".to_string();
+        validate_listener_set(&[listener("a", "0.0.0.0", 8080), upper]).unwrap();
     }
 
     #[test]

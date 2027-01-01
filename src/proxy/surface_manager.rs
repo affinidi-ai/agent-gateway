@@ -838,27 +838,19 @@ impl SurfaceTaskManager {
                 }
             );
 
-            // Determine which routers to merge into this port based on TLS setting
-            let identity_router = if use_tls {
-                identity_https_router.clone()
-            } else {
-                identity_http_router.clone()
+            let management_router = |http: &Option<axum::Router>, https: &Option<axum::Router>| {
+                if Some(port) == network_config.management_port("http") {
+                    http.clone()
+                } else if Some(port) == network_config.management_port("https") {
+                    https.clone()
+                } else {
+                    None
+                }
             };
-            let onboarding_router = if use_tls {
-                onboarding_https_router.clone()
-            } else {
-                onboarding_http_router.clone()
-            };
-            let did_router = if use_tls {
-                did_https_router.clone()
-            } else {
-                did_http_router.clone()
-            };
-            let vault_router = if use_tls {
-                vault_https_router.clone()
-            } else {
-                vault_http_router.clone()
-            };
+            let identity_router = management_router(&identity_http_router, &identity_https_router);
+            let onboarding_router = management_router(&onboarding_http_router, &onboarding_https_router);
+            let did_router = management_router(&did_http_router, &did_https_router);
+            let vault_router = management_router(&vault_http_router, &vault_https_router);
 
             let gateway_policy_manager = self
                 .gateway_policy_manager

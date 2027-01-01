@@ -49,6 +49,13 @@ fn gateway_configuration_redirects(
         .push(GatewayPrefixFixture::Redirect { prefix, target });
 }
 
+#[given("the gateway has a second inbound http Listener")]
+fn gateway_has_second_inbound_http_listener(world: &mut SurfaceWorld) {
+    world
+        .surface_config
+        .second_inbound_http_listener = true;
+}
+
 #[when(expr = "a browser opens {string}")]
 async fn browser_opens(
     world: &mut SurfaceWorld,
@@ -60,6 +67,29 @@ async fn browser_opens(
         .as_ref()
         .expect("the gateway must be running")
         .gateway_port;
+    open_page(world, port, &path).await;
+}
+
+#[when(expr = "a browser opens {string} on the second inbound http Listener")]
+async fn browser_opens_on_second_inbound_listener(
+    world: &mut SurfaceWorld,
+    path: String,
+) {
+    ensure_gateway_running(world).await;
+    let port = world
+        .infra
+        .as_ref()
+        .expect("the gateway must be running")
+        .second_inbound_port
+        .expect("the gateway must have a second inbound http Listener");
+    open_page(world, port, &path).await;
+}
+
+async fn open_page(
+    world: &mut SurfaceWorld,
+    port: u16,
+    path: &str,
+) {
     let response = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
