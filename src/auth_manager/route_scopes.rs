@@ -80,6 +80,7 @@ pub(crate) const ROUTE_SCOPES: &[RouteScope] = &[
 
     // Identity
     ("POST", "/v1/identity/issue", &[IdentityIssue]),
+    ("POST", "/agents-api/v1/onboard", &[IdentityIssue]),
     ("POST", "/v1/identities", &[IdentityIssue]),
     ("GET", "/v1/identities", &[IdentityIssue]),
     ("GET", "/v1/identities/{id}", &[IdentityIssue]),

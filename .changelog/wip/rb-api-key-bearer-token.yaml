@@ -1,0 +1,17 @@
+branch: rb-api-key-bearer-token
+changes:
+  added: []
+  changed: []
+  fixed:
+    - timestamp: '2026-12-23T08:46:27Z'
+      title: Accept an API key sent as a Bearer token in its header
+      description: >-
+        The API key and API Key Provider caller authentication methods refused a caller that sent
+        its key as Authorization: Bearer <key>, the form MCP clients and most HTTP clients use,
+        because the whole header value was compared with the key. A key is now accepted bare or
+        after a Bearer scheme in any case, in whichever header the method reads. An API Key
+        Provider key is still looked up once, and a key stored in a secret that itself starts with
+        Bearer still matches. Any other scheme, such as Basic, is compared as sent.
+  removed: []
+  security: []
+  breaking: []

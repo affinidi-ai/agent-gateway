@@ -3938,6 +3938,33 @@ fn permanent_mediator_reference(
         .to_string()
 }
 
+/// The connection point for an acceptor's permanent DID, which keeps the DID method of that DID.
+fn acceptor_listener_point(
+    gateway_id: &str,
+    gateway_name: &str,
+    mediator_reference: String,
+    cp_did: &str,
+    inviter_secure_did: &str,
+) -> super::types::GatewayConnectionPoint {
+    let mut point = super::types::GatewayConnectionPoint::new(
+        gateway_id.to_string(),
+        mediator_reference,
+        cp_did.to_string(),
+        format!("Listener for {gateway_name}"),
+        "Gateway listener endpoint (acceptor side)".to_string(),
+        String::new(),
+        String::new(),
+        serde_json::json!({
+            "inviter_secure_did": inviter_secure_did
+        }),
+        None,
+        super::types::ConnectionPointType::OobAcceptor,
+        String::new(),
+    );
+    point.did_method = point.effective_did_method();
+    point
+}
+
 /// Tell an acceptor its connection-setup was refused. Best effort: a failed send is logged and
 /// changes nothing else.
 async fn send_pairing_rejection(
@@ -4534,25 +4561,17 @@ async fn finalize_oob_connection_as_acceptor<S: GatewayStore, CS: super::Connect
     info!("   Using existing gateway listener DID: {}", cp_did);
     info!("   Connection point ID: {}", cp_id);
 
-    let mut connection_point = super::types::GatewayConnectionPoint::new(
-        gateway.id.clone(),
+    let mut connection_point = acceptor_listener_point(
+        &gateway.id,
+        &gateway.name,
         permanent_mediator_reference(
             pending_conn
                 .mediator_record_id
                 .as_deref(),
             &connection_mediator_did,
         ),
-        cp_did.clone(),
-        format!("Listener for {}", gateway.name),
-        "Gateway listener endpoint (acceptor side)".to_string(),
-        String::new(),
-        String::new(),
-        serde_json::json!({
-            "inviter_secure_did": inviter_secure_did
-        }),
-        None,
-        super::types::ConnectionPointType::OobAcceptor, // System-created for OOB acceptor side
-        String::new(),                                  // No secret for auto-created connection points
+        &cp_did,
+        inviter_secure_did,
     );
 
     connection_point.id = cp_id.clone();
@@ -5018,6 +5037,24 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
     use std::time::Duration;
+
+    #[test]
+    fn an_acceptor_listener_point_keeps_the_did_method_of_its_did() {
+        use crate::gateways::connection_points::types::ConnectionPointDidMethod::{Peer, Web};
+
+        let mut cases = vec![("did:peer:2.Vz6Mk", Peer), ("did:web:example.com:connection-points:cp-1", Web)];
+        #[cfg(feature = "didwebvh")]
+        cases.push((
+            "did:webvh:QmScid:example.com:connection-points:cp-1",
+            crate::gateways::connection_points::types::ConnectionPointDidMethod::Webvh,
+        ));
+        for (did, method) in cases {
+            let point =
+                super::acceptor_listener_point("gw-1", "Orders", "mediator-1".to_string(), did, "did:peer:2.inviter");
+            assert_eq!(point.did_method, method, "{did}");
+            assert_eq!(point.connection_point_did, did);
+        }
+    }
 
     #[test]
     fn only_a_peer_on_the_list_is_a_known_peer() {

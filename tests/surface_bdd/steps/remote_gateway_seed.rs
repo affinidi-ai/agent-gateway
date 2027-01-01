@@ -10,6 +10,8 @@ pub struct SeededRemoteGateway {
     pub(crate) id: String,
     pub(crate) name: String,
     pub(crate) did_method: String,
+    /// The `did_method` the Connection Point record stores, which may disagree with its DID.
+    pub(crate) stored_did_method: String,
 }
 
 /// Writes each seeded gateway and its Connection Point as plaintext records under `storage`,
@@ -51,7 +53,7 @@ pub fn seed_remote_gateways(
             "last_used_at": null,
             "cp_type": "oobacceptor",
             "enabled": false,
-            "did_method": gateway.did_method,
+            "did_method": gateway.stored_did_method,
         });
         for (dir, id, value) in
             [("gateways", &gateway.id, &record), ("connection_points", &connection_point_id, &connection_point)]

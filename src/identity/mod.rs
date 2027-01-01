@@ -6,6 +6,7 @@
 pub mod authority;
 pub mod credential_identity;
 pub mod did_keys;
+pub mod didcomm_signing;
 pub mod display_name;
 pub mod filesystem;
 pub mod handlers;

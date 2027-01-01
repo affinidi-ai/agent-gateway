@@ -55,9 +55,28 @@ code path; ML-DSA-87 signatures (below) are made in the gateway process too.
   `affinidi-crypto`, since the released `vta-signing` has no ML-DSA. A peer gateway verifies
   them only from the release that verifies `mldsa87-jcs-2024` and ML-DSA-87 tokens; to serve an
   older one, create a new gateway identity without `mldsa87`.
-- Not covered: DIDComm (the messaging library needs the key material for key agreement), the
-  HMAC transit token, third-party client assertion keys, x402 chain keys, and the control key
-  the gateway authenticates to a trust agent with.
+- **DIDComm.** Only an ML-DSA-87 identity signs DIDComm; Ed25519 identities send and log in
+  unsigned, as before. On a gateway whose identity signs with ML-DSA-87, each new `did:web` or
+  `did:webvh` connection point publishes an ML-DSA-87 Multikey `{did}#key-ml-dsa-87` after its
+  Ed25519 `#key-1` under `authentication` and `assertionMethod`. The messages sent from such a
+  connection point, Fabric stream frames included, are signed with it (JWS `alg: ML-DSA-87`)
+  before they are encrypted, and its mediator login is signed with it too. `did:peer` connection
+  points, connection points created earlier, trust registry identities (minted without an
+  ML-DSA-87 key) and Ed25519 gateways send and log in unsigned. Key agreement is set separately
+  by `did.key_agreement_algorithm`. A peer gateway before this release cannot verify these
+  messages, and the mediator must be 0.62.0 or later to admit an ML-DSA-87 connection point;
+  messages from peers that do not sign are still accepted.
+  Signing grows an envelope: the signed message is base64url-encoded inside the encrypted one, so
+  a 48 KiB Fabric stream frame goes from 66,823 to 97,522 (99,726 with the hybrid ML-KEM envelope) bytes
+  (see [`MCP_METADATA.md`](MCP_METADATA.md#framed-fabric-limits)).
+  Accepted risk: receivers do not require or use the inner signature, since authcrypt already
+  authenticates the sender, so ML-DSA-87 adds non-repudiation only and sender authentication
+  stays the key agreement. Any future use of the signers a receiver reads must check that the
+  signer is the message's `from`.
+- Not covered: DIDComm, signing and key agreement alike (the messaging library signs with the
+  connection point's own keys, which the gateway holds even when Gateway signing is a trust
+  agent), the HMAC transit token, third-party client assertion keys, x402 chain keys, and the
+  control key the gateway authenticates to a trust agent with.
 
 ## Which signer is used
 
@@ -960,6 +979,12 @@ throwaway trust agent on `VTA_PORT` (default `3300`), grants it the grant the ga
 removes it afterwards. Check out the release under test, such as the oldest supported one
 (`vta-service-v0.79.0`), to run them against it; `live_a_forged_log_entry_is_not_signed_by_the_update_key`
 fails before 0.84.0, the first release that refuses that signature.
+
+Three of these tests cover token signing with the gateway's grant alone: an internal Ed25519 key
+signs a token whose `typ` is `oauth-wag+jwt` (a Workload Authorization Grant), an internal P-256
+key signs the same token as ES256, and a header that names its own `alg` is refused. The gateway
+does not issue this grant. It never creates a P-256 key or accepts an ES256 token from a trust
+agent, so the two P-256 tests check the trust agent, not a path the gateway takes.
 
 The ignored `live_*` tests under `src/vta/` run against a real trust agent, with
 `VTA_LIVE_URL`, `VTA_LIVE_DID` and, for some, `VTA_LIVE_PARENT_CONTEXT` or

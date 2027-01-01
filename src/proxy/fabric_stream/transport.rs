@@ -133,21 +133,15 @@ impl FrameSink for DidCommFrameSink {
         .finalize();
         let packed = self
             .client
-            .atm()
-            .pack_encrypted(
-                &message,
-                &self.binding.peer_did,
-                Some(&self.binding.recipient_did),
-                Some(&self.binding.recipient_did),
-            )
+            .pack_for(&message, &self.binding.peer_did, &self.binding.recipient_did)
             .await
             .map_err(|_| StreamErrorCode::Unavailable)?;
-        if packed.0.len() > self.max_envelope_bytes {
+        if packed.len() > self.max_envelope_bytes {
             return Err(StreamErrorCode::LimitExceeded);
         }
         self.client
             .atm()
-            .send_message(self.client.profile(), &packed.0, &message.id, false, false)
+            .send_message(self.client.profile(), &packed, &message.id, false, false)
             .await
             .map_err(|_| StreamErrorCode::Unavailable)?;
         Ok(())

@@ -14,11 +14,35 @@
 
 use crate::metrics::backends::prometheus::track_trust_check;
 use crate::trust_registry_verification::trust_check_element::{TrqpQueryType, TrustCheckLeg};
-use crate::trust_registry_verification::trust_check_executor::{NOT_AUTHORIZED, NOT_RECOGNIZED};
+use crate::trust_registry_verification::trust_check_executor::{
+    NOT_AUTHORIZED, NOT_RECOGNIZED, TRUST_REGISTRY_PARSE_ERROR, TRUST_REGISTRY_PROBLEM_REPORT,
+};
 
 const RESULT_OK: &str = "ok";
 const RESULT_DENIED: &str = "denied";
 const RESULT_ERROR: &str = "error";
+
+const LAYER_GATEWAY: &str = "gateway";
+const LAYER_MEDIATOR: &str = "mediator";
+const LAYER_TRUST_REGISTRY: &str = "trust_registry";
+
+/// Where a Trust Check failed: `mediator` when the registry's mediator refused
+/// the query, `trust_registry` when the registry refused it or sent an answer
+/// that could not be read, and `gateway` for every other error: no answer came
+/// back (unreachable, send failure, timeout) or the gateway failed before
+/// sending a query (an unresolved template, missing identity or metadata).
+/// Empty for an answer, a registry's denial and an error without a code.
+fn failure_layer(
+    error_code: Option<&'static str>,
+    refused_by_mediator: bool,
+) -> &'static str {
+    match error_code {
+        Some(TRUST_REGISTRY_PROBLEM_REPORT) if refused_by_mediator => LAYER_MEDIATOR,
+        Some(TRUST_REGISTRY_PROBLEM_REPORT | TRUST_REGISTRY_PARSE_ERROR) => LAYER_TRUST_REGISTRY,
+        Some(NOT_RECOGNIZED | NOT_AUTHORIZED) | None => "",
+        _ => LAYER_GATEWAY,
+    }
+}
 
 pub(crate) fn leg_label(leg: TrustCheckLeg) -> &'static str {
     match leg {
@@ -119,6 +143,8 @@ pub struct TrustCheckAuditEvent<'a> {
     pub error_code: Option<&'static str>,
     pub error_detail: Option<&'a str>,
     pub latency_ms: u64,
+    /// The registry's mediator refused the query, so the registry never saw it.
+    pub refused_by_mediator: bool,
 }
 
 /// Record one Trust Check element execution: emit a structured audit event
@@ -138,6 +164,7 @@ pub fn record_trust_check(event: TrustCheckAuditEvent<'_>) {
         error_code,
         error_detail,
         latency_ms,
+        refused_by_mediator,
     } = event;
 
     let leg_str = leg_label(leg);
@@ -186,6 +213,7 @@ pub fn record_trust_check(event: TrustCheckAuditEvent<'_>) {
             result = result,
             ok = ok,
             error_code = error_code_str,
+            failure_layer = failure_layer(error_code, refused_by_mediator),
             error_detail = error_detail_str,
             latency_ms = latency_ms,
             "trust check: {}",
@@ -403,6 +431,7 @@ mod tests {
             error_code: Some(NOT_RECOGNIZED),
             error_detail: None,
             latency_ms: 3,
+            refused_by_mediator: false,
         }
     }
 
@@ -462,6 +491,7 @@ mod tests {
             error_code: None,
             error_detail: None,
             latency_ms: 12,
+            refused_by_mediator: false,
         });
         record_trust_check(TrustCheckAuditEvent {
             surface_id: "surf-1",
@@ -477,6 +507,7 @@ mod tests {
             error_code: None,
             error_detail: None,
             latency_ms: 8,
+            refused_by_mediator: false,
         });
         record_trust_check(TrustCheckAuditEvent {
             surface_id: "surf-1",
@@ -492,6 +523,7 @@ mod tests {
             error_code: Some("TRUST_REGISTRY_UNREACHABLE"),
             error_detail: Some("no active trust registry connection for id 'tr-b'"),
             latency_ms: 0,
+            refused_by_mediator: false,
         });
     }
 
@@ -516,6 +548,7 @@ mod tests {
             error_code: (!ok).then_some("AGENT_CARD_UNAVAILABLE"),
             error_detail: None,
             latency_ms: 0,
+            refused_by_mediator: false,
         }
     }
 
@@ -580,6 +613,7 @@ mod tests {
                     error_code: None,
                     error_detail: None,
                     latency_ms: 17,
+                    refused_by_mediator: false,
                 })
             });
         });
@@ -623,6 +657,7 @@ mod tests {
                 error_code: None,
                 error_detail: None,
                 latency_ms: 23,
+                refused_by_mediator: false,
             });
         });
 
@@ -661,6 +696,7 @@ mod tests {
                 error_code: Some(NOT_RECOGNIZED),
                 error_detail: Some("Registry answered `recognized: false`"),
                 latency_ms: 42,
+                refused_by_mediator: false,
             });
         });
 
@@ -692,6 +728,7 @@ mod tests {
                 error_code: Some(NOT_AUTHORIZED),
                 error_detail: Some("Registry returned empty response body \u{2014} no matching trust record"),
                 latency_ms: 55,
+                refused_by_mediator: false,
             });
         });
 
@@ -722,6 +759,7 @@ mod tests {
                 error_code: Some("TRUST_REGISTRY_UNREACHABLE"),
                 error_detail: Some("no active trust registry connection for id 'tr-7'"),
                 latency_ms: 0,
+                refused_by_mediator: false,
             });
         });
 
@@ -742,6 +780,59 @@ mod tests {
             "WARN event must carry the per-failure detail so operators can diagnose without DEBUG"
         );
         assert_eq!(field(ev, "latency_ms"), Some("0"));
+    }
+
+    #[test]
+    fn each_error_code_names_the_layer_that_failed() {
+        use crate::trust_registry_verification::trust_check_executor::{
+            AGENT_CARD_UNAVAILABLE, AUTHORITY_NOT_FOUND, IDENTITY_VP_VERIFICATION_FAILED,
+            MANAGED_AGENT_IDENTITY_UNAVAILABLE, QUERY_FAILED, QUERY_TIMEOUT, TARGET_AGENT_IDENTITY_UNAVAILABLE,
+            TEMPLATE_RESOLUTION_FAILED, TRUST_REGISTRY_METADATA_UNAVAILABLE, TRUST_REGISTRY_UNREACHABLE,
+        };
+        for code in [
+            TRUST_REGISTRY_UNREACHABLE,
+            QUERY_FAILED,
+            QUERY_TIMEOUT,
+            TEMPLATE_RESOLUTION_FAILED,
+            AGENT_CARD_UNAVAILABLE,
+            TRUST_REGISTRY_METADATA_UNAVAILABLE,
+            IDENTITY_VP_VERIFICATION_FAILED,
+            TARGET_AGENT_IDENTITY_UNAVAILABLE,
+            MANAGED_AGENT_IDENTITY_UNAVAILABLE,
+            AUTHORITY_NOT_FOUND,
+        ] {
+            assert_eq!(failure_layer(Some(code), false), LAYER_GATEWAY, "{code}");
+        }
+        assert_eq!(failure_layer(Some(TRUST_REGISTRY_PROBLEM_REPORT), false), LAYER_TRUST_REGISTRY);
+        assert_eq!(failure_layer(Some(TRUST_REGISTRY_PROBLEM_REPORT), true), LAYER_MEDIATOR);
+        assert_eq!(failure_layer(Some(TRUST_REGISTRY_PARSE_ERROR), false), LAYER_TRUST_REGISTRY);
+        for code in [Some(NOT_RECOGNIZED), Some(NOT_AUTHORIZED), None] {
+            assert_eq!(failure_layer(code, false), "", "{code:?}");
+        }
+    }
+
+    #[test]
+    fn an_error_event_names_the_layer_that_failed() {
+        let refusal = |surface_id, refused_by_mediator| TrustCheckAuditEvent {
+            surface_id,
+            error_code: Some("TRUST_REGISTRY_PROBLEM_REPORT"),
+            error_detail: Some("[w.m.me.res.storage.busy] try again later"),
+            refused_by_mediator,
+            ..caller_check(surface_id)
+        };
+        let captured = capture(|| {
+            record_trust_check(refusal("surface-layer-mediator", true));
+            record_trust_check(refusal("surface-layer-registry", false));
+        });
+
+        let layer_of = |surface_id| {
+            captured
+                .iter()
+                .find(|e| field(e, "surface_id") == Some(surface_id))
+                .and_then(|e| field(e, "failure_layer"))
+        };
+        assert_eq!(layer_of("surface-layer-mediator"), Some("mediator"));
+        assert_eq!(layer_of("surface-layer-registry"), Some("trust_registry"));
     }
 
     #[test]

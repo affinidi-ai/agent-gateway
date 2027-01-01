@@ -95,18 +95,15 @@ pub(super) fn legacy_sse_message(
     uri: &axum::http::Uri,
     modern_request: bool,
 ) -> bool {
-    let endpoint = surface
-        .target
-        .endpoint
-        .as_str();
-    let holds_sessions = endpoint.starts_with("fabric://") || (endpoint.starts_with("proxy://") && !modern_request);
+    let modern_on_a_proxy = modern_request
+        && surface
+            .target
+            .endpoint
+            .starts_with("proxy://");
     surface.channel_protocol() == crate::config::ChannelProtocol::Mcp
         && method == axum::http::Method::POST
-        && holds_sessions
-        && uri
-            .path()
-            .contains("/mcp/messages")
-        && crate::mcp::sse_server::extract_session_id(uri.query()).is_some()
+        && !modern_on_a_proxy
+        && super::gateway_legacy_sse_session_id(surface, uri).is_some()
 }
 
 #[cfg(test)]

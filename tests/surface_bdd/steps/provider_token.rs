@@ -670,6 +670,20 @@ fn gateway_log_does_not_contain(
     assert!(!log.contains(&text), "the gateway log contains {text:?}");
 }
 
+#[then(expr = "the response body contains {string}")]
+fn response_body_contains(
+    world: &mut SurfaceWorld,
+    text: String,
+) {
+    let body = world
+        .caller_response
+        .as_ref()
+        .expect("the caller must have received a response")
+        .body
+        .to_string();
+    assert!(body.contains(&text), "the response body does not contain {text:?}: {body}");
+}
+
 #[then(expr = "the response body does not contain {string}")]
 fn response_body_does_not_contain(
     world: &mut SurfaceWorld,

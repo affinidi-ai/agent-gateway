@@ -89,6 +89,9 @@ pub enum RejectionReason {
     /// The identity presentation the request's Target or peer gateway should
     /// get could not be signed or put in the request, so it was not sent.
     IdentityPresentationUnavailable,
+    /// A Legacy SSE message POST for a session opened by another caller, or
+    /// on another surface variant, answered as an unknown session is.
+    LegacySseSessionNotOwned,
 }
 
 /// What `target.auth.fallback` did with a request whose Target credential was not sent.

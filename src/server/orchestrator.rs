@@ -1261,6 +1261,11 @@ pub async fn run_axum_proxy(
         .await?,
     ));
     if let Some(ref issuer) = vc_issuer {
+        crate::identity::didcomm_signing::init(
+            issuer
+                .signing_algorithm()
+                .await,
+        );
         crate::payment_credentials::set_global_payment_vc_issuer(Arc::clone(issuer));
     }
 

@@ -53,6 +53,34 @@ fn write_caller_jwt_strategy(base_dir: &Path) {
     .unwrap();
 }
 
+/// How a gateway's DIDs and DIDComm envelopes differ from the harness default.
+#[derive(Debug, Clone, Default)]
+pub struct DidcommPlan {
+    /// `did.key_agreement_algorithm`, e.g. `mlkem1024`; the default key agreement when `None`.
+    pub key_agreement_algorithm: Option<&'static str>,
+    /// `did.refuse_didcomm_downgrade`.
+    pub refuse_downgrade: bool,
+}
+
+/// Apply `plan` to the `gateway.json` that [`write_fabric_gateway_config`] wrote. Its
+/// Connection Points are `did:webvh` DIDs, so the gateway also serves their DID logs.
+pub fn write_didcomm_settings(
+    base_dir: &Path,
+    plan: &DidcommPlan,
+) {
+    let path = base_dir.join("gateway.json");
+    let mut gateway: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    if let Some(algorithm) = plan.key_agreement_algorithm {
+        gateway["did"]["key_agreement_algorithm"] = serde_json::json!(algorithm);
+    }
+    if plan.refuse_downgrade {
+        gateway["did"]["refuse_didcomm_downgrade"] = serde_json::json!(true);
+    }
+    gateway["routes"]["connection-points"] =
+        serde_json::json!({ "type": "connection_point", "prefix": "/connection-points" });
+    std::fs::write(&path, serde_json::to_string_pretty(&gateway).unwrap()).unwrap();
+}
+
 /// Write the full config tree for one gateway listening on `gateway_port` and
 /// exposing `surfaces`.
 pub fn write_fabric_gateway_config(

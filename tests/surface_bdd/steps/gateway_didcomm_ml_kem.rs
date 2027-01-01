@@ -16,6 +16,25 @@ async fn remote_gateway_is_connected_through(
     name: String,
     did_method: String,
 ) {
+    seed_connected_gateway(world, name, did_method.clone(), did_method);
+}
+
+#[given(expr = "remote gateway {string} is connected through a {string} Connection Point stored as {string}")]
+async fn remote_gateway_is_connected_through_stored_as(
+    world: &mut SurfaceWorld,
+    name: String,
+    did_method: String,
+    stored_did_method: String,
+) {
+    seed_connected_gateway(world, name, did_method, stored_did_method);
+}
+
+fn seed_connected_gateway(
+    world: &mut SurfaceWorld,
+    name: String,
+    did_method: String,
+    stored_did_method: String,
+) {
     assert!(world.infra.is_none(), "a connected gateway is seeded before the gateway starts");
     let id = format!("bdd-{name}");
     world
@@ -24,6 +43,7 @@ async fn remote_gateway_is_connected_through(
             id: id.clone(),
             name: name.clone(),
             did_method,
+            stored_did_method,
         });
     world
         .remote_gateways

@@ -12,6 +12,25 @@ pub enum ConnectionPointDidMethod {
     Peer,
 }
 
+impl ConnectionPointDidMethod {
+    /// The method a DID is written in: `did:webvh` and `did:web` as themselves, `did:peer` and
+    /// `did:key` as `Peer`, the method with no DID document to publish. `None` for any other
+    /// prefix.
+    pub fn of_did(did: &str) -> Option<Self> {
+        if did.starts_with("did:peer:") || did.starts_with("did:key:") {
+            return Some(Self::Peer);
+        }
+        if did.starts_with("did:web:") {
+            return Some(Self::Web);
+        }
+        #[cfg(feature = "didwebvh")]
+        if did.starts_with("did:webvh:") {
+            return Some(Self::Webvh);
+        }
+        None
+    }
+}
+
 /// Type of connection point
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -339,6 +358,12 @@ impl GatewayConnectionPoint {
         }
     }
 
+    /// The DID method of `connection_point_did`, which a record stored with another method does
+    /// not outrank; the stored method only for a DID of an unknown prefix.
+    pub fn effective_did_method(&self) -> ConnectionPointDidMethod {
+        ConnectionPointDidMethod::of_did(&self.connection_point_did).unwrap_or_else(|| self.did_method.clone())
+    }
+
     pub fn is_announced(&self) -> bool {
         self.mediator_did.is_some()
     }
@@ -359,7 +384,38 @@ impl StorableEntity for GatewayConnectionPoint {
 
 #[cfg(test)]
 mod tests {
-    use super::{ConnectionPointType, GatewayConnectionPoint};
+    use super::{ConnectionPointDidMethod, ConnectionPointType, GatewayConnectionPoint};
+
+    #[test]
+    fn a_did_method_is_read_from_the_prefix_of_a_did() {
+        assert_eq!(ConnectionPointDidMethod::of_did("did:web:example.com:cp"), Some(ConnectionPointDidMethod::Web));
+        assert_eq!(ConnectionPointDidMethod::of_did("did:peer:2.Vz6Mk"), Some(ConnectionPointDidMethod::Peer));
+        assert_eq!(ConnectionPointDidMethod::of_did("did:key:z6Mk"), Some(ConnectionPointDidMethod::Peer));
+        #[cfg(feature = "didwebvh")]
+        assert_eq!(
+            ConnectionPointDidMethod::of_did("did:webvh:QmScid:example.com:cp"),
+            Some(ConnectionPointDidMethod::Webvh)
+        );
+        assert_eq!(ConnectionPointDidMethod::of_did("did:example:cp"), None);
+        assert_eq!(ConnectionPointDidMethod::of_did("did:webx:example.com"), None);
+        assert_eq!(ConnectionPointDidMethod::of_did("not-a-did"), None);
+    }
+
+    #[test]
+    fn a_stored_did_method_gives_way_to_the_did_except_for_an_unknown_prefix() {
+        let mut point = temporary_point();
+        point.did_method = ConnectionPointDidMethod::Peer;
+        point.connection_point_did = "did:web:example.com:cp".to_string();
+        assert_eq!(point.effective_did_method(), ConnectionPointDidMethod::Web);
+
+        point.did_method = ConnectionPointDidMethod::Web;
+        point.connection_point_did = "did:peer:2.Vz6Mk".to_string();
+        assert_eq!(point.effective_did_method(), ConnectionPointDidMethod::Peer);
+
+        point.did_method = ConnectionPointDidMethod::Peer;
+        point.connection_point_did = "did:example:cp".to_string();
+        assert_eq!(point.effective_did_method(), ConnectionPointDidMethod::Peer);
+    }
 
     fn temporary_point() -> GatewayConnectionPoint {
         GatewayConnectionPoint::new(

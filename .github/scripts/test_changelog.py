@@ -117,6 +117,38 @@ class ChangelogTests(unittest.TestCase):
             "- **Add release flow** — Reviewed details."
         )
 
+    def entry_count_of(self, *fragments: dict) -> int:
+        with tempfile.TemporaryDirectory() as directory:
+            wip = Path(directory)
+            for data in fragments:
+                (wip / changelog.fragment_name(data["branch"])).write_text(yaml.safe_dump(data))
+            with patch.object(changelog, "WIP_DIR", wip), patch("builtins.print") as output:
+                changelog.cmd_entry_count(type("Args", (), {})())
+        return output.call_args.args[0]
+
+    def test_entry_count_adds_entries_across_fragments(self) -> None:
+        two = fragment("feat/two", "added")
+        two["changes"]["fixed"] = fragment("feat/two")["changes"]["fixed"]
+        self.assertEqual(self.entry_count_of(fragment("fix/one"), two), 3)
+
+    def test_entry_count_is_zero_when_fragments_have_no_entries(self) -> None:
+        empty = {"branch": "chore/ci", "changes": {name: [] for name in changelog.BUCKETS}}
+        self.assertEqual(self.entry_count_of(empty), 0)
+
+    def test_entry_count_is_zero_without_fragments(self) -> None:
+        self.assertEqual(self.entry_count_of(), 0)
+
+    def test_entry_count_rejects_an_invalid_fragment(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            wip = Path(directory)
+            (wip / "broken.yaml").write_text("not: the repository schema\n")
+            with (
+                patch.object(changelog, "WIP_DIR", wip),
+                patch("sys.stderr", StringIO()),
+                self.assertRaises(SystemExit),
+            ):
+                changelog.cmd_entry_count(type("Args", (), {})())
+
     def next_version(self, section: str, current: str, bump: str | None) -> tuple[str, str]:
         fragments = [(Path("fragment.yaml"), fragment("feat/x", section))]
         args = type("Args", (), {"current": current, "bump": bump})()
@@ -198,6 +230,37 @@ class ChangelogTests(unittest.TestCase):
             self.assertIn("## [0.3.17]", notes.read_text())
             self.assertFalse(any(wip.glob("*.yaml")))
             self.assertTrue((history / "0.3.17" / "fix_release.yaml").exists())
+
+    def test_release_rejects_a_version_that_is_not_x_y_z(self) -> None:
+        for version in ("../0.3.17", "0.3.17/..", "0.3", "v0.3.17", "0.3.17-rc.1", "0.3.17\n"):
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                wip = root / ".changelog" / "wip"
+                history = root / ".changelog" / "history"
+                changelog_file = root / "CHANGELOG.md"
+                wip.mkdir(parents=True)
+                (wip / "fix_release.yaml").write_text(yaml.safe_dump(fragment("fix/release")))
+                changelog_file.write_text("# Changelog\n")
+                args = type(
+                    "Args",
+                    (),
+                    {"version": version, "date": "2026-10-05", "notes_out": None},
+                )()
+                with (
+                    patch.object(changelog, "ROOT", root),
+                    patch.object(changelog, "WIP_DIR", wip),
+                    patch.object(changelog, "HISTORY_DIR", history),
+                    patch.object(changelog, "CHANGELOG", changelog_file),
+                    patch("sys.stderr", new_callable=StringIO) as errors,
+                    self.assertRaises(SystemExit),
+                ):
+                    changelog.cmd_release(args)
+
+                self.assertIn("version must be MAJOR.MINOR.PATCH", errors.getvalue())
+                self.assertEqual(changelog_file.read_text(), "# Changelog\n")
+                self.assertTrue((wip / "fix_release.yaml").exists())
+                self.assertFalse(history.exists())
+                self.assertEqual(sorted(p.name for p in root.iterdir()), [".changelog", "CHANGELOG.md"])
 
 
 if __name__ == "__main__":

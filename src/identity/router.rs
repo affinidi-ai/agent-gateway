@@ -404,7 +404,7 @@ pub async fn create_identity_api_router(
                 .map(|oidc| oidc.storage.clone())
         });
 
-    // Reuse trust registry listener manager for agents-api onboarding
+    // The trust registry listener manager, shared with the agents-api routes and the issuer routes.
     let agents_api_listener_manager = trust_registry_listener_manager.clone();
 
     // Create gateway channel cache
@@ -496,10 +496,9 @@ pub async fn create_identity_api_router(
         .route("/onboard/{uuid}/rpc", post(handlers::handle_onboarding_message))
         .route("/onboard/{uuid}/", post(handlers::handle_onboarding_message))
         .route("/onboard/{uuid}", post(handlers::handle_onboarding_message))
-        // Agents API routes (for local agents to onboard and verify JWTs).
-        // NOTE: /agents-api/v1/sign-jwt is admin-only and registered on the
-        // RBAC-gated `auth_manager_router` below, not here.
-        .route("/agents-api/v1/onboard", post(crate::agents_api::handlers::onboard))
+        // Agents API: verify-jwt is public. /agents-api/v1/onboard needs identity.issue and is
+        // registered on `rbac_identity_router`; /agents-api/v1/sign-jwt is admin-only and is
+        // registered on the RBAC-gated `auth_manager_router`.
         .route("/agents-api/v1/verify-jwt", post(crate::agents_api::handlers::verify_jwt))
         .layer(Extension(agents_api_listener_manager.clone()))
         .with_state(state.clone());
@@ -845,6 +844,14 @@ pub async fn create_identity_api_router(
             .route(
                 "/v1/identity/issue",
                 post(handlers::issue_credential).layer(require_feature(s.clone(), r.clone(), Feature::IdentityIssue)),
+            )
+            .route(
+                "/agents-api/v1/onboard",
+                post(crate::agents_api::handlers::onboard).layer(require_feature(
+                    s.clone(),
+                    r.clone(),
+                    Feature::IdentityIssue,
+                )),
             )
             // H5 — config reload (reads disk and reapplies)
             .route(

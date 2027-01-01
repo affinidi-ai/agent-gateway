@@ -28,6 +28,16 @@ Configured on the Access Point as `caller_authentication.methods`, and on a Tran
 | DID Auth | `did_auth` | A DID Auth session token |
 | mTLS | `mtls` | A TLS client certificate |
 
+### How an API key is read
+
+An `api_key` or `api_key_provider` method reads the key from the header its `extraction.field`
+names. The header may carry the key bare or as a `Bearer` token, so `Authorization: <key>` and
+`Authorization: Bearer <key>` both authenticate. The scheme matches in any case. An API Key
+Provider key is looked up once, by the token after the scheme, or by the value as sent when it
+has no `Bearer` scheme. The keys in an `api_key` secret are compared with the token and with the
+value as sent, so a stored key that itself starts with `Bearer ` still matches. Any other scheme,
+such as `Basic`, is compared as sent.
+
 ### Which claim names a JWT caller
 
 A JWT verification strategy names the claim that identifies a caller with `principal_claim`
@@ -1741,6 +1751,12 @@ serving.
 A rule that derives the managed agent's DID. `ManagedIdentityConfig`
 ([`models.rs`](../src/source_auth/models.rs)) has five modes. It is set per identity
 slot on the surface, and a Transit Point may override it for its own outbound leg.
+
+Surfaces issue identities for their agents and callers through these rules. No management endpoint
+issues an agent identity without the `identity.issue` permission, which only administrators hold
+by default; `POST /v1/identity/issue` and `POST /agents-api/v1/onboard` both need it, from a
+session or a management token. Neither limits how many identities it issues, and on a gateway
+with no sign-in backend neither route is served, so both answer `404`.
 
 | Mode | Derives the DID from | Counts in policy as |
 | --- | --- | --- |

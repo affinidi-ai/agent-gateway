@@ -3,6 +3,7 @@
 
 Usage:
     changelog.py check [--require BRANCH]
+    changelog.py entry-count
     changelog.py next-version CURRENT [--bump patch|minor|major]
     changelog.py release VERSION [--date YYYY-MM-DD] [--notes-out PATH]
     changelog.py notes VERSION
@@ -13,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -25,6 +27,7 @@ ROOT = Path(__file__).resolve().parents[2]
 WIP_DIR = ROOT / ".changelog" / "wip"
 HISTORY_DIR = ROOT / ".changelog" / "history"
 CHANGELOG = ROOT / "CHANGELOG.md"
+VERSION_PATTERN = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
 SECTIONS = ["breaking", "security", "added", "changed", "fixed", "removed"]
 
 
@@ -86,6 +89,14 @@ def cmd_check(args: argparse.Namespace) -> None:
 
     fragments = load_all()
     print(f"ok: {len(fragments)} changelog fragment(s) valid")
+
+
+def entry_count(fragments: list[tuple[Path, dict]]) -> int:
+    return sum(len(entries or []) for _, data in fragments for entries in data["changes"].values())
+
+
+def cmd_entry_count(args: argparse.Namespace) -> None:
+    print(entry_count(load_all()))
 
 
 def populated_sections(fragments: list[tuple[Path, dict]]) -> set[str]:
@@ -220,6 +231,10 @@ def archive_fragments(version: str, fragments: list[tuple[Path, dict]]) -> None:
 
 
 def cmd_release(args: argparse.Namespace) -> None:
+    # The version names a folder under .changelog/history, so it must be a plain X.Y.Z.
+    if not VERSION_PATTERN.fullmatch(args.version):
+        print(f"error: version must be MAJOR.MINOR.PATCH, got {args.version!r}", file=sys.stderr)
+        raise SystemExit(1)
     fragments = load_all()
     if not fragments:
         print("error: no changelog fragments in .changelog/wip/", file=sys.stderr)
@@ -270,6 +285,11 @@ def main() -> None:
     check_parser = sub.add_parser("check", help="validate changelog fragments")
     check_parser.add_argument("--require", metavar="BRANCH")
     check_parser.set_defaults(func=cmd_check)
+
+    entries = sub.add_parser(
+        "entry-count", help="print how many changelog entries the pending fragments hold"
+    )
+    entries.set_defaults(func=cmd_entry_count)
 
     next_version = sub.add_parser("next-version", help="print the selected bump and next version")
     next_version.add_argument("current")
