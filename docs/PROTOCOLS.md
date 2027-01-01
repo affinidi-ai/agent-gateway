@@ -1210,12 +1210,16 @@ Direct-route matching is on a path-segment boundary, and the longest matching
 product that maintains the proxy through the API. It is a label only and grants
 or restricts nothing; on update, absent keeps it and an empty string clears it.
 
-An MCP proxy's OpenAPI spec, YAML or JSON, is at most 2 MiB, and its parsed form
-holds at most 1,000,000 values and mapping keys and 8 MiB of text. Validate,
-create and update refuse a spec past these limits as too large or too complex,
-and the gateway does not load a stored proxy whose spec is past them (it logs a
-warning). The spec is parsed on the blocking pool, at most four specs at a time
-across the gateway; a request beyond that waits for a free slot.
+The parsed form of an MCP proxy's OpenAPI spec, YAML or JSON, holds at most
+1,000,000 values and mapping keys and 8 MiB of text, YAML aliases expanded. A
+number written in more than 256 characters counts its text too. Validate, create
+and update refuse a spec past these limits as too large or too complex. The
+management API's request body limit (2 MiB) bounds a submitted spec first, with
+`413`; a stored spec over 2 MiB is refused when it is loaded. The gateway does not
+load a stored proxy whose spec is refused: it logs a warning at startup, and calls
+to the proxy fail until its spec or base URL changes. Specs are parsed and turned
+into tool catalogs on the blocking pool, at most four at a time across the
+gateway; a request beyond that waits for a free slot.
 
 In the dashboard, the Add MCP Proxy wizard and the proxy's Routing tab carry an
 "Also serve on its own route (no sign-in)" switch (on by default, matching the

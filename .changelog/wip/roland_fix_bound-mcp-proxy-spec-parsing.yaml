@@ -10,10 +10,20 @@ changes:
       description: >-
         The gateway now refuses an MCP Proxy's OpenAPI spec over 2 MiB, or one
         whose parsed form would hold more than 1,000,000 values and keys or
-        8 MiB of text, when it validates, creates or updates the proxy, and
-        does not load a stored proxy whose spec is past these limits (it logs
-        a warning). The refusal says only that the spec is too large or too
-        complex. The validate route now parses the spec on the blocking pool,
-        as create and update already did, and at most four specs are parsed
-        at a time across the gateway; a request beyond that waits for a slot.
-  breaking: []
+        8 MiB of text, when it validates, creates, updates or loads the proxy.
+        The refusal says only that the spec is too large or too complex. At
+        most four specs are parsed and turned into tool catalogs at a time
+        across the gateway, on the blocking pool; a request beyond that waits.
+        A stored proxy whose spec is refused is parsed once, not again for
+        every request to it.
+  breaking:
+    - timestamp: '2027-01-01T15:00:00Z'
+      title: Refuse an MCP Proxy's OpenAPI spec past the new parse limits
+      description: >-
+        A spec over 2 MiB, or whose parsed form holds more than 1,000,000
+        values and keys or 8 MiB of text, YAML aliases expanded, was accepted
+        before. Create and update now answer 400, and a proxy already stored
+        with such a spec no longer loads: the gateway logs "Failed to create
+        MCP server for proxy" with the proxy's name at startup, and calls to
+        the proxy fail. To keep the proxy, update it with a smaller spec, for
+        example one with only the operations its tools need.

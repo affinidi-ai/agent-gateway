@@ -15,6 +15,8 @@ const MAX_SPEC_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SPEC_NODES: usize = 1_000_000;
 /// The most bytes of text, strings and mapping keys together, the parsed spec may hold.
 const MAX_SPEC_TEXT_BYTES: usize = 4 * MAX_SPEC_BYTES;
+/// The longest a number may be written, in bytes, before its text is charged to the budget.
+const UNCHARGED_NUMBER_BYTES: usize = 256;
 
 #[derive(Debug)]
 pub(super) enum SpecParseError {
@@ -39,15 +41,15 @@ impl fmt::Display for SpecParseError {
 /// Parses `spec` as YAML, JSON included, into the JSON value `serde_yaml` would give, or refuses
 /// it when it is over [`MAX_SPEC_BYTES`] or its parsed form would hold more than
 /// [`MAX_SPEC_NODES`] values and keys or [`MAX_SPEC_TEXT_BYTES`] of text. The parse stops at the
-/// first value past the budget. It runs on the calling thread: call it through
-/// [`on_a_parse_slot`].
+/// first value past the budget. One mapping reads differently: `serde_json` takes its own private
+/// number key for a number, and here it stays a key. It runs on the calling thread: call it
+/// through [`on_a_parse_slot`].
 pub(super) fn parse_spec(spec: &str) -> Result<Value, SpecParseError> {
     parse_within(spec, Limits::SPEC)
 }
 
-/// The most spec parses that run at once, across the process. The budget bounds each parse on
-/// its own (on the order of 100 MB at the most); this bounds them together, so many requests
-/// at once cannot add up past what the host has.
+/// The most spec parses that run at once, across the process. The budget bounds what each parse
+/// builds; this bounds how many build at once, so requests sent together do not add up.
 const MAX_CONCURRENT_PARSES: usize = 4;
 
 /// One slot for each spec parse running now: [`on_a_parse_slot`] holds one while it parses.
@@ -117,6 +119,10 @@ fn parse_within(
     let budget = Budget {
         nodes: Cell::new(limits.nodes),
         text_bytes: Cell::new(limits.text_bytes),
+        number_bytes: match longest_number_run(spec) {
+            0..=UNCHARGED_NUMBER_BYTES => 0,
+            longest => longest,
+        },
         exceeded: Cell::new(false),
     };
     let parsed = ValueSeed(&budget).deserialize(serde_yaml::Deserializer::from_str(spec));
@@ -126,11 +132,38 @@ fn parse_within(
     parsed.map_err(SpecParseError::Invalid)
 }
 
+/// The length in bytes of the longest run of `spec` that could be the text of one number: at least
+/// as long as the text of any number in it. `serde_yaml` also reads a number from a quoted scalar
+/// tagged as one, so the characters of an escape count, and an escaped line break joins its lines.
+fn longest_number_run(spec: &str) -> usize {
+    let (mut longest, mut run) = (0, 0);
+    let mut characters = spec.chars().peekable();
+    while let Some(character) = characters.next() {
+        match character {
+            '0'..='9' | 'a'..='f' | 'A'..='F' | '.' | '+' | '-' | 'x' | 'o' | 'u' | 'U' => run += 1,
+            '\\' => {
+                run += 1;
+                while characters
+                    .next_if(|next| matches!(next, '\n' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}' | ' ' | '\t'))
+                    .is_some()
+                {}
+            }
+            _ => run = 0,
+        }
+        longest = longest.max(run);
+    }
+    longest
+}
+
 /// What is left of the budget while one spec is parsed. Every value and every mapping key costs
-/// one node, and every string and key also costs its length in text bytes.
+/// one node, and every string and key also costs its length in text bytes. A number arrives
+/// without its text, which `serde_yaml` reads again each time an alias repeats it, so every number
+/// costs the length of the longest the spec could hold, once that is over
+/// [`UNCHARGED_NUMBER_BYTES`].
 struct Budget {
     nodes: Cell<usize>,
     text_bytes: Cell<usize>,
+    number_bytes: usize,
     exceeded: Cell<bool>,
 }
 
@@ -196,7 +229,8 @@ impl<'de> Visitor<'de> for ValueSeed<'_> {
         self,
         value: i64,
     ) -> Result<Value, E> {
-        self.0.charge(0)?;
+        self.0
+            .charge(self.0.number_bytes)?;
         Ok(Value::Number(value.into()))
     }
 
@@ -204,7 +238,8 @@ impl<'de> Visitor<'de> for ValueSeed<'_> {
         self,
         value: i128,
     ) -> Result<Value, E> {
-        self.0.charge(0)?;
+        self.0
+            .charge(self.0.number_bytes)?;
         Number::deserialize(de::value::I128Deserializer::new(value)).map(Value::Number)
     }
 
@@ -212,7 +247,8 @@ impl<'de> Visitor<'de> for ValueSeed<'_> {
         self,
         value: u64,
     ) -> Result<Value, E> {
-        self.0.charge(0)?;
+        self.0
+            .charge(self.0.number_bytes)?;
         Ok(Value::Number(value.into()))
     }
 
@@ -220,7 +256,8 @@ impl<'de> Visitor<'de> for ValueSeed<'_> {
         self,
         value: u128,
     ) -> Result<Value, E> {
-        self.0.charge(0)?;
+        self.0
+            .charge(self.0.number_bytes)?;
         Number::deserialize(de::value::U128Deserializer::new(value)).map(Value::Number)
     }
 
@@ -228,7 +265,8 @@ impl<'de> Visitor<'de> for ValueSeed<'_> {
         self,
         value: f64,
     ) -> Result<Value, E> {
-        self.0.charge(0)?;
+        self.0
+            .charge(self.0.number_bytes)?;
         Ok(Number::from_f64(value).map_or(Value::Null, Value::Number))
     }
 
@@ -338,8 +376,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        Limits, MAX_SPEC_BYTES, MAX_SPEC_NODES, MAX_SPEC_TEXT_BYTES, SpecParseError, on_a_slot, parse_spec,
-        parse_within,
+        Limits, MAX_CONCURRENT_PARSES, MAX_SPEC_BYTES, MAX_SPEC_NODES, MAX_SPEC_TEXT_BYTES, PARSE_SLOTS, ParseNotRun,
+        SpecParseError, UNCHARGED_NUMBER_BYTES, longest_number_run, on_a_slot, parse_spec, parse_within,
     };
     use crate::mcp_proxies::handlers::{McpServerManager, ValidateSpecRequest, validate_openapi_spec};
     use crate::mcp_proxies::types::McpProxy;
@@ -373,6 +411,117 @@ mod tests {
         }
         assert_eq!(most.load(Ordering::SeqCst), 2);
         assert_eq!(slots.available_permits(), 2);
+    }
+
+    fn one_slot() -> &'static tokio::sync::Semaphore {
+        Box::leak(Box::new(tokio::sync::Semaphore::new(1)))
+    }
+
+    #[tokio::test]
+    async fn a_parse_that_panics_is_reported_and_frees_its_slot() {
+        let slots = one_slot();
+
+        let result = on_a_slot(slots, || -> () { panic!("a parse that panics") }).await;
+
+        assert!(matches!(result, Err(ParseNotRun)));
+        assert_eq!(slots.available_permits(), 1);
+    }
+
+    /// A parse cannot be stopped once it runs, so a caller that goes away must not free its slot:
+    /// more parses than there are slots would then run.
+    #[tokio::test]
+    async fn a_parse_whose_caller_went_away_keeps_its_slot_until_it_ends() {
+        let slots = one_slot();
+        let (started, parse_started) = tokio::sync::oneshot::channel();
+        let (finish, may_finish) = std::sync::mpsc::channel::<()>();
+        let caller = tokio::spawn(on_a_slot(slots, move || {
+            let _ = started.send(());
+            let _ = may_finish.recv();
+        }));
+        parse_started
+            .await
+            .expect("the parse started");
+
+        caller.abort();
+        assert!(
+            caller
+                .await
+                .expect_err("the caller went away")
+                .is_cancelled()
+        );
+        assert_eq!(slots.available_permits(), 0, "the running parse lost its slot");
+
+        finish
+            .send(())
+            .expect("the parse is still running");
+        let freed = tokio::time::timeout(std::time::Duration::from_secs(5), slots.acquire()).await;
+        assert!(freed.is_ok(), "the finished parse kept its slot");
+    }
+
+    /// Validate and the catalog load behind create, update and the startup load wait while every
+    /// parse slot is taken, and finish once one is free.
+    #[tokio::test]
+    async fn validate_and_create_wait_for_a_parse_slot() {
+        let wait = std::time::Duration::from_millis(200);
+        let manager = McpServerManager::new();
+        let proxy = proxy(WEATHER_SPEC);
+        let every_slot = PARSE_SLOTS
+            .acquire_many(MAX_CONCURRENT_PARSES as u32)
+            .await
+            .expect("the parse slots are open");
+
+        let waiting = tokio::time::timeout(wait, validate(WEATHER_SPEC.into())).await;
+        assert!(waiting.is_err(), "validate did not wait for a parse slot");
+        let waiting = tokio::time::timeout(wait, manager.create_server(&proxy)).await;
+        assert!(waiting.is_err(), "create did not wait for a parse slot");
+
+        drop(every_slot);
+        assert_eq!(validate(WEATHER_SPEC.into()).await, (true, None));
+        manager
+            .create_server(&proxy)
+            .await
+            .expect("the weather fixture is registered");
+    }
+
+    /// The host is resolved off the runtime worker, and without a parse slot: a slow name server
+    /// must not hold up other parses.
+    #[tokio::test]
+    async fn validate_checks_the_base_url_without_a_parse_slot_and_names_the_spec_first() {
+        let resolved_before = crate::url_validation::resolutions_on_this_thread();
+        let validate = |spec: &str, base_url: &str| {
+            let request = ValidateSpecRequest {
+                openapi_spec: spec.into(),
+                base_url: base_url.into(),
+            };
+            async move {
+                let Json(answer) = validate_openapi_spec(Json(request))
+                    .await
+                    .expect("the validate route answers");
+                assert!(!answer.valid);
+                answer
+                    .error
+                    .expect("a refusal says why")
+            }
+        };
+
+        // A name under `.invalid` never resolves, and is looked up because nothing refuses it by name.
+        let error = validate(WEATHER_SPEC, "http://spec-host.invalid").await;
+        assert!(error.starts_with("DNS resolution failed"), "{error}");
+        assert_eq!(
+            crate::url_validation::resolutions_on_this_thread(),
+            resolved_before,
+            "the host was resolved on the runtime worker"
+        );
+        assert!(
+            validate(WEATHER_SPEC, "not a url")
+                .await
+                .starts_with("Invalid base URL: ")
+        );
+        assert!(
+            validate("openapi: [not, a, spec", "not a url")
+                .await
+                .starts_with("Invalid YAML: ")
+        );
     }
 
     const WEATHER_SPEC: &str = include_str!("../../tests/bdd_support/fixtures/weather-openapi.yaml");
@@ -421,7 +570,7 @@ mod tests {
     async fn validate_refuses_a_spec_past_the_parse_budget() {
         for spec in specs_past_the_budget() {
             assert!(spec.len() < 128 * 1024, "the spec is small: {} bytes", spec.len());
-            assert_eq!(validate(spec).await, (false, Some(format!("Invalid YAML: {PAST_THE_BUDGET}"))));
+            assert_eq!(validate(spec).await, (false, Some(PAST_THE_BUDGET.into())));
         }
     }
 
@@ -516,6 +665,70 @@ mod tests {
         assert!(is_past_the_budget(parse_within(nodes, limits(nodes.len(), 8, 2))));
         assert_eq!(parse_within(text, limits(text.len(), 5, 8)).unwrap(), json!({"a": "abc", "b": "abc"}));
         assert!(is_past_the_budget(parse_within(text, limits(text.len(), 5, 7))));
+    }
+
+    /// A number's text is read again each time an alias repeats it, so it counts against the
+    /// budget however the number is written.
+    #[test]
+    fn the_budget_counts_the_text_of_long_numbers() {
+        let zeros = "0".repeat(64 * 1024);
+        let escaped = "\\x30".repeat(64 * 1024);
+        let joined = format!("{}\\\n  ", "0".repeat(200)).repeat(320);
+        let copies = ["*n"; 200].join(",");
+        for number in [
+            format!("1.{zeros}"),
+            format!("0x{zeros}1"),
+            format!("!!float '1.{zeros}'"),
+            format!("!!float \"1.{escaped}\""),
+            format!("!!float \"1.{joined}\""),
+        ] {
+            let once = format!("number: &n {number}\n");
+            assert!(parse_spec(&once).unwrap()["number"].is_number(), "{}", &once[..40]);
+            assert!(is_past_the_budget(parse_spec(&format!("{once}copies: [{copies}]\n"))), "{}", &once[..40]);
+        }
+    }
+
+    /// Long digits that are not repeated, such as a key or a signature in an example, are charged
+    /// for each number beside them and still fit.
+    #[test]
+    fn a_spec_with_a_long_digit_string_and_many_numbers_parses() {
+        let modulus = "7".repeat(1_234);
+        let numbers = ["1"; 5_000].join(",");
+
+        let parsed = parse_spec(&format!("example: '{modulus}'\nvalues: [{numbers}]\n")).unwrap();
+
+        assert_eq!(parsed["example"], json!(modulus));
+        assert_eq!(
+            parsed["values"]
+                .as_array()
+                .map(Vec::len),
+            Some(5_000)
+        );
+    }
+
+    #[test]
+    fn numbers_written_in_up_to_the_uncharged_length_cost_no_text() {
+        let spec = |digits: usize| format!("[1{}]", "0".repeat(digits - 1));
+        let (free, charged) = (spec(UNCHARGED_NUMBER_BYTES), spec(UNCHARGED_NUMBER_BYTES + 1));
+
+        assert!(parse_within(&free, limits(free.len(), 2, 0)).is_ok());
+        assert!(is_past_the_budget(parse_within(&charged, limits(charged.len(), 2, UNCHARGED_NUMBER_BYTES))));
+        assert!(parse_within(&charged, limits(charged.len(), 2, UNCHARGED_NUMBER_BYTES + 1)).is_ok());
+    }
+
+    #[test]
+    fn the_longest_number_run_is_never_shorter_than_a_number() {
+        for (spec, longest) in [
+            ("", 0),
+            ("title: Weather", 2),
+            ("n: -1.5e+10, m: 7", 8),
+            ("n: 0x1F", 4),
+            (r#"n: "\x31\u0032""#, 10),
+            ("n: \"12\\\n   34\"", 5),
+            ("n: \"12\n   34\"", 2),
+        ] {
+            assert_eq!(longest_number_run(spec), longest, "{spec:?}");
+        }
     }
 
     #[test]
