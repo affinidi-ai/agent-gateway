@@ -28171,10 +28171,22 @@ allow if {
                     .await
                     .unwrap(),
             );
+            // A stored spec over 2 MiB is refused, so the answer outgrows its limit through one large
+            // body schema that every tool repeats.
+            let paths: serde_json::Map<String, serde_json::Value> = (0..11)
+                .map(|tool| {
+                    (
+                        format!("/big{tool}"),
+                        serde_json::json!({"post": {"operationId": format!("big{tool}"),
+                            "requestBody": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/Big"}}}},
+                            "responses": {"200": {"description": "ok"}}}}),
+                    )
+                })
+                .collect();
             let spec = serde_json::json!({
-                "openapi": "3.0.0", "info": {"title": "Tools", "version": "1.0"},
-                "paths": {"/big": {"get": {"operationId": "big", "description": "x".repeat(11 * 1024 * 1024),
-                    "responses": {"200": {"description": "ok"}}}}}
+                "openapi": "3.0.0", "info": {"title": "Tools", "version": "1.0"}, "paths": paths,
+                "components": {"schemas": {"Big": {"type": "object", "properties": {"note": {"type": "string",
+                    "description": "x".repeat(1024 * 1024)}}}}}
             });
             let proxy = crate::mcp_proxies::types::McpProxy::new(
                 "Owned tools".into(),
