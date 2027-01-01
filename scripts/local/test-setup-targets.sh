@@ -1,6 +1,7 @@
 #!/bin/bash
 # Tests for `make install-deps`, `make install-git-hooks`,
-# `make install-python-deps`, `make python-deps-lock` and `make lint-changelog`: each case copies the
+# `make install-python-deps`, `make python-deps-lock`, `make lint-changelog` and
+# `make ci-changelog`: each case copies the
 # Makefile into a fresh git repository, runs the target with stand-ins for brew,
 # rustup, cargo, pre-commit and python3 on a PATH that holds nothing else of
 # note, and checks the exit status, what it printed and what the stand-ins were
@@ -64,6 +65,7 @@ case "$*" in
     "-m venv "*) mkdir -p "$3/bin" && cp "${STUB_VENV_PYTHON}" "$3/bin/python3" && chmod +x "$3/bin/python3" ;;
     ".github/scripts/changelog.py check") exit "${STUB_CHANGELOG_EXIT:-0}" ;;
     ".github/scripts/changelog.py check --require "*) ;;
+    "-m unittest "*) ;;
     *) exit 2 ;;
 esac
 EOF
@@ -94,6 +96,7 @@ case "$*" in
         : >"${venv}/yaml" ;;
     "-m piptools compile "*) ;;
     ".github/scripts/changelog.py check"*) ;;
+    "-m unittest "*) ;;
     *) exit 2 ;;
 esac
 EOF
@@ -375,7 +378,8 @@ mkdir -p "${TEMP_DIR}/deps-venv-kept/repo/.venv/bin"
 printf '#!/bin/sh\nexit 1\n' >"${TEMP_DIR}/deps-venv-kept/repo/.venv/bin/python3"
 chmod +x "${TEMP_DIR}/deps-venv-kept/repo/.venv/bin/python3"
 run_case deps-venv-kept 0 install-deps STUB_SYS_YAML=1
-said deps-venv-kept ".venv has no working python3, so it was left as it is; see the warning above."
+said deps-venv-kept ".venv has no working python3, so it was left as it is."
+said deps-venv-kept ".venv was left as it is; see the warning above."
 said_times deps-venv-kept 2 "Remove it with 'rm -rf .venv', then re-run 'make install-python-deps'."
 said_times deps-venv-kept 2 "falls back to the python3 on PATH, which has PyYAML, so it still works."
 not_said deps-venv-kept "to repair"
@@ -385,7 +389,8 @@ not_said deps-venv-kept "Python dependencies were NOT installed"
 setup deps-venv-kept-no-yaml
 ln -s "${TEMP_DIR}/deps-venv-kept-no-yaml/nowhere" "${TEMP_DIR}/deps-venv-kept-no-yaml/repo/.venv"
 run_case deps-venv-kept-no-yaml 0 install-deps
-said deps-venv-kept-no-yaml "Python dependencies were NOT installed: .venv has no working python3, so it was left as it is."
+said deps-venv-kept-no-yaml ".venv has no working python3, so it was left as it is."
+said deps-venv-kept-no-yaml "Python dependencies were NOT installed: .venv was left as it is; see the warning above."
 said_times deps-venv-kept-no-yaml 2 "Remove it with 'rm -rf .venv', then re-run 'make install-python-deps'."
 said deps-venv-kept-no-yaml "'make lint-changelog' needs PyYAML: remove .venv and re-run 'make install-python-deps', or install PyYAML for the python3 on PATH."
 not_said deps-venv-kept-no-yaml "will not work until 'make install-python-deps' succeeds."
@@ -407,13 +412,67 @@ said deps-no-venv-dangling "Python dependencies were NOT installed; see the warn
 said_times deps-no-venv-dangling 0 "Remove it with 'rm -rf .venv'"
 not_said deps-no-venv-dangling "has no working python3"
 
+deps_venv_kept() { # case, marker the .venv gets after a first install, STUB_*=value...
+    local name=$1 marker=$2
+    shift 2
+    setup "${name}"
+    run_case "${name}" 0 install-python-deps
+    rm "${TEMP_DIR}/${name}/repo/.venv/yaml"
+    : >"${TEMP_DIR}/${name}/repo/.venv/${marker}"
+    run_case "${name}" 0 install-deps ${@+"$@"}
+    said "${name}" "Python dependencies were NOT installed: .venv was left as it is; see the warning above."
+    said_times "${name}" 2 "Remove it with 'rm -rf .venv', then re-run 'make install-python-deps'."
+    not_said "${name}" "will not work until"
+    run_case "${name}" 0 install-deps STUB_SYS_YAML=1 ${@+"$@"}
+    said "${name}" ".venv was left as it is; see the warning above."
+    said_times "${name}" 2 "Remove it with 'rm -rf .venv', then re-run 'make install-python-deps'."
+    said "${name}" "falls back to the python3 on PATH, which has PyYAML, so it still works."
+    not_said "${name}" "to repair"
+    not_said "${name}" "Python dependencies were NOT installed"
+    [ -e "${TEMP_DIR}/${name}/repo/.venv/${marker}" ] || fail "${name}: .venv was changed"
+}
+
+deps_venv_kept deps-venv-not-isolated notvenv
+said deps-venv-not-isolated ".venv/bin/python3 does not run in a virtual environment, so .venv was left as it is."
+deps_venv_kept deps-venv-no-pip-unrepairable nopip STUB_ENSUREPIP_EXIT=1
+said deps-venv-no-pip-unrepairable ".venv has no pip and ensurepip could not add one, so it was left as it is."
+
+setup venv-not-isolated-yaml
+committed venv-not-isolated-yaml -B main
+run_case venv-not-isolated-yaml 0 install-python-deps
+: >"${TEMP_DIR}/venv-not-isolated-yaml/repo/.venv/notvenv"
+run_case venv-not-isolated-yaml 0 install-python-deps STUB_SYS_YAML=1
+said venv-not-isolated-yaml ".venv/bin/python3 does not run in a virtual environment, so .venv was left as it is."
+said venv-not-isolated-yaml "falls back to the python3 on PATH, which has PyYAML, so it still works."
+not_said venv-not-isolated-yaml "✅ Python dependencies installed!"
+: >"${TEMP_DIR}/venv-not-isolated-yaml.calls"
+run_case venv-not-isolated-yaml 0 lint-changelog STUB_SYS_YAML=1
+called venv-not-isolated-yaml "python3 .github/scripts/changelog.py check"
+not_called venv-not-isolated-yaml "venv-python3 .github/scripts/changelog.py"
+not_called venv-not-isolated-yaml "venv-python3 -c import yaml"
+: >"${TEMP_DIR}/venv-not-isolated-yaml.calls"
+run_case venv-not-isolated-yaml 0 ci-changelog STUB_SYS_YAML=1
+called venv-not-isolated-yaml "python3 -m unittest discover -s .github/scripts -p test_*.py"
+not_called venv-not-isolated-yaml "venv-python3 -m unittest"
+
 setup lock
 run_case lock 0 install-python-deps
 : >"${TEMP_DIR}/lock.calls"
 run_case lock 0 python-deps-lock
-called_in_order lock "venv-python3 -m pip install --quiet pip-tools" \
+called_in_order lock "venv-python3 -m pip install --quiet --require-hashes -r .github/scripts/requirements-lock.txt" \
     "venv-python3 -m piptools compile --quiet --generate-hashes --strip-extras --output-file .github/scripts/requirements.txt .github/scripts/requirements.in"
-said lock "regenerated; review its hashes and commit it."
+called_in_order lock "venv-python3 -m piptools compile --quiet --generate-hashes --strip-extras --output-file .github/scripts/requirements.txt .github/scripts/requirements.in" \
+    "venv-python3 -m piptools compile --quiet --generate-hashes --strip-extras --allow-unsafe --output-file .github/scripts/requirements-lock.txt .github/scripts/requirements-lock.in"
+not_called lock "venv-python3 -m pip install --quiet pip-tools"
+said lock "regenerated; review their hashes and commit them."
+
+setup lock-pip-refused
+run_case lock-pip-refused 0 install-python-deps
+: >"${TEMP_DIR}/lock-pip-refused.calls"
+run_case lock-pip-refused 2 python-deps-lock STUB_PIP_EXIT=1
+called lock-pip-refused "venv-python3 -m pip install --quiet --require-hashes -r .github/scripts/requirements-lock.txt"
+not_called lock-pip-refused "venv-python3 -m piptools"
+not_said lock-pip-refused "regenerated"
 
 setup lock-no-venv
 run_case lock-no-venv 2 python-deps-lock
@@ -440,6 +499,10 @@ not_called changelog-venv "python3 .github/scripts/changelog.py"
 run_case changelog-venv 0 lint-changelog "PATH=${TEMP_DIR}/changelog-venv/repo/.venv/bin:${TEMP_DIR}/changelog-venv/bin:${TOOLS}"
 called changelog-venv "venv-python3 .github/scripts/changelog.py check"
 said changelog-venv "✅ Changelog fragments are valid!"
+: >"${TEMP_DIR}/changelog-venv.calls"
+run_case changelog-venv 0 ci-changelog
+called changelog-venv "venv-python3 -m unittest discover -s .github/scripts -p test_*.py"
+not_called changelog-venv "python3 -m unittest"
 
 setup changelog-branch
 committed changelog-branch -b feat/thing
@@ -523,6 +586,11 @@ case_git venv-tracked add .venv
 committed venv-tracked -B main
 : >"${TEMP_DIR}/venv-tracked.calls"
 run_case venv-tracked 0 lint-changelog STUB_SYS_YAML=1
+called venv-tracked "python3 .github/scripts/changelog.py check"
+not_called venv-tracked "venv-python3"
+: >"${TEMP_DIR}/venv-tracked.calls"
+run_case venv-tracked 0 ci-changelog STUB_SYS_YAML=1
+called venv-tracked "python3 -m unittest discover -s .github/scripts -p test_*.py"
 called venv-tracked "python3 .github/scripts/changelog.py check"
 not_called venv-tracked "venv-python3"
 : >"${TEMP_DIR}/venv-tracked.calls"

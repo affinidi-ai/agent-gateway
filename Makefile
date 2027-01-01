@@ -98,7 +98,10 @@ DEPS := jq mdbook plantuml pre-commit gitleaks shellcheck
 # already provides PyYAML and a clone where the venv could not be built.
 # They are pinned with hashes in .github/scripts/requirements.txt, installed with
 # --require-hashes here and in the workflows under .github/workflows; edit
-# requirements.in and run 'make python-deps-lock' to change them.
+# requirements.in and run 'make python-deps-lock' to change them. That target
+# installs pip-tools with --require-hashes from requirements-lock.txt, built
+# from requirements-lock.in with --allow-unsafe so pip and setuptools are hashed too;
+# it holds the dependencies of the Python version named in its header.
 # An existing venv is never rebuilt or cleared, since it may be the developer's
 # own: one whose directory or bin/ is not owned by the current user, or that git
 # tracks (a clone owns every file it checks out), is left as
@@ -108,11 +111,12 @@ DEPS := jq mdbook plantuml pre-commit gitleaks shellcheck
 # without pip gets it from ensurepip, which removes nothing. `override` so a command-line VENV cannot point the pip install below at
 # another directory. Every target tests VENV_OWNED before running anything in
 # the venv, and treats one that fails it as absent: lint-changelog and
-# CHANGELOG_PY fall back to the python3 on PATH.
+# CHANGELOG_PY fall back to the python3 on PATH, as they do for a venv whose
+# python3 is not in a virtual environment.
 override VENV := .venv
 VENV_OWNED = { [ -O "$(VENV)" ] && [ -O "$(VENV)/bin" ] && ! git ls-files --error-unmatch -- "$(VENV)" >/dev/null 2>&1; }
 VENV_FOREIGN = { [ -d "$(VENV)/bin" ] && ! $(VENV_OWNED); }
-VENV_HAS_YAML = { $(VENV_OWNED) && [ -x "$(VENV)/bin/python3" ] && "$(VENV)/bin/python3" -c 'import yaml' >/dev/null 2>&1; }
+VENV_HAS_YAML = { $(VENV_OWNED) && [ -x "$(VENV)/bin/python3" ] && $(VENV_ISOLATED) && "$(VENV)/bin/python3" -c 'import yaml' >/dev/null 2>&1; }
 VENV_ISOLATED = "$(VENV)/bin/python3" -c 'import sys; sys.exit(sys.prefix == sys.base_prefix)' >/dev/null 2>&1
 # The python3 on PATH is the one in a $(VENV) that VENV_OWNED refuses, as in a
 # shell that activated it, so falling back to it would run the refused interpreter.
@@ -120,6 +124,7 @@ PATH_PY_REFUSED = { $(VENV_FOREIGN) && path_py="$$(command -v python3)" && [ "$$
 PATH_PY_REFUSED_MSG = The python3 on PATH is in $(VENV), which is not owned by you or is tracked by git, so nothing was run
 PATH_PY_GUARD = if $(PATH_PY_REFUSED); then echo "$(RED)❌ $(PATH_PY_REFUSED_MSG). Remove it with 'rm -rf $(VENV)' and take it off PATH, then run 'make install-python-deps'.$(NC)"; exit 1; fi
 PYTHON_REQUIREMENTS := .github/scripts/requirements.txt
+PYTHON_LOCK_REQUIREMENTS := .github/scripts/requirements-lock.txt
 COVERAGE_THRESHOLD ?= 37
 WWW_DIR ?= www/default
 WWW_DIRS := www/default
@@ -252,17 +257,19 @@ install-python-deps: ## Install the Python packages the changelog tooling needs,
 		echo "$(YELLOW)   'make lint-changelog' will not work until 'make install-python-deps' succeeds.$(NC)"; \
 	fi
 
-python-deps-lock: ## Regenerate the hash-pinned .github/scripts/requirements.txt from requirements.in, in .venv
+python-deps-lock: ## Regenerate the hash-pinned .github/scripts/requirements.txt and requirements-lock.txt, in .venv
 	@if $(VENV_FOREIGN); then \
 		echo "$(RED)❌ $(VENV) is not owned by you or is tracked by git, so nothing in it was run. Remove it with 'rm -rf $(VENV)', then run 'make install-python-deps'.$(NC)"; \
 		exit 1; \
 	fi; \
 	[ -x "$(VENV)/bin/python3" ] && $(VENV_OWNED) || { echo "$(RED)❌ $(VENV) not found. Run 'make install-python-deps' first.$(NC)"; exit 1; }; \
 	$(VENV_ISOLATED) || { echo "$(RED)❌ $(VENV)/bin/python3 does not run in a virtual environment, so nothing was installed. Remove it with 'rm -rf $(VENV)', then run 'make install-python-deps'.$(NC)"; exit 1; }
-	@"$(VENV)/bin/python3" -m pip install --quiet pip-tools
+	@"$(VENV)/bin/python3" -m pip install --quiet --require-hashes -r $(PYTHON_LOCK_REQUIREMENTS)
 	@"$(VENV)/bin/python3" -m piptools compile --quiet --generate-hashes --strip-extras \
 		--output-file $(PYTHON_REQUIREMENTS) .github/scripts/requirements.in
-	@echo "$(GREEN)✅ $(PYTHON_REQUIREMENTS) regenerated; review its hashes and commit it.$(NC)"
+	@"$(VENV)/bin/python3" -m piptools compile --quiet --generate-hashes --strip-extras --allow-unsafe \
+		--output-file $(PYTHON_LOCK_REQUIREMENTS) .github/scripts/requirements-lock.in
+	@echo "$(GREEN)✅ $(PYTHON_REQUIREMENTS) and $(PYTHON_LOCK_REQUIREMENTS) regenerated; review their hashes and commit them.$(NC)"
 
 # SKIP_GIT_HOOKS is the acknowledgement that you manage this repo's hooks
 # yourself, and only 1, true or yes mean that; every other value installs hooks,
@@ -387,10 +394,12 @@ install-deps: ## Install all local development dependencies (macOS)
 	elif $(PATH_PY_REFUSED); then foreign=1; \
 	elif ! python3 -c 'import ensurepip' >/dev/null 2>&1; then :; \
 	elif $(VENV_FOREIGN); then foreign=1; \
-	elif { [ -e "$(VENV)" ] || [ -L "$(VENV)" ]; } && ! "$(VENV)/bin/python3" -c 'import sys' >/dev/null 2>&1; then kept=1; fi; \
+	elif { [ -e "$(VENV)" ] || [ -L "$(VENV)" ]; } && ! "$(VENV)/bin/python3" -c 'import sys' >/dev/null 2>&1; then kept=1; \
+	elif [ -x "$(VENV)/bin/python3" ] && ! $(VENV_ISOLATED); then kept=1; \
+	elif [ -x "$(VENV)/bin/python3" ] && ! "$(VENV)/bin/python3" -m pip --version >/dev/null 2>&1; then kept=1; fi; \
 	if [ "$$python_ok" = 0 ] && [ "$$kept" = 1 ]; then \
 		echo ""; \
-		echo "$(YELLOW)⚠️  Python dependencies were NOT installed: $(VENV) has no working python3, so it was left as it is.$(NC)"; \
+		echo "$(YELLOW)⚠️  Python dependencies were NOT installed: $(VENV) was left as it is; see the warning above.$(NC)"; \
 		echo "$(YELLOW)   Remove it with 'rm -rf $(VENV)', then re-run 'make install-python-deps'.$(NC)"; \
 	elif [ "$$python_ok" = 0 ] && [ "$$foreign" = 1 ]; then \
 		echo ""; \
@@ -403,7 +412,7 @@ install-deps: ## Install all local development dependencies (macOS)
 	elif [ "$$venv_ok" = 0 ]; then \
 		echo ""; \
 		if [ "$$kept" = 1 ]; then \
-			echo "$(YELLOW)⚠️  $(VENV) has no working python3, so it was left as it is; see the warning above.$(NC)"; \
+			echo "$(YELLOW)⚠️  $(VENV) was left as it is; see the warning above.$(NC)"; \
 			echo "$(YELLOW)   'make lint-changelog' falls back to the python3 on PATH, which has PyYAML, so it still works.$(NC)"; \
 			echo "$(YELLOW)   Remove it with 'rm -rf $(VENV)', then re-run 'make install-python-deps'.$(NC)"; \
 		elif [ "$$foreign" = 1 ]; then \
@@ -883,7 +892,8 @@ CI_BASE ?= origin/main
 # Clippy builds into a target directory of its own, so it runs beside the tests
 # instead of waiting on the lock of theirs.
 CI_CLIPPY_TARGET_DIR ?= target/ci-clippy
-# The venv's python3 only when you own it and it can import PyYAML, as lint-changelog chooses.
+# The venv's python3 only when you own it, it runs in a virtual environment and it can import
+# PyYAML, as lint-changelog chooses.
 CHANGELOG_PY = $(if $(shell $(VENV_HAS_YAML) && echo yes),$(VENV)/bin/python3,python3)
 # The command that runs the surface suite; ci-suites points it at the test binary it built.
 SURFACE_BDD_RUN ?= cargo test --test surface_bdd
@@ -927,7 +937,6 @@ ci-gherkin: ## CI job gherkin: the linter's self-test, then the feature files an
 ci-changelog: ## CI job changelog: validator tests, fragment check, and a committed fragment for this branch against CI_BASE
 	@$(PATH_PY_GUARD)
 	@$(CHANGELOG_PY) -m unittest discover -s .github/scripts -p 'test_*.py'
-	@$(CHANGELOG_PY) .github/scripts/changelog.py check
 	@$(MAKE) --no-print-directory lint-changelog
 	@branch="$$(git rev-parse --abbrev-ref HEAD)"; \
 	if [ "$$branch" != "main" ] && [ "$$branch" != "HEAD" ]; then \
@@ -947,7 +956,7 @@ ci-toolchain: ## CI job release guards: workflow toolchain pins match the MSRV
 ci-published-contexts: ## CI job published credential contexts: the built-in JSON-LD contexts match the files at their URLs (needs the network)
 	@bash scripts/check-published-contexts.sh
 
-ci-local-tooling: ## CI job local-tooling: tests of scripts/local/parallel.sh, the runner behind make local and ci-happy-*, of scripts/local/clean-stale.sh, and of make install-deps, install-python-deps, install-git-hooks and lint-changelog
+ci-local-tooling: ## CI job local-tooling: tests of scripts/local/parallel.sh, the runner behind make local and ci-happy-*, of scripts/local/clean-stale.sh, and of make install-deps, install-python-deps, python-deps-lock, install-git-hooks, lint-changelog and ci-changelog
 	@bash scripts/local/test-parallel.sh
 	@bash scripts/local/test-clean-stale.sh
 	@bash scripts/local/test-setup-targets.sh
