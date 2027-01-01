@@ -1,0 +1,29 @@
+branch: roland/fix/bound-mcp-proxy-spec-parsing
+changes:
+  added: []
+  changed: []
+  fixed: []
+  removed: []
+  security:
+    - timestamp: '2026-12-26T22:39:00Z'
+      title: Bound the work of parsing an MCP Proxy's OpenAPI spec
+      description: >-
+        The gateway now refuses an MCP Proxy's OpenAPI spec over 2 MiB, or one
+        whose parsed form would hold more than 1,000,000 values and keys or
+        8 MiB of text, when it validates, creates, updates or loads the proxy.
+        The refusal says only that the spec is too large or too complex. At
+        most four specs are parsed and turned into tool catalogs at a time
+        across the gateway, on the blocking pool; a request beyond that waits.
+        A stored proxy whose spec is refused is parsed once, not again for
+        every request to it.
+  breaking:
+    - timestamp: '2027-01-01T15:00:00Z'
+      title: Refuse an MCP Proxy's OpenAPI spec past the new parse limits
+      description: >-
+        A spec over 2 MiB, or whose parsed form holds more than 1,000,000
+        values and keys or 8 MiB of text, YAML aliases expanded, was accepted
+        before. Create and update now answer 400, and a proxy already stored
+        with such a spec no longer loads: the gateway logs "Failed to create
+        MCP server for proxy" with the proxy's name at startup, and calls to
+        the proxy fail. To keep the proxy, update it with a smaller spec, for
+        example one with only the operations its tools need.

@@ -431,11 +431,12 @@ impl CatalogInputs {
     }
 }
 
-/// One proxy's catalogs for one set of [`CatalogInputs`]: empty until the first request parses
-/// them. Other requests for the same slot wait on the cell without holding a runtime worker.
+/// One proxy's catalogs for one set of [`CatalogInputs`], or why its spec or base URL was refused:
+/// empty until the first request parses them. Other requests for the same slot wait on the cell
+/// without holding a runtime worker.
 struct CatalogSlot {
     inputs: CatalogInputs,
-    catalogs: tokio::sync::OnceCell<RegisteredCatalogs>,
+    catalogs: tokio::sync::OnceCell<Result<RegisteredCatalogs, String>>,
 }
 
 /// Every proxy's catalog slot, by proxy id. The parsed servers are never changed after they are
@@ -452,9 +453,11 @@ static CATALOG_PARSES: std::sync::LazyLock<std::sync::Mutex<HashMap<String, usiz
 /// while its id, base URL and spec stay the same; a proxy whose base URL or spec changed is
 /// parsed again. The parse runs on a blocking thread, and requests that find the catalogs
 /// unparsed wait for it on the proxy's own slot, so its spec is parsed once between them while
-/// other proxies' lookups go on. A spec or base URL that cannot be parsed, or a parse that
-/// panicked or was cancelled, is an error and is not cached: the lookup removes its empty slot
-/// ([`EvictUnfilled`]), so a proxy that was never stored leaves nothing behind.
+/// other proxies' lookups go on. A spec or base URL that is refused is refused the same way every
+/// time, so the refusal is kept like the catalogs are: a stored proxy whose spec is refused costs
+/// one parse, not one for each request. A parse that panicked or was cancelled is an error and is
+/// not kept: the lookup removes its empty slot ([`EvictUnfilled`]). An operator's create or update
+/// that is refused was never stored, and drops its refusal ([`forget_refusal`]).
 async fn parsed_catalogs(proxy: &McpProxy) -> Result<RegisteredCatalogs, String> {
     let slot = catalog_slot(proxy);
     let _unfilled = EvictUnfilled {
@@ -465,13 +468,29 @@ async fn parsed_catalogs(proxy: &McpProxy) -> Result<RegisteredCatalogs, String>
         .get_or_try_init(|| {
             let proxy = proxy.clone();
             async move {
-                tokio::task::spawn_blocking(move || parse_catalogs(&proxy))
+                super::spec_parse::on_a_parse_slot(move || parse_catalogs(&proxy))
                     .await
-                    .map_err(|error| format!("Failed to parse OpenAPI spec: {error}"))?
+                    .map_err(|error| format!("Failed to parse OpenAPI spec: {error}"))
             }
         })
-        .await
-        .cloned()
+        .await?
+        .clone()
+}
+
+/// Drops the refusal kept for `proxy`'s current inputs: an operator's create or update that was
+/// refused is not stored, so nothing will look it up again. Catalogs, and a slot another lookup is
+/// still filling, stay.
+fn forget_refusal(proxy: &McpProxy) {
+    let inputs = CatalogInputs::of(proxy);
+    let mut slots = PARSED_CATALOGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if slots
+        .get(&proxy.id)
+        .is_some_and(|slot| slot.inputs == inputs && matches!(slot.catalogs.get(), Some(Err(_))))
+    {
+        slots.remove(&proxy.id);
+    }
 }
 
 /// The slot `proxy`'s catalogs are kept in: the one in [`PARSED_CATALOGS`] while it was made
@@ -541,8 +560,8 @@ fn parse_catalogs(proxy: &McpProxy) -> Result<RegisteredCatalogs, String> {
             .entry(proxy.id.clone())
             .or_default() += 1;
     }
-    let openapi_json: serde_json::Value =
-        serde_yaml::from_str(&proxy.openapi_spec).map_err(|e| format!("Failed to parse OpenAPI spec: {}", e))?;
+    let openapi_json: serde_json::Value = super::spec_parse::parse_spec(&proxy.openapi_spec)
+        .map_err(|e| format!("Failed to parse OpenAPI spec: {}", e))?;
     let base_url = Url::parse(&proxy.base_url).map_err(|e| format!("Invalid base URL: {}", e))?;
     let mut server = McpServer::builder()
         .openapi_spec(openapi_json)
@@ -1442,7 +1461,10 @@ pub async fn create_mcp_proxy<S: McpProxyStore>(
     let warnings = manager
         .create_server(&proxy)
         .await
-        .map_err(|e| (StatusCode::BAD_REQUEST, format!("Failed to create MCP Server: {}", e)))?
+        .map_err(|e| {
+            forget_refusal(&proxy);
+            (StatusCode::BAD_REQUEST, format!("Failed to create MCP Server: {}", e))
+        })?
         .into_iter()
         .collect();
 
@@ -1580,7 +1602,10 @@ pub async fn update_mcp_proxy<S: McpProxyStore>(
         manager
             .reload_server(&proxy)
             .await
-            .map_err(|e| (StatusCode::BAD_REQUEST, format!("Failed to reload MCP Server: {}", e)))?
+            .map_err(|e| {
+                forget_refusal(&proxy);
+                (StatusCode::BAD_REQUEST, format!("Failed to reload MCP Server: {}", e))
+            })?
     } else {
         manager
             .catalog_warning(&proxy.id)
@@ -1767,57 +1792,59 @@ pub struct ValidateSpecResponse {
 pub async fn validate_openapi_spec(
     Json(request): Json<ValidateSpecRequest>
 ) -> Result<Json<ValidateSpecResponse>, (StatusCode, String)> {
-    // Try to parse the YAML
-    let openapi_json: serde_json::Value = match serde_yaml::from_str(&request.openapi_spec) {
-        Ok(json) => json,
-        Err(e) => {
-            return Ok(Json(ValidateSpecResponse {
-                valid: false,
-                error: Some(format!("Invalid YAML: {}", e)),
-                tools_count: None,
-            }));
-        }
+    let not_run = || (StatusCode::INTERNAL_SERVER_ERROR, "Failed to parse OpenAPI spec".to_string());
+    let ValidateSpecRequest { openapi_spec, base_url } = request;
+    // Resolving the host takes as long as its name server takes, so it is done before the wait for
+    // a parse slot, never while holding one.
+    let base_url = tokio::task::spawn_blocking(move || checked_base_url(&base_url))
+        .await
+        .map_err(|_| not_run())?;
+    super::spec_parse::on_a_parse_slot(move || validated_spec(&openapi_spec, base_url))
+        .await
+        .map(Json)
+        .map_err(|_| not_run())
+}
+
+/// The base URL of a validate request, refused when it is not a URL or, as SSRF protection, when
+/// its host is or resolves to a cloud metadata or loopback address. Blocks while it resolves.
+fn checked_base_url(base_url: &str) -> Result<Url, String> {
+    let parsed = Url::parse(base_url).map_err(|e| format!("Invalid base URL: {}", e))?;
+    crate::url_validation::validate_resolved_url(base_url)?;
+    Ok(parsed)
+}
+
+/// What validate answers for `spec`: the spec is parsed and its tool catalog built, as create and
+/// update do, before a refused `base_url` is reported, so an unreadable spec is named first. It
+/// runs on the calling thread: call it through [`super::spec_parse::on_a_parse_slot`].
+fn validated_spec(
+    spec: &str,
+    base_url: Result<Url, String>,
+) -> ValidateSpecResponse {
+    let refused = |error: String| ValidateSpecResponse {
+        valid: false,
+        error: Some(error),
+        tools_count: None,
     };
-
-    // Validate the base URL
-    if let Err(e) = Url::parse(&request.base_url) {
-        return Ok(Json(ValidateSpecResponse {
-            valid: false,
-            error: Some(format!("Invalid base URL: {}", e)),
-            tools_count: None,
-        }));
-    }
-
-    // Block cloud-metadata and loopback URLs (SSRF protection)
-    if let Err(e) = crate::url_validation::validate_resolved_url(&request.base_url) {
-        return Ok(Json(ValidateSpecResponse {
-            valid: false,
-            error: Some(e),
-            tools_count: None,
-        }));
-    }
-
-    // Try to build the server
-    let base_url = Url::parse(&request.base_url).unwrap();
+    let openapi_json = match super::spec_parse::parse_spec(spec) {
+        Ok(json) => json,
+        Err(error @ super::spec_parse::SpecParseError::PastTheBudget) => return refused(error.to_string()),
+        Err(error) => return refused(format!("Invalid YAML: {}", error)),
+    };
+    let base_url = match base_url {
+        Ok(base_url) => base_url,
+        Err(error) => return refused(error),
+    };
     let mut server = McpServer::builder()
         .openapi_spec(openapi_json)
         .base_url(base_url)
         .build();
-
     match server.load_openapi_spec() {
-        Ok(_) => {
-            // Count tools (we can't easily get this from rmcp-openapi, so estimate based on spec)
-            Ok(Json(ValidateSpecResponse {
-                valid: true,
-                error: None,
-                tools_count: Some(0), // rmcp-openapi doesn't expose tool count easily
-            }))
-        }
-        Err(e) => Ok(Json(ValidateSpecResponse {
-            valid: false,
-            error: Some(format!("Failed to load OpenAPI spec: {}", e)),
-            tools_count: None,
-        })),
+        Ok(_) => ValidateSpecResponse {
+            valid: true,
+            error: None,
+            tools_count: Some(0), // rmcp-openapi doesn't expose tool count easily
+        },
+        Err(e) => refused(format!("Failed to load OpenAPI spec: {}", e)),
     }
 }
 
@@ -3927,10 +3954,11 @@ mod tests {
         assert_eq!(parses(&proxy), 2, "a changed proxy is parsed again, once");
     }
 
-    /// A spec that cannot be parsed is not cached: every lookup of it parses it again.
+    /// A spec that cannot be parsed is parsed once: later lookups of the same proxy get the same
+    /// refusal, and a changed spec is parsed again.
     #[tokio::test]
-    async fn a_spec_that_cannot_be_parsed_is_parsed_again_on_the_next_lookup() {
-        let proxy = McpProxy::new(
+    async fn a_refused_spec_is_parsed_once_until_it_changes() {
+        let mut proxy = McpProxy::new(
             "Broken".into(),
             String::new(),
             "http://127.0.0.1:9".into(),
@@ -3938,23 +3966,37 @@ mod tests {
             "/mcp".into(),
             format!("/broken-{}", uuid::Uuid::new_v4()),
         );
+        let id = proxy.id.clone();
         let parses = || {
             super::CATALOG_PARSES
                 .lock()
                 .unwrap()
-                .get(&proxy.id)
+                .get(&id)
                 .copied()
                 .unwrap_or_default()
         };
-        for lookup in 1..=2 {
-            assert!(
+        let mut refusals = Vec::new();
+        for _ in 0..3 {
+            refusals.push(
                 super::parsed_catalogs(&proxy)
                     .await
-                    .is_err(),
-                "lookup {lookup}"
+                    .map(|_| ())
+                    .expect_err("the spec is refused"),
             );
-            assert_eq!(parses(), lookup, "a failed parse was cached");
         }
+        assert_eq!(parses(), 1, "a refused spec was parsed again");
+        assert!(
+            refusals
+                .iter()
+                .all(|refusal| *refusal == refusals[0]),
+            "{refusals:?}"
+        );
+
+        proxy.openapi_spec = SPEC.to_string();
+        super::parsed_catalogs(&proxy)
+            .await
+            .expect("the corrected spec parses");
+        assert_eq!(parses(), 2, "a changed spec is parsed again, once");
     }
 
     fn holds_catalog_slot(proxy_id: &str) -> bool {
@@ -3964,23 +4006,33 @@ mod tests {
             .contains_key(proxy_id)
     }
 
-    /// A lookup whose spec cannot be parsed leaves no catalog slot behind for the proxy.
+    /// Only a refusal is dropped for a create or update that was not stored: catalogs that were
+    /// parsed stay.
     #[tokio::test]
-    async fn a_failed_lookup_leaves_no_catalog_slot() {
-        let proxy = McpProxy::new(
+    async fn forgetting_a_refusal_keeps_parsed_catalogs() {
+        let mut proxy = McpProxy::new(
             "Broken".into(),
             String::new(),
             "http://127.0.0.1:9".into(),
             "openapi: [not, a, spec".into(),
             "/mcp".into(),
-            format!("/broken-slot-{}", uuid::Uuid::new_v4()),
+            format!("/forgotten-{}", uuid::Uuid::new_v4()),
         );
         assert!(
             super::parsed_catalogs(&proxy)
                 .await
                 .is_err()
         );
-        assert!(!holds_catalog_slot(&proxy.id), "a failed parse left its slot");
+        assert!(holds_catalog_slot(&proxy.id), "the refusal was not kept");
+        super::forget_refusal(&proxy);
+        assert!(!holds_catalog_slot(&proxy.id), "the refusal was not dropped");
+
+        proxy.openapi_spec = SPEC.to_string();
+        super::parsed_catalogs(&proxy)
+            .await
+            .expect("the corrected spec parses");
+        super::forget_refusal(&proxy);
+        assert!(holds_catalog_slot(&proxy.id), "parsed catalogs were dropped");
     }
 
     /// A failed lookup removes only the slot it parsed into: a newer slot written meanwhile

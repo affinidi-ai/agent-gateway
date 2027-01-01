@@ -23,6 +23,7 @@ pub mod identity_api_keys;
 pub mod issuer_signing;
 pub mod kafka_stream_endpoint;
 pub mod management_routes;
+pub mod mcp_proxy_spec_limits;
 pub mod names;
 pub mod oidc_sign_in;
 pub mod operator_avatar;
