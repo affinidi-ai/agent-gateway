@@ -167,6 +167,68 @@ pub async fn legacy_sse_session(
     Ok(exchange)
 }
 
+/// A Legacy SSE session a caller opened and keeps listening on.
+pub struct OpenLegacySseSession {
+    stream: BoxStream<'static, reqwest::Result<Bytes>>,
+    buf: String,
+    /// The session message URL path its `endpoint` event named.
+    pub endpoint_path: String,
+}
+
+impl std::fmt::Debug for OpenLegacySseSession {
+    fn fmt(
+        &self,
+        f: &mut std::fmt::Formatter<'_>,
+    ) -> std::fmt::Result {
+        f.debug_struct("OpenLegacySseSession")
+            .field("endpoint_path", &self.endpoint_path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl OpenLegacySseSession {
+    /// The data of the next `message` event, or `None` when none arrives
+    /// within `wait`. An error says the stream failed or ended first.
+    pub async fn next_message(
+        &mut self,
+        wait: Duration,
+    ) -> Result<Option<String>> {
+        match timeout(wait, read_named_event(&mut self.stream, &mut self.buf, "message")).await {
+            Ok(message) => message.map(Some),
+            Err(_) => Ok(None),
+        }
+    }
+}
+
+/// Open a Legacy SSE session (`GET {route}/sse`) with `headers`, and read its
+/// `endpoint` event. An error says what the gateway answered instead.
+pub async fn open_legacy_sse_session(
+    gateway_base: &str,
+    route: &str,
+    headers: &[(String, String)],
+) -> Result<OpenLegacySseSession> {
+    let sse_url = format!("{gateway_base}{route}/sse");
+    let mut request = reqwest::Client::new()
+        .get(&sse_url)
+        .header("accept", "text/event-stream");
+    for (name, value) in headers {
+        request = request.header(name, value);
+    }
+    let response = request
+        .send()
+        .await
+        .with_context(|| format!("GET {sse_url} failed"))?;
+    if !response.status().is_success() {
+        return Err(anyhow!("GET {sse_url} answered {}", response.status()));
+    }
+    let mut stream: BoxStream<'static, _> = response
+        .bytes_stream()
+        .boxed();
+    let mut buf = String::new();
+    let endpoint_path = read_named_event(&mut stream, &mut buf, "endpoint").await?;
+    Ok(OpenLegacySseSession { stream, buf, endpoint_path })
+}
+
 #[cfg(test)]
 mod tests {
     #[allow(unused_imports)]
