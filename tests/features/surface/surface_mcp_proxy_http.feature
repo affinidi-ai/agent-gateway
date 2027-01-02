@@ -11,6 +11,11 @@ Feature: Routing through a proxy:// MCP target
     Given REST API "bravo" exposes a Weather OpenAPI
     And MCP surface "alpha" exists for route "/example" targeting an MCP proxy endpoint backed by REST API "bravo"
 
+  Scenario: An MCP notification to an MCP proxy is accepted with no answer
+    When the caller sends an MCP notification
+    Then the response status is 202
+    And REST API "bravo" was not called
+
   Scenario: Initialize reports the proxy's dashboard-configured name
     When the caller sends an MCP initialize request
     Then the response status is 200
