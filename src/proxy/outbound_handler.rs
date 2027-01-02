@@ -305,6 +305,11 @@ pub(crate) enum OutboundPipelineError {
     #[error("Upstream connection failed: {0}")]
     UpstreamConnectionFailed(String),
 
+    /// An MCP Transit Point's Target, or the peer gateway of its `fabric://` route, could not
+    /// be reached or gave no answer in time.
+    #[error("Target unavailable")]
+    McpTargetUnreachable { status: StatusCode, mcp_request_id: serde_json::Value },
+
     #[error("Upstream Fabric stream capacity reached")]
     UpstreamCapacityReached(Option<serde_json::Value>),
 
@@ -454,6 +459,8 @@ impl OutboundPipelineError {
 
             Self::UpstreamTimeout => StatusCode::GATEWAY_TIMEOUT,
 
+            Self::McpTargetUnreachable { status, .. } => *status,
+
             Self::BodyNotAvailable(_)
             | Self::MetadataInjectionFailed { .. }
             | Self::ResponseBuildFailed
@@ -542,6 +549,14 @@ impl IntoResponse for OutboundPipelineError {
                     crate::a2a::create_error_response_with_reason(failure.status(), &self.to_string(), failure.reason())
                 }
             };
+        }
+        if let Self::McpTargetUnreachable { status, mcp_request_id } = &self {
+            return crate::mcp::errors::target_failure_response_with_id(
+                *status,
+                Some(mcp_request_id.clone()),
+                crate::proxy::handler::TARGET_UNREACHABLE,
+                &self.to_string(),
+            );
         }
         if let Self::TransitCallerUnauthenticated { mcp_request_id: Some(id) } = &self {
             return crate::mcp::request_validation::McpRequestValidationError {
@@ -1357,7 +1372,7 @@ async fn outbound_proxy_handler_in_request_scope(
         Ok(response) => response,
         Err(error) => {
             step_record_metrics(&state, &ctx, false);
-            return Err(error);
+            return Err(mcp_target_unreachable(&ctx, error));
         }
     };
     if request_reached_target(&ctx) {
@@ -5739,6 +5754,24 @@ fn log_fabric_delegation_withheld(ctx: &OutboundPipelineContext) {
 
 /// The JSON-RPC id a refusal of this request answers, when the Transit Point
 /// speaks MCP.
+/// On an MCP Transit Point, a forward that reached no Target becomes the JSON-RPC
+/// `target_unreachable` error that echoes the request id, as an MCP Access Point answers it.
+/// The transport error stays in the log.
+fn mcp_target_unreachable(
+    ctx: &OutboundPipelineContext,
+    error: OutboundPipelineError,
+) -> OutboundPipelineError {
+    match (&error, mcp_refusal_id(ctx)) {
+        (OutboundPipelineError::UpstreamTimeout | OutboundPipelineError::UpstreamConnectionFailed(_), Some(id)) => {
+            OutboundPipelineError::McpTargetUnreachable {
+                status: error.status_code(),
+                mcp_request_id: id,
+            }
+        }
+        _ => error,
+    }
+}
+
 fn mcp_refusal_id(ctx: &OutboundPipelineContext) -> Option<serde_json::Value> {
     (ctx.virtual_channel.protocol == crate::config::agent_surface::TransitProtocol::Mcp).then(|| {
         match ctx
@@ -28722,6 +28755,66 @@ mod tests {
 
         assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
         assert_eq!(recorded_connection_statuses(&metrics).await, [crate::metrics::ConnectionStatus::Failed]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_mcp_transit_point_answers_an_unreachable_target_with_a_json_rpc_error() {
+        let unreachable = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = unreachable
+            .local_addr()
+            .unwrap();
+        drop(unreachable);
+        let state = test_outbound_state();
+        state
+            .channel_state
+            .write()
+            .unwrap()
+            .surface = Arc::new(transit_surface(
+            json!([{"alias": "partner", "protocol": "mcp", "require_transit_token": false,
+                "allow_unauthenticated_callers": true, "target_endpoint": format!("http://{address}")}]),
+            json!([]),
+        ));
+        let request = json!({"jsonrpc": "2.0", "id": "call-7", "method": "tools/list"}).to_string();
+
+        let (status, body) = send_through_the_pipeline(&state, "POST", "/outbound/mcp/partner", &request).await;
+
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        assert_eq!(body["id"], "call-7", "{body}");
+        assert_eq!(body["error"]["code"], -32603, "{body}");
+        assert_eq!(body["error"]["message"], "Target unavailable", "{body}");
+        assert_eq!(body["error"]["data"]["reason"], "target_unreachable", "{body}");
+        assert!(
+            !body
+                .to_string()
+                .contains(&address.to_string()),
+            "the Target address reached the caller: {body}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_http_transit_point_still_answers_an_unreachable_target_with_a_problem_document() {
+        let unreachable = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = unreachable
+            .local_addr()
+            .unwrap();
+        drop(unreachable);
+        let state = test_outbound_state();
+        state
+            .channel_state
+            .write()
+            .unwrap()
+            .surface = Arc::new(transit_surface(
+            json!([{"alias": "partner", "protocol": "http", "require_transit_token": false,
+                "allow_unauthenticated_callers": true, "target_endpoint": format!("http://{address}")}]),
+            json!([]),
+        ));
+
+        let (status, body) =
+            send_through_the_pipeline(&state, "POST", "/outbound/mcp/partner", &protocol_request_body("http")).await;
+
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        assert_eq!(body["type"], "https://a2a-protocol.org/errors/proxy-error", "{body}");
+        assert!(body.get("jsonrpc").is_none(), "{body}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

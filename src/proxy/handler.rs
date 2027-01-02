@@ -11411,7 +11411,7 @@ fn upstream_body_failure_response(
     }
 }
 
-const TARGET_UNREACHABLE: &str = "target_unreachable";
+pub(crate) const TARGET_UNREACHABLE: &str = "target_unreachable";
 /// The detail of a request a Legacy SSE session accepted and never answered: it
 /// may have run, so it is not sent again.
 pub(crate) const LEGACY_SSE_ANSWER_LOST: &str =
