@@ -1,0 +1,17 @@
+branch: feat/mcp-transit-errors
+changes:
+  added: []
+  changed: []
+  fixed:
+    - timestamp: '2027-01-02T00:00:00Z'
+      title: Answer an unreachable Target on an MCP Transit Point with a JSON-RPC error
+      description: >-
+        An MCP Transit Point whose Target, or peer gateway, could not be reached
+        or did not answer in time replied with the A2A problem document, which
+        an MCP client cannot read. It now replies with a JSON-RPC -32603 error
+        that echoes the request id and carries the reason target_unreachable,
+        as an MCP Access Point does. The status is unchanged and the reply names
+        no Target address. Other protocols keep the problem document.
+  removed: []
+  security: []
+  breaking: []

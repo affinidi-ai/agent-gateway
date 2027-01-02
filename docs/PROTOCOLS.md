@@ -1115,6 +1115,22 @@ does not, and must end within `request_secs`.
 
 Not bounded here: `fabric://` legs.
 
+## Target Failure Answers
+
+When the Target cannot be reached, gives no answer in time, or the gateway cannot authenticate
+to it, the shape of the answer follows the protocol of the Access Point or Transit Point. The
+HTTP status is the same for every protocol.
+
+| Protocol | Answer |
+| --- | --- |
+| MCP | A JSON-RPC error with code `-32603`, the request's `id`, the message "Target unavailable" or "Target authentication failed", and `error.data.reason` (`target_unreachable`, `target_auth_misconfigured`, `target_auth_unavailable`) |
+| A2A, AP2, HTTP | The problem document typed `https://a2a-protocol.org/errors/proxy-error` |
+
+The MCP answer names no Target URL, secret or transport detail; those stay in the gateway log.
+It applies on an MCP Access Point and on an MCP Transit Point.
+[`MCP_METADATA.md`](MCP_METADATA.md) lists each failure, its status and the cases that keep
+their own answer.
+
 ## MCP Answer Format
 
 On the session revisions, an MCP Access Point keeps the format the MCP server chose. A successful

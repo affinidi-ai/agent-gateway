@@ -30,6 +30,14 @@ Feature: MCP Transit Point forwarding
     Then the response status is 404
     And MCP server "bravo" was not called
 
+  Scenario: An unreachable MCP server answers a JSON-RPC error through a Transit Point
+    Given MCP server "bravo" behind Transit Point "alpha" is unreachable
+    When managed agent "example-agent" asks for available tools through Transit Point "alpha"
+    Then the response status is 502
+    And the response is a JSON-RPC error with code -32603
+    And the MCP response id matches the request id
+    And the response reason is "target_unreachable"
+
   Scenario: A deleted surface's Transit Point stops answering
     Given the operator has deleted the surface
     When managed agent "example-agent" asks for available tools through Transit Point "alpha"

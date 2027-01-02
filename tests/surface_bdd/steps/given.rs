@@ -1141,6 +1141,16 @@ fn transit_point_routes_to_mcp_server(
     add_transit_point(world, &transit_point, "mcp", &server_name, TargetActorKind::McpServer, None);
 }
 
+#[given(expr = "MCP server {string} behind Transit Point {string} is unreachable")]
+fn mcp_server_behind_transit_point_is_unreachable(
+    world: &mut SurfaceWorld,
+    server_name: String,
+    transit_point: String,
+) {
+    transit_point_config_mut(world, &transit_point);
+    world.mark_target_unreachable(&server_name);
+}
+
 #[given(expr = "Transit Point {string} routes to an MCP proxy endpoint backed by REST API {string}")]
 fn transit_point_routes_to_mcp_proxy(
     world: &mut SurfaceWorld,
