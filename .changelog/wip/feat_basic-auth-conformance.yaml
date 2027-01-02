@@ -1,0 +1,15 @@
+branch: feat/basic-auth-conformance
+changes:
+  added: []
+  changed:
+    - timestamp: '2027-01-02T00:00:00Z'
+      title: Run the HTTP Basic client credentials scenario in MCP conformance
+      description: >-
+        make mcp-conformance now runs auth/client-credentials-basic through the
+        gateway with a client credentials provider set to client_secret_basic,
+        so a change that stops the gateway sending its client secret by HTTP
+        Basic fails the run. The scenario was listed as a known gap before.
+  fixed: []
+  removed: []
+  security: []
+  breaking: []
