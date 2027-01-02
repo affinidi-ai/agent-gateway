@@ -1950,10 +1950,7 @@ async fn process_mcp_request_core(
                 }
             }
         })),
-        "notifications/initialized" => {
-            // Notification — no response needed (JSON-RPC notifications have no id)
-            Ok(serde_json::json!(null))
-        }
+        _ if crate::mcp::validation::is_client_notification(request) => Ok(serde_json::Value::Null),
         "tools/list" => {
             let tool_names = server.get_tool_names();
             let mut tools = Vec::new();
@@ -2870,9 +2867,9 @@ pub async fn handle_mcp_post<S: McpProxyStore>(
 
     let response = process_mcp_request_core(&proxy, &manager, &request, Some(&headers)).await?;
 
-    // Notifications produce a null response — return 204 No Content
+    // A notification has no answer: an empty 202, as MCP over HTTP requires.
     if response.is_null() {
-        return Ok(axum::response::IntoResponse::into_response(StatusCode::NO_CONTENT));
+        return Ok(axum::response::IntoResponse::into_response(StatusCode::ACCEPTED));
     }
 
     // ── Streamable HTTP ─────────────────────────────────────────────────────
@@ -6837,7 +6834,8 @@ mod tests {
         } = open_legacy_sse_session(&router, "/owned", None).await;
         for (path, method, expected_status) in [
             ("/mcp/owned".to_string(), "initialize", StatusCode::OK),
-            ("/mcp/owned".to_string(), "notifications/initialized", StatusCode::NO_CONTENT),
+            ("/mcp/owned".to_string(), "notifications/initialized", StatusCode::ACCEPTED),
+            ("/mcp/owned".to_string(), "notifications/cancelled", StatusCode::ACCEPTED),
             (format!("/mcp/owned/mcp/messages?session_id={session_id}"), "initialize", StatusCode::ACCEPTED),
         ] {
             let mut body = serde_json::json!({"jsonrpc": "2.0", "method": method});

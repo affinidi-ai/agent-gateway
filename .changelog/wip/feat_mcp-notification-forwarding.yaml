@@ -1,0 +1,17 @@
+branch: feat/mcp-notification-forwarding
+changes:
+  added: []
+  changed: []
+  fixed:
+    - timestamp: '2027-01-02T00:00:00Z'
+      title: Accept MCP notifications on an MCP Proxy with an empty 202
+      description: >-
+        A gateway-owned MCP Proxy answered notifications/initialized with 204
+        when called directly, refused other notifications as unknown methods,
+        and answered a notification sent to a proxy:// surface with a JSON-RPC
+        error. MCP over HTTP requires 202 for an accepted notification, so the
+        MCP Proxy now answers every notifications/ message without an id with
+        an empty 202, directly and behind a proxy:// surface.
+  removed: []
+  security: []
+  breaking: []

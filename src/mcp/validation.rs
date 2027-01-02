@@ -56,11 +56,17 @@ pub fn message_expects_no_reply(message: &JsonValue) -> bool {
     let has_method = message
         .get("method")
         .is_some();
-    let notification_method = message
-        .get("method")
-        .and_then(JsonValue::as_str)
-        .is_some_and(|method| method.starts_with("notifications/"));
-    message.is_object() && ((notification_method && is_notification(message)) || (!has_method && is_response(message)))
+    is_client_notification(message) || (message.is_object() && !has_method && is_response(message))
+}
+
+/// A `notifications/…` message sent without an `id`.
+pub fn is_client_notification(message: &JsonValue) -> bool {
+    message.is_object()
+        && is_notification(message)
+        && message
+            .get("method")
+            .and_then(JsonValue::as_str)
+            .is_some_and(|method| method.starts_with("notifications/"))
 }
 
 /// Validate MCP response for required identity fields

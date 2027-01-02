@@ -17603,6 +17603,11 @@ async fn handle_mcp_proxy_request_inner(
         }
     }
 
+    // A notification asks the MCP Proxy for nothing: an empty 202, as MCP over HTTP requires.
+    if crate::mcp::validation::is_client_notification(&json_request) {
+        return Ok(StatusCode::ACCEPTED.into_response());
+    }
+
     let rpc_method = json_request
         .get("method")
         .and_then(|m| m.as_str())
