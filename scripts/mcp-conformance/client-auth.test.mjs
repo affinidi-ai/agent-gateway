@@ -74,6 +74,7 @@ test('the secret scenario becomes a client-secret provider', () => {
   const files = providerFiles('auth/client-credentials-basic', { client_id: 'cid', client_secret: 's' }, DISCOVERED, NOW);
   assert.equal(files.provider.provider_type, 'oauth2_client_credentials');
   assert.equal(files.provider.client_secret_secret_ref, 'conformance-client-secret');
+  assert.equal(files.provider.client_authentication, 'client_secret_basic');
   assert.equal(files.provider.jwt_audience, undefined);
 });
 

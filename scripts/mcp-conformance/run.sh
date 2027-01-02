@@ -40,14 +40,16 @@ OWNED_SCENARIOS=(tools-list tools-call-simple-text caching)
 CLIENT_SCENARIOS=(tools_call request-metadata sep-2322-client-request-state json-schema-2020-12-preservation
     json-schema-ref-no-deref http-standard-headers http-custom-headers http-invalid-tool-headers)
 CLIENT_MUST_PASS=(tools_call request-metadata sep-2322-client-request-state json-schema-2020-12-preservation)
-# The extension scenario in which the gateway itself asks the suite's
-# authorization server for a token and attaches it to the forwarded request. It
-# runs through the gateway only and is not compared with a direct run: directly,
+# The extension scenarios in which the gateway itself asks the suite's
+# authorization server for a token and attaches it to the forwarded request,
+# signing a client assertion in the first and sending its client secret by HTTP
+# Basic in the second. They run through the gateway only and are not compared
+# with a direct run: directly,
 # the reference client does the token exchange itself, so the two runs would
 # test different clients. The suite's other client auth/* scenarios test an MCP
 # client's own OAuth behaviour (discovery, code flow, scope step-up, DPoP), which
 # Target authentication does not do, and are not run; a --report run lists them.
-CLIENT_AUTH_SCENARIO="auth/client-credentials-jwt"
+CLIENT_AUTH_SCENARIOS=("auth/client-credentials-jwt" "auth/client-credentials-basic")
 
 PORT_BASE="${MCP_CONFORMANCE_PORT_BASE:-18760}"
 REFERENCE_PORT=$((PORT_BASE))
@@ -489,11 +491,11 @@ run_client_mode() {
 # An extension scenario is off the specification timeline, so the suite runs it
 # only with --force. The suite's exit status is the verdict: every check passed.
 run_client_auth() {
-    local log="${LOGS}/suite-client-auth.log" name ok=true counts
-    name="suite client: ${CLIENT_AUTH_SCENARIO}, the gateway fetches and attaches the token"
-    client_scenario gateway --scenario "${CLIENT_AUTH_SCENARIO}" --spec-version "${SPEC_VERSION}" --force > "${log}" 2>&1 || ok=false
+    local scenario="$1" log="${LOGS}/suite-client-${1//\//-}.log" name ok=true counts
+    name="suite client: ${scenario}, the gateway fetches and attaches the token"
+    client_scenario gateway --scenario "${scenario}" --spec-version "${SPEC_VERSION}" --force > "${log}" 2>&1 || ok=false
     stop_on_client_failure
-    counts="$(suite_counts client "${RESULTS}/client-gateway" --scenarios "${CLIENT_AUTH_SCENARIO}")"
+    counts="$(suite_counts client "${RESULTS}/client-gateway" --scenarios "${scenario}")"
     if [[ "${ok}" == true ]]; then
         record PASS "${name}; ${counts}"
     else
@@ -586,7 +588,10 @@ run_client_suite() {
         node "${HERE}/client-parity.mjs" --direct "${RESULTS}/client-direct" --gateway "${RESULTS}/client-gateway" \
         --direct-verdicts "${LOGS}/client-direct.verdicts" --gateway-verdicts "${LOGS}/client-gateway.verdicts" \
         --scenarios "$(IFS=,; echo "${CLIENT_SCENARIOS[*]}")" --must-pass "$(IFS=,; echo "${CLIENT_MUST_PASS[*]}")"
-    run_client_auth
+    local scenario
+    for scenario in "${CLIENT_AUTH_SCENARIOS[@]}"; do
+        run_client_auth "${scenario}"
+    done
 }
 
 # 1. Preflight. Apart from the lock, nothing under ${WORK} changes until this

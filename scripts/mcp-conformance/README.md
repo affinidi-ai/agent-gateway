@@ -131,11 +131,12 @@ not be fetched, `129` hung up (SIGHUP, such as a closed terminal), `130` interru
    `run/logs/client-gateway/harness-failure.txt`; the suite sees only a failed
    client, so the harness reads that file and stops with a failure, in a report-only
    run too, rather than counting the scenario as a verdict or a gap.
-   Last, `auth/client-credentials-jwt` runs through the gateway only:
-   `client-auth.mjs` follows the suite server's `401` challenge to the token
-   endpoint, writes a credential provider and its secrets into the env and
-   binds the provider to the Target, and the gateway signs the assertion,
-   fetches the token and attaches it. The driver follows and stores only URLs
+   Last, `auth/client-credentials-jwt` and `auth/client-credentials-basic` run
+   through the gateway only: `client-auth.mjs` follows the suite server's `401`
+   challenge to the token endpoint, writes a credential provider and its
+   secrets into the env and binds the provider to the Target, and the gateway
+   signs the assertion or sends its client secret by HTTP Basic, fetches the
+   token and attaches it. The driver follows and stores only URLs
    on the origin of the suite's server or on loopback, and writes the secrets
    with mode `0600` in a `0700` directory.
 6. **Legacy phase.** Starts the same binary on another fresh env and runs
@@ -159,7 +160,7 @@ gateway starts and exists only in its environment.
 | `owned-proxy` | Standalone MCP Proxy `/owned/api` over the REST fixture | `tools-list`, `tools-call-simple-text`, `caching` | `owned.yaml` |
 | `proxy-surface` | Access Point `/conformance/owned-mcp` with Target `proxy://conformance-owned` | Same subset | `owned.yaml` |
 | `fabric` | Access Point on gateway 1 with Target `fabric://` gateway 2, whose surface forwards to the reference server through the shim | Full requirement set | `fabric.yaml` |
-| `client` | Access Point `/conformance/mcp` of a gateway started per scenario, forwarding to the suite's own server | The eight `2026-07-28` client scenarios that need no authorization, compared with a direct run; `auth/client-credentials-jwt` through the gateway only. See [What the client target covers](#what-the-client-target-covers) | None: `client-parity.mjs` compares the eight with the direct run |
+| `client` | Access Point `/conformance/mcp` of a gateway started per scenario, forwarding to the suite's own server | The eight `2026-07-28` client scenarios that need no authorization, compared with a direct run; `auth/client-credentials-jwt` and `auth/client-credentials-basic` through the gateway only. See [What the client target covers](#what-the-client-target-covers) | None: `client-parity.mjs` compares the eight with the direct run |
 | `legacy-surface` | Access Point `/conformance/legacy-mcp` whose stored record deliberately still carries the retired `mcp_protocol_mode: 'legacy'`, which is ignored | `compat.mjs` only | |
 
 Outputs, all under the ignored `target/mcp-conformance/`:
@@ -183,7 +184,7 @@ Outputs, all under the ignored `target/mcp-conformance/`:
 | --- | --- | --- |
 | The eight `2026-07-28` client scenarios that need no authorization | Directly and through the gateway, with the same suite verdict and checks required both ways | The reference client and the shim are the same in both runs, so a difference is the gateway's. The two header scenarios check headers the shim fills in, so they do not measure the gateway or the client |
 | `auth/client-credentials-jwt` | Through the gateway only, counted on its own summary line | In the gateway run the gateway, not the reference client, signs the assertion and fetches the token. Run directly, the reference client does the exchange itself and exits with an error against this server's modern-wire `initialize`, so the two runs test different clients and a comparison would not measure the gateway |
-| `auth/client-credentials-basic` | Not run: a known gap | An `oauth2_client_credentials` provider sends the client secret in the form body and the scenario requires HTTP Basic. `--report` lists it, and it can be reproduced by hand (below) |
+| `auth/client-credentials-basic` | Through the gateway only, counted on its own summary line | The gateway fetches the token with an `oauth2_client_credentials` provider whose `client_authentication` is `client_secret_basic`, so it sends the client ID and secret by HTTP Basic, as the scenario requires. It is not compared with a direct run, for the same reason |
 | The other `auth/*` client scenarios (discovery, scope step-up, token-endpoint authentication methods, pre-registration, `iss`, offline access, DPoP, enterprise-managed authorization, workload identity federation) | Not run | They test an MCP client's own OAuth behaviour, such as an authorization-code flow, discovery at request time or a token issued outside the gateway. Target authentication does none of that, so the gateway has nothing to measure. `--report` lists them as gaps of the `client` target |
 
 ### Reading a suite line
@@ -196,7 +197,7 @@ PASS  suite direct: 50 scenarios run; 147 passed; 1 expected failure(s); 42 unsc
 ```
 
 The `client` target shows one such line for the eight parity scenarios and one
-for `auth/client-credentials-jwt`.
+for each of `auth/client-credentials-jwt` and `auth/client-credentials-basic`.
 
 - **passed**: checks with status `SUCCESS`.
 - **expected failure(s)**: failed or warned checks of scored scenarios that the
@@ -271,9 +272,8 @@ the normal run's parity check tells apart.
 ### Reproducing a client scenario by hand
 
 After a run, with the fixtures stopped, one scenario can be run again from the
-repository root. `auth/client-credentials-basic` is the known gap: the gateway
-sends the client secret in the form body, and the scenario requires HTTP Basic.
-A `--report` run lists it in `run/gaps.md` with every other open gap.
+repository root, for example `auth/client-credentials-basic`. A `--report` run
+lists every open gap in `run/gaps.md`.
 
 ```sh
 MCP_CONFORMANCE_DRIVER_MODE=gateway \

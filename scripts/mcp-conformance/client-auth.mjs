@@ -23,6 +23,7 @@ const PROVIDERS = {
       provider_type: 'oauth2_client_credentials',
       client_id_secret_ref: 'conformance-client-id',
       client_secret_secret_ref: 'conformance-client-secret',
+      client_authentication: 'client_secret_basic',
     },
     secrets: { 'conformance-client-id': context.client_id, 'conformance-client-secret': context.client_secret },
   }),
